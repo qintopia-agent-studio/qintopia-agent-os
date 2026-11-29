@@ -46,6 +46,9 @@ no_restart_paths:
   - "tools/security/**"
   - "skills/qintopia-tools/manifest.yaml"
   - "skills/qintopia-tools/docs/**"
+  - "skills/resident-welcome-card/manifest.yaml"
+  - "skills/resident-welcome-card/render_profile.py"
+  - "skills/resident-welcome-card/tests/**"
   - "agents/xiaoman/agent.yaml"
   - "agents/xiaoman/profile.template.yaml"
   - "agents/xiaoman/profile-bundle/**"
@@ -85,6 +88,10 @@ rules:
       - "runtime/hermes/restart_anan.py"
       - "skills/pms-operations/**"
       - "skills/person-foundation/**"
+      - "skills/resident-welcome-card/__init__.py"
+      - "skills/resident-welcome-card/plugin.yaml"
+      - "skills/resident-welcome-card/profile_access.py"
+      - "skills/resident-welcome-card/profiles/anan.json"
 
   - target: hermes-erhua
     reason:
@@ -136,6 +143,10 @@ rules:
     paths:
       - "agents/silaoshi/**"
       - "skills/qintopia-tuya-sensors/**"
+      - "skills/resident-welcome-card/__init__.py"
+      - "skills/resident-welcome-card/plugin.yaml"
+      - "skills/resident-welcome-card/profile_access.py"
+      - "skills/resident-welcome-card/profiles/silaoshi.json"
       - "workflows/silaoshi-daily-ops/**"
 
   - target: hermes-huabaosi
@@ -165,6 +176,13 @@ rules:
       Shared sidecar, database, MCP, deploy, QiWe, context, and operations runtime.
     paths:
       - "workflows/resident-welcome/**"
+      - "skills/resident-welcome-card/adapters.py"
+      - "skills/resident-welcome-card/profile_access.py"
+      - "skills/resident-welcome-card/renderer_v10.py"
+      - "skills/resident-welcome-card/service.py"
+      - "skills/resident-welcome-card/systemd/qintopia-welcome-card.service"
+      - "skills/resident-welcome-card/welcome_host.py"
+      - "skills/resident-welcome-card/workflow_client.py"
       - "workflows/fireplace-alarm/**"
       - "skills/qintopia-tuya-sensors/references/alarm-messages.json"
       - "runtime/sidecar/**"
