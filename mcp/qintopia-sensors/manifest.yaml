@@ -14,7 +14,7 @@ source:
 production_boundary:
   external_sends: false
   database_writes: true # standalone collector; the MCP and socket query role are read-only
-  runtime_profile: false
+  runtime_profile: true # each Profile receives only its own history credential
   secrets: true
 validation:
   commands:

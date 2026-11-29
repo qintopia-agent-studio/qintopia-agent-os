@@ -272,6 +272,8 @@ class ChartReplies:
                 ).success
             ):
                 raise ValueError("contact_denied")
+            # Recheck the Profile's history grant after waiting for the CDN callback.
+            await trusted_chart(digest)
             body = adapter._build_rich_message_body(
                 "image",
                 chat,

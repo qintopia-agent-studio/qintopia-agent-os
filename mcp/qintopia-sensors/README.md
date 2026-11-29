@@ -10,6 +10,8 @@ socket 请求共享查询服务。查询服务从涂鸦云读取已登记设备�
 PostgreSQL，返回北京自然日内的温湿度图、范围、升温和空白。采集脚本 `collect_history.py`
 由一个系统定时器运行，单独持有写库身份。[历史采集、发布与回退](history-runbook.md)
 
+历史查询和历史图领取逐次核验发起 Profile 的独立凭据。管理员可单独撤下和恢复二花或四老师的历史授权。实时查询、设备清单和共享采集可独立运行。[Profile 绑定与撤权](history-runbook.md#按-profile-加撤历史查询)
+
 本包接管现行四个程序的源码。设备注册表由 `TUYA_DEVICES_FILE` 指定，服务从 systemd 的
 `CREDENTIALS_DIRECTORY` 读取
 `tuya.json`。线上 secrets、设备 ID 和云端状态保留在主机。MCP 调用方只能读取清单和状态。单个设备或属性查询失败时，仍保留成功的结果。

@@ -3,8 +3,24 @@
 
 import argparse
 import json
+import os
 import socket
 import sys
+from pathlib import Path
+
+
+def history_token():
+    filename = os.environ.get("QINTOPIA_SENSOR_HISTORY_TOKEN_FILE")
+    directory = os.environ.get("CREDENTIALS_DIRECTORY")
+    if not filename and not directory:
+        return ""
+    path = Path(filename) if filename else Path(directory) / "sensor-history-token"
+    try:
+        with path.open("rb") as credential:
+            raw = credential.read(67)
+        return raw.strip().decode("ascii") if len(raw) < 67 else ""
+    except (OSError, UnicodeError):
+        return ""
 
 
 def main(socket_path="/run/qintopia-tuya-sensors.sock"):
@@ -23,6 +39,8 @@ def main(socket_path="/run/qintopia-tuya-sensors.sock"):
     chart.add_argument("digest")
     args = cli.parse_args()
     request = {"op": args.op}
+    if args.op in ("history", "chart"):
+        request["history_token"] = history_token()
     if args.op == "chart":
         request["digest"] = args.digest
     if args.op == "history":

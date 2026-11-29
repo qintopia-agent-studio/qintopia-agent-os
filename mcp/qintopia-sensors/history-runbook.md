@@ -90,6 +90,33 @@ QiWe 接口、启用认证的 webhook 和已获准的私聊联系人。在现有
 只填获准原群；私聊验收可留空。按 runner 的 Profile 重启步骤让两个网关加载新的 MCP 与 Skill。回读两个 Profile 的工具清单和
 `history` 查询，最后由提问者在两个实际会话打开图。
 
+### 按 Profile 加撤历史查询
+
+授权项为
+`read_environment_history`，覆盖读库和领取待发送历史图。管理员为每个获准 Profile 单独生成 32 字节随机数，以 64 位小写十六进制文本存入其私有凭据。
+
+从静态配置或命令行只传凭据文件路径。在运行 Hermes 网关及其 stdio MCP 的受保护环境中将
+`QINTOPIA_SENSOR_HISTORY_TOKEN_FILE`
+指向该 Profile 的凭据。使用 systemd 的服务也可通过本服务的
+`LoadCredential=sensor-history-token:…`
+注入，确保 MCP 子进程得到该凭据文件路径。若两个网关使用同一个 Unix 用户，验收时还要核对每个进程只能读取分配给自己的凭据。二花的网关使用同一绑定领取附件。
+
+管理员在 `/etc/qintopia-tuya-sensors/history-tool-grants.json`
+中保存 Profile 名到其凭据文本 SHA-256 的 JSON 对象。计算摘要时去掉首尾换行。该文件由管理员写、查询服务读，凭据原文只交付给对应的调用进程。隔离环境可在查询服务设置
+`QINTOPIA_SENSOR_HISTORY_GRANTS_FILE`
+指向各自的验收文件。用同目录临时文件完成原子替换。每次申请历史曲线或领取历史图都会重新核对当前绑定。撤下一人时删除对应项，恢复时重新加入。实时工具和采集任务各走原有入口。
+
+分别以两个 Profile 查同一天，撤下二花后在原工具入口核对
+`history_not_authorized`、二花的实时值、四老师的曲线及下一轮采集进度，再恢复二花并核对曲线摘要。正式 Profile 的文件权限与进程凭据隔离由其托管环境落实。
+
+首次配置一个 Profile 时，在该 Profile 的私有凭据目录生成新文件，并计算供管理员登记的摘要。下面两行中的
+`profile_credential` 是本次新凭据的绝对路径。输出只包含摘要和文件名。
+
+```bash
+(set -euo pipefail; set -C; umask 077; openssl rand -hex 32 | tr -d '\n' > "$profile_credential")
+sha256sum "$profile_credential"
+```
+
 ### 导入、对账与恢复
 
 按实际留存期先取云端。导出核对使用

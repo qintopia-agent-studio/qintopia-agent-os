@@ -1,4 +1,8 @@
 import os
+import base64
+import hashlib
+import json
+import tempfile
 import sys
 import unittest
 import uuid
@@ -9,6 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import sensors
+from service import Reader
 from acceptance_export import SOURCE, reconcile
 from collect_history import report_pages, run_cycle
 from history_query import largest_rise, metric, read_history
@@ -294,6 +299,71 @@ class HistoryDatabase(unittest.TestCase):
         self.assertEqual(before["metrics"]["humidity_value"]["count"], 1)
         self.assertEqual(after["metrics"]["humidity_value"]["count"], 2)
         self.assertEqual(after["metrics"]["temp_current"]["count"], 0)
+
+    def test_single_profile_history_revocation_does_not_stop_other_tools_or_collection(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            grants = Path(tmp) / "grants.json"
+            first, second = uuid.uuid4().hex * 2, uuid.uuid4().hex * 2
+            bindings = {
+                name: hashlib.sha256(token.encode()).hexdigest()
+                for name, token in (("erhua", first), ("silaoshi", second))
+            }
+
+            def save(allowed):
+                pending = grants.with_suffix(".new")
+                pending.write_text(json.dumps(allowed))
+                pending.replace(grants)
+
+            save(bindings)
+            service = Reader()
+            op = dict(op="history", areas=[self.devices[0]["area"]], date="2026-11-28")
+
+            def query(token):
+                return service.handle(dict(op, history_token=token))
+
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "QINTOPIA_SENSOR_HISTORY_GRANTS_FILE": str(grants),
+                        "SENSOR_HISTORY_DSN": TEST_DSN,
+                    },
+                ),
+                patch.object(
+                    sensors, "load_registry", return_value=(self.devices, self.model)
+                ),
+            ):
+                self.assertEqual(
+                    service.handle(op)["error_code"], "history_not_authorized"
+                )
+                previous = query(first)["chart_jpeg"]
+                self.assertEqual(query(second)["chart_jpeg"], previous)
+                digest = hashlib.sha256(base64.b64decode(previous)).hexdigest()
+                save({"silaoshi": bindings["silaoshi"]})
+                self.assertEqual(query(first)["error_code"], "history_not_authorized")
+                self.assertEqual(
+                    service.handle(
+                        dict(op="chart", digest=digest, history_token=first)
+                    )["error_code"],
+                    "history_not_authorized",
+                )
+                self.assertEqual(query(second)["chart_jpeg"], previous)
+                self.assertTrue(service.handle({"op": "list"})["ok"])
+                self.assertTrue(
+                    self.tick(lambda p: {"result": {"hasMore": False, "logs": []}})
+                )
+                with self.db() as db:
+                    self.assertEqual(
+                        db.execute(
+                            "SELECT next_ms FROM progress WHERE device_id=%s",
+                            (self.devices[0]["device_id"],),
+                        ).fetchone()[0],
+                        self.now,
+                    )
+                save(bindings)
+                self.assertTrue(query(first)["ok"])
 
     def test_export_repairs_only_after_cloud_check_and_retains_unit_provenance(self):
         device = self.devices[0]

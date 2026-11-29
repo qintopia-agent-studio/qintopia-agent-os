@@ -3,8 +3,10 @@
 import json
 import base64
 import hashlib
+import hmac
 from collections import OrderedDict
 import os
+import re
 import socket
 import sys
 import time
@@ -12,6 +14,34 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sensors
+
+
+def history_principal(token):
+    if not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{64}", token):
+        return None
+    filename = os.getenv(
+        "QINTOPIA_SENSOR_HISTORY_GRANTS_FILE",
+        "/etc/qintopia-tuya-sensors/history-tool-grants.json",
+    )
+    try:
+        with open(filename, "rb") as stream:
+            raw = stream.read(16385)
+        if len(raw) > 16384:
+            return None
+        bindings = json.loads(raw)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(bindings, dict):
+        return None
+    digest = hashlib.sha256(token.encode("ascii")).hexdigest()
+    matches = [
+        name for name, allowed in bindings.items()
+        if re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", name)
+        and isinstance(allowed, str)
+        and re.fullmatch(r"[a-f0-9]{64}", allowed)
+        and hmac.compare_digest(digest, allowed)
+    ]
+    return matches[0] if len(matches) == 1 else None
 
 
 class Reader:
@@ -34,7 +64,7 @@ class Reader:
             del os.environ["TUYA_CLIENT_ID"], os.environ["TUYA_CLIENT_SECRET"]
         return self._cloud
 
-    def cached_chart(self, digest=None, encoded=None):
+    def cached_chart(self, principal, digest=None, encoded=None):
         # Only database-rendered charts enter this bounded, service-owned reply cache.
         # Gateways can forward a chart without treating arbitrary profile files as media.
         now = time.monotonic()
@@ -43,13 +73,13 @@ class Reader:
             cache.popitem(last=False)
         if encoded is not None:
             digest = hashlib.sha256(base64.b64decode(encoded, validate=True)).hexdigest()
-            cache.pop(digest, None)
-            cache[digest] = (now + 1800, encoded)
+            cache.pop((principal, digest), None)
+            cache[principal, digest] = (now + 1800, encoded)
             while sum(len(item[1]) for item in cache.values()) > 16 * 1024 * 1024:
                 cache.popitem(last=False)
-        if digest not in cache:
+        if (principal, digest) not in cache:
             raise sensors.QueryError("历史图表附件已过期，请重新查询。")
-        return {"ok":True, "chart_jpeg":cache[digest][1]}
+        return {"ok":True, "chart_jpeg":cache[principal, digest][1]}
 
     def sign_in(self):
         if self.cloud.token and time.monotonic() < self.expires:
@@ -75,10 +105,16 @@ class Reader:
         return sensors.read_device(self.cloud, device, profiles)
 
     def handle(self, request):
-        devices, profiles = sensors.load_registry()
+        if isinstance(request, dict) and request.get("op") in ("history", "chart"):
+            principal = history_principal(request.get("history_token"))
+            if principal is None:
+                return {"ok": False, "error_code": "history_not_authorized",
+                        "error": "当前智能体未获准使用温湿度历史查询。"}
+            request = {k: v for k, v in request.items() if k != "history_token"}
         if (isinstance(request,dict) and set(request)=={"op","digest"}
                 and request["op"]=="chart" and isinstance(request["digest"],str)):
-            return self.cached_chart(request["digest"])
+            return self.cached_chart(principal, request["digest"])
+        devices, profiles = sensors.load_registry()
         if request == {"op": "list"}:
             return {"ok": True, "devices": [{"name": d["name"], "area": d["area"]} for d in devices]}
         if isinstance(request, dict) and request.get("op") == "history" and set(request) in (
@@ -86,7 +122,7 @@ class Reader:
             from history_query import read_history
             try:
                 result = read_history(request["areas"], request["date"], devices, profiles, request.get("at"))
-                self.cached_chart(encoded=result["chart_jpeg"])
+                self.cached_chart(principal, encoded=result["chart_jpeg"])
                 return result
             except sensors.QueryError:
                 raise
