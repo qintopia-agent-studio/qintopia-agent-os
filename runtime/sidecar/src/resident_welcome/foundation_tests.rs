@@ -869,6 +869,7 @@ async fn shared_profile_ledger_reuses_card_and_fences_parts_after_unknown() -> R
         .execute(pool)
         .await?;
     let mut r = json!({"operation":"open","profile":"silaoshi","record":record,"template":"fixture-v10",
+                          "authorization":{"scope":"assigned_work","owner":"silaoshi"},
                           "material":super::digest(b"fixture material"),"resource":super::digest(b"fixture attachment cell"),"field_hash":field_hash});
     let call = |r: Value| super::shared::fixture_step(pool, &f.tenant, binding, r);
     assert_eq!(
@@ -909,12 +910,37 @@ async fn shared_profile_ledger_reuses_card_and_fences_parts_after_unknown() -> R
     assert_eq!(assignment("anan", record).await?["assigned"], false);
     let mut outside = r.clone();
     outside["profile"] = json!("anan");
+    outside["authorization"]["owner"] = json!("anan");
     assert_eq!(
         call(outside).await.unwrap_err().to_string(),
         "permission_denied"
     );
+    let registered = json!({"scope":"registered_applications","record":record});
+    for (actor, authorization) in [
+        ("silaoshi", registered.clone()),
+        ("anan", json!({"scope":"assigned_work","owner":"silaoshi"})),
+        ("other-agent", json!(null)),
+        (
+            "other-agent",
+            json!({"scope":"assigned_work","owner":"other-agent"}),
+        ),
+        (
+            "other-agent",
+            json!({"scope":"registered_applications","record":"recNeighbour"}),
+        ),
+    ] {
+        let mut denied = r.clone();
+        denied["profile"] = json!(actor);
+        denied["authorization"] = authorization;
+        assert_eq!(
+            call(denied).await.unwrap_err().to_string(),
+            "permission_denied"
+        );
+    }
+    let workflow_request = r.clone();
     let work = call(r.clone()).await?["work"].clone();
     r["profile"] = json!("other-agent");
+    r["authorization"] = registered;
     assert_eq!(call(r.clone()).await?["work"], work);
     r["work"] = work;
     r["digest"] = json!(super::digest(b"fixture PNG bytes"));
@@ -959,6 +985,7 @@ async fn shared_profile_ledger_reuses_card_and_fences_parts_after_unknown() -> R
     staff["conversation"] = json!("fixture-internal");
     staff["target"] = json!("staff");
     staff["profile"] = json!("silaoshi");
+    staff["authorization"] = json!({"scope":"assigned_work","owner":"silaoshi"});
     assert_eq!(call(staff.clone()).await?["status"], "awaiting_approval");
     for action in ["review", "publish"] {
         sqlx::query("INSERT INTO qintopia_agent_os.welcome_grants(person_id,source_instance,property_id,target_id,action,expires_at,appointed_by) VALUES($1,$2,'fixture-property',$3,$4,now()+interval '1 hour',$1)")
@@ -1041,6 +1068,7 @@ async fn shared_profile_ledger_reuses_card_and_fences_parts_after_unknown() -> R
     r["operation"] = json!("begin_send");
     assert_eq!(call(r.clone()).await?["status"], "needs_review");
     r = final_text_receipt;
+    check_workflow_reassignment(&f, binding, work_ids[1], workflow_request).await?;
     sqlx::query(
         "UPDATE qintopia_agent_os.welcome_applications SET consent_active=false WHERE id=$1",
     )
@@ -1052,6 +1080,65 @@ async fn shared_profile_ledger_reuses_card_and_fences_parts_after_unknown() -> R
     assert_eq!(
         call(r.clone()).await.unwrap_err().to_string(),
         "case_not_ready"
+    );
+    Ok(())
+}
+
+async fn check_workflow_reassignment(
+    fixture: &Fixture,
+    binding: Uuid,
+    assigned_work: Uuid,
+    mut request: Value,
+) -> Result<()> {
+    let pool = &fixture.welcome.pool;
+    let call = |r| super::shared::fixture_step(pool, &fixture.tenant, binding, r);
+    request["profile"] = json!("intake-workflow");
+    request["material"] = json!(super::digest(b"workflow material"));
+    let opened = call(request.clone()).await?;
+    let actor: String =
+        sqlx::query_scalar("SELECT requester_agent FROM qintopia_agent_os.work_items WHERE id=$1")
+            .bind(id(&opened["work"]))
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(actor, "intake-workflow");
+
+    // The host has already checked the represented owner's assignment before reading the source.
+    let preflight = call(
+        json!({"operation":"profile_assignment","profile":"silaoshi","record":request["record"]}),
+    )
+    .await?;
+    assert_eq!(preflight["assigned"], true);
+    let mut reassignment = pool.begin().await?;
+    sqlx::query("UPDATE qintopia_agent_os.work_items SET target_agent='reassigned' WHERE id=$1")
+        .bind(assigned_work)
+        .execute(&mut *reassignment)
+        .await?;
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *reassignment)
+        .await?;
+    let commit_when_blocked = async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)))")
+                    .bind(holder).fetch_one(pool).await?;
+                if blocked {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await??;
+        reassignment.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    request["material"] = json!(super::digest(b"changed workflow material"));
+    let (recheck, committed) = tokio::join!(call(request), commit_when_blocked);
+    committed?;
+    assert_eq!(recheck.unwrap_err().to_string(), "permission_denied");
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM qintopia_agent_os.work_items WHERE requester_agent='intake-workflow' AND idempotency_key LIKE $1")
+        .bind(format!("shared-welcome-card/{}/%", case(fixture, 0))).fetch_one(pool).await?;
+    assert_eq!(
+        count, 1,
+        "the reassigned application must not create another work item"
     );
     Ok(())
 }

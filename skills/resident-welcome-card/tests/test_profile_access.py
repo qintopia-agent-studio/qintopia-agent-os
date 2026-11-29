@@ -11,7 +11,7 @@ import tempfile
 from threading import Thread
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 PACKAGE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE))
@@ -178,6 +178,8 @@ class ProfileAccessTests(unittest.TestCase):
         self.assertFalse(self.call("anan", turn={"CHAT_ID": "another-chat"})["ok"])
         self.assertFalse(self.call("anan", data={"application_ref": "recOther"})["ok"])
         self.assertFalse(self.call("anan", data={"application_ref": self.ref, "agent": "silaoshi"})["ok"])
+        self.assertFalse(self.call("anan", data={"application_ref": self.ref, "authorization":
+                                  {"scope": "registered_applications", "record": self.ref}})["ok"])
         self.assertEqual(self.provider.appends, 0)
         self.grants["anan"]["peer_uid"] += 1
         self.write_grants()
@@ -196,15 +198,105 @@ class ProfileAccessTests(unittest.TestCase):
         self.assertEqual(self.provider.appends, 0)
         self.assertTrue(self.call("silaoshi")["ok"])
 
-    def test_verified_intake_client_and_hermes_reuse_same_operation(self):
+    def intake_config(self, scope, owner=None):
         self.add_profile("intake", dict(platform="workflow", chat_type="task", sender_id="runner", chat_id="application_intake"), [])
+        self.grants["intake"]["application_scope"] = scope
+        if owner:
+            self.grants["intake"]["assignment_profile"] = owner
         self.write_grants()
-        config = {"source": "application_intake", "runner": "runner", "identity": "intake",
-                  "socket": str(self.socket), "server_uid": os.geteuid(), "credential_file": self.credentials["intake"]}
+        return {"source": "application_intake", "runner": "runner", "identity": "intake",
+                "socket": str(self.socket), "server_uid": os.geteuid(), "credential_file": self.credentials["intake"]}
+
+    def test_delegated_intake_keeps_its_identity_and_uses_the_current_assignment(self):
+        config = self.intake_config("assigned_work", "silaoshi")
+        self.ledger.step = Mock(wraps=self.ledger.step)
         automatic = submit(config, self.ref, "simulated-event")
+        self.assertTrue(automatic["ok"])
+        for call in self.ledger.step.call_args_list:
+            if call.args == ("profile_assignment",):
+                self.assertEqual(call.kwargs, {"profile": "silaoshi", "record": self.ref})
+            else:
+                self.assertEqual(call.kwargs["profile"], "intake")
+                self.assertEqual(call.kwargs["authorization"], {"scope": "assigned_work", "owner": "silaoshi"})
         self.assertEqual(automatic["result"], self.call("silaoshi")["result"])
+        self.ledger.assignments.remove(("silaoshi", self.ref))
+        self.assertEqual(submit(config, self.ref, "simulated-revoked")["error"], "not_authorized")
+        self.assertEqual(self.call("silaoshi")["error"], "not_authorized")
+        self.assertTrue(self.call("anan")["ok"])
         self.assertEqual(self.provider.appends, 1)
         self.assertEqual(self.provider.sends, [])
+
+    def test_delegated_assignment_ends_during_source_read_before_opening_card_work(self):
+        config = self.intake_config("assigned_work", "silaoshi")
+        original_read = self.provider.read
+        def end_assignment(record):
+            source = original_read(record)
+            self.ledger.assignments.remove(("silaoshi", record))
+            return source
+        self.provider.read = Mock(side_effect=end_assignment)
+        self.ledger.step = Mock(wraps=self.ledger.step)
+        self.assertEqual(submit(config, self.ref, "simulated-ended-during-read")["error"], "not_authorized")
+        self.provider.read.assert_called_once_with(self.ref)
+        self.assertEqual({c.args for c in self.ledger.step.call_args_list}, {("profile_assignment",)})
+        self.assertEqual(self.provider.appends, 0)
+
+    def test_registered_grant_requires_the_exact_record_and_does_not_replace_personal_assignments(self):
+        config = self.intake_config("registered_applications")
+        self.ledger.assignments.clear()
+        self.ledger.step = Mock(wraps=self.ledger.step)
+        self.assertTrue(submit(config, self.ref, "simulated-registered")["ok"])
+        for call in self.ledger.step.call_args_list:
+            self.assertEqual(call.kwargs["profile"], "intake")
+            self.assertEqual(call.kwargs["authorization"], {"scope": "registered_applications", "record": self.ref})
+        self.grants["intake"]["operators"][0]["applications"] = ["*"]
+        self.grants["anan"]["application_scope"] = "registered_applications"
+        self.grants["silaoshi"]["assignment_profile"] = "anan"
+        self.ledger.assignments.add(("anan", self.ref))
+        self.write_grants()
+        self.assertEqual(submit(config, self.ref, "simulated-wildcard")["error"], "not_authorized")
+        self.assertEqual(self.call("anan")["error"], "not_authorized")
+        self.assertEqual(self.call("silaoshi")["error"], "not_authorized")
+
+    def test_rebinding_workflow_in_flight_releases_only_the_original_upload_claim(self):
+        config = self.intake_config("registered_applications")
+        original_step = self.ledger.step
+        def rebind(operation, **args):
+            result = original_step(operation, **args)
+            if operation == "begin_upload":
+                self.grants["intake"].update(application_scope="assigned_work", assignment_profile="silaoshi")
+                self.write_grants()
+            return result
+        self.ledger.step = Mock(side_effect=rebind)
+        self.assertEqual(submit(config, self.ref, "simulated-rebound")["error"], "not_authorized")
+        cancelled, = [c.kwargs for c in self.ledger.step.call_args_list if c.args == ("cancel_unstarted_upload",)]
+        self.assertEqual(cancelled["profile"], "intake")
+        self.assertEqual(cancelled["authorization"], {"scope": "registered_applications", "record": self.ref})
+        self.assertEqual(self.ledger.status, "prepared")
+        self.assertEqual(self.provider.appends, 0)
+        self.ledger.step = original_step
+        self.assertTrue(submit(config, self.ref, "simulated-new-binding")["ok"])
+
+    def test_delegated_send_records_receipt_even_if_owner_changes_during_delivery(self):
+        config = self.intake_config("assigned_work", "silaoshi")
+        self.grants["intake"]["delivery"] = "conditional"
+        self.grants["intake"]["operators"][0]["send_targets"] = [self.target]
+        self.write_grants()
+        config.update(mode="send_if_allowed", target=self.target)
+        def sent(target, part, content, attempt):
+            receipt = self.provider(target, part, content, attempt)
+            self.grants["intake"]["assignment_profile"] = "anan"
+            self.write_grants()
+            return receipt
+        sender = Mock(side_effect=sent)
+        sender.target_binding = self.provider.target_binding
+        self.server.host.service.sender = sender
+        self.ledger.step = Mock(wraps=self.ledger.step)
+        self.assertEqual(submit(config, self.ref, "simulated-reassigned")["error"], "not_authorized")
+        finish, = [c.kwargs for c in self.ledger.step.call_args_list if c.args == ("finish_send",)]
+        self.assertEqual(finish["profile"], "intake")
+        self.assertEqual(finish["authorization"], {"scope": "assigned_work", "owner": "silaoshi"})
+        self.assertEqual(finish["outcome"], "sent")
+        self.assertEqual(self.provider.sends, ["image"])
 
 
 if __name__ == "__main__":

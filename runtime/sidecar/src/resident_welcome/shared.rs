@@ -22,6 +22,7 @@ struct Request {
     operation: String,
     record: String,
     profile: String,
+    authorization: Option<ApplicationAuthorization>,
     #[serde(default)]
     material: String,
     #[serde(default)]
@@ -41,6 +42,13 @@ struct Request {
     attempt: Option<Uuid>,
     outcome: Option<String>,
     receipt: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "scope", rename_all = "snake_case", deny_unknown_fields)]
+enum ApplicationAuthorization {
+    AssignedWork { owner: String },
+    RegisteredApplications { record: String },
 }
 
 struct Scope {
@@ -125,11 +133,12 @@ async fn request_from_host() -> Result<Value> {
 async fn assigned_application(
     tx: &mut Transaction<'_, Postgres>,
     scope: &Scope,
-    req: &Request,
+    record: &str,
+    owner: &str,
 ) -> Result<bool> {
     // The source intake stores two distinct work references. A record allowlist by
     // itself cannot give a Profile somebody else's active application assignment.
-    let rule = match req.profile.as_str() {
+    let rule = match owner {
         "anan" => ("business_operation", "anan.pms"),
         "silaoshi" => ("application_review", "silaoshi.application_review"),
         _ => return Ok(false),
@@ -149,7 +158,7 @@ async fn assigned_application(
           AND (w.status<>'processing' OR w.claim_expires_at IS NULL OR w.claim_expires_at>clock_timestamp())
           AND w.payload @> jsonb_build_object('tenant_key',b.tenant_key,'binding',b.id,'application_ref',a.id,'application_revision',a.revision,'application_hash',a.field_hash,'valid',true)
         FOR SHARE OF b,sc,i,a,w")
-        .bind(&scope.tenant).bind(scope.binding).bind(&scope.alias).bind(&req.record).bind(&req.profile)
+        .bind(&scope.tenant).bind(scope.binding).bind(&scope.alias).bind(record).bind(owner)
         .bind(rule.0).bind(rule.1).fetch_optional(&mut **tx).await?;
     let Some(row) = row else {
         return Ok(false);
@@ -179,7 +188,7 @@ async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
     );
     let mut tx = pool.begin().await?;
     if req.operation == "profile_assignment" {
-        let assigned = assigned_application(&mut tx, scope, req).await?;
+        let assigned = assigned_application(&mut tx, scope, &req.record, &req.profile).await?;
         tx.commit().await?;
         return Ok(json!({"assigned":assigned}));
     }
@@ -215,12 +224,21 @@ async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
     let live_tenant = sqlx::query("SELECT 1 FROM qintopia_agent_os.collaboration_tenants WHERE tenant_key=$1 AND initialized AND mode='live' FOR UPDATE")
         .bind(&scope.tenant).fetch_optional(&mut *tx).await?;
     ensure!(live_tenant.is_some(), "scope_unavailable");
-    if matches!(req.profile.as_str(), "anan" | "silaoshi") {
-        ensure!(
-            assigned_application(&mut tx, scope, req).await?,
-            "permission_denied"
-        );
-    }
+    // Read the represented owner's assignment under the same locks as the write.
+    // The actual caller remains the principal for audit, claims and recovery.
+    let personal_assignment = matches!(req.profile.as_str(), "anan" | "silaoshi");
+    let authorized = match &req.authorization {
+        Some(ApplicationAuthorization::AssignedWork { owner })
+            if !personal_assignment || owner == &req.profile =>
+        {
+            assigned_application(&mut tx, scope, &req.record, owner).await?
+        }
+        Some(ApplicationAuthorization::RegisteredApplications { record }) => {
+            !personal_assignment && record == &req.record
+        }
+        _ => false,
+    };
+    ensure!(authorized, "permission_denied");
     let rows=sqlx::query("SELECT c.id AS case_id,c.version,a.id AS application_id,a.revision,a.consent_version,s.execution_epoch,c.source_instance,c.property_id,b.scope_id
         FROM qintopia_agent_os.business_property_bindings b
         JOIN qintopia_agent_os.collaboration_scopes sc ON sc.tenant_key=b.tenant_key AND sc.id=b.scope_id AND sc.status='active'

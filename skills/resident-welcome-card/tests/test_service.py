@@ -25,7 +25,7 @@ class ServiceTests(unittest.TestCase):
 
     def run_card(self, who="silaoshi", send=False):
         return self.service.process("recFixture", "send_if_allowed" if send else "card_only",
-                                    "room" if send else None, lambda *args: who)
+                                    "room" if send else None, lambda *_: (who, {"scope": "assigned_work", "owner": who}))
 
     def test_two_workers_one_upload_same_verified_artifact(self):
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -89,7 +89,7 @@ class ServiceTests(unittest.TestCase):
         def authorization(*_):
             if not valid:
                 raise PermissionError("revoked")
-            return "silaoshi"
+            return "silaoshi", {"scope": "assigned_work", "owner": "silaoshi"}
         step = self.ledger.step
         def revoke(operation, **args):
             nonlocal valid

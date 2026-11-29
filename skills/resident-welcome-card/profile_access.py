@@ -110,6 +110,7 @@ class ProfileGrant:
         self.digest = hashlib.sha256(token.encode("ascii")).hexdigest()
         self.context = validate_turn(context)
         self.assignment = assignment
+        self.authorization = None
 
     def __call__(self, application_ref, target=None):
         try:
@@ -123,6 +124,8 @@ class ProfileGrant:
             owner = binding.get("assignment_profile", self.profile)
             if not isinstance(owner, str) or not PROFILE.fullmatch(owner):
                 raise ValueError
+            if self.profile in ("silaoshi", "anan") and (scope != "assigned_work" or owner != self.profile):
+                raise PermissionError("profile_assignment_required")
             if (type(binding["peer_uid"]) is not int or binding["peer_uid"] != self.uid
                     or not hmac.compare_digest(binding["token_sha256"], self.digest)
                     or any(other["token_sha256"] == self.digest for key, other in bindings.items()
@@ -137,13 +140,23 @@ class ProfileGrant:
                 refs, targets = rule["applications"], rule["send_targets"]
                 if not isinstance(refs, list) or not isinstance(targets, list):
                     raise ValueError
-                if application_ref not in refs and "*" not in refs:
+                if application_ref not in refs and (scope != "assigned_work" or "*" not in refs):
                     continue
                 if target is not None and (delivery != "conditional" or target not in targets):
                     continue
-                if scope == "assigned_work" and self.assignment(owner, application_ref) is not True:
-                    raise PermissionError("application_not_assigned")
-                return self.profile
+                if scope == "assigned_work":
+                    if self.assignment(owner, application_ref) is not True:
+                        raise PermissionError("application_not_assigned")
+                    authorization = {"scope": scope, "owner": owner}
+                else:
+                    authorization = {"scope": scope, "record": application_ref}
+                # A live policy change can stop this request. It cannot substitute
+                # another owner's assignment or a different kind of grant mid-action.
+                if self.authorization is None:
+                    self.authorization = authorization
+                elif self.authorization != authorization:
+                    raise PermissionError("application_scope_changed")
+                return self.profile, authorization
         except PermissionError:
             raise PermissionError("profile_not_authorized") from None
         except (KeyError, TypeError, ValueError, OSError):

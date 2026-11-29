@@ -101,8 +101,9 @@ class WelcomeCardService:
         if ((mode == "card_only" and target is not None)
                 or (mode == "send_if_allowed" and not (isinstance(target, str) and 0 < len(target) <= 80))):
             raise WelcomeError("invalid_request")
-        profile = authorize(application_ref)
-        if not isinstance(profile, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", profile):
+        profile, authorization = authorize(application_ref)
+        if (not isinstance(profile, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", profile)
+                or not isinstance(authorization, dict)):
             raise PermissionError("permission_denied")
         # Serialize local scratch use across workers, while Postgres fences remote effects.
         lock_key = hashlib.sha256(application_ref.encode()).hexdigest()
@@ -111,7 +112,8 @@ class WelcomeCardService:
             authorize(application_ref)
             source = self.provider.read(application_ref)
             self.check_source(source)
-            args = {"record": application_ref, "profile": profile, "material": source["revision"],
+            authorize(application_ref)
+            args = {"record": application_ref, "profile": profile, "authorization": authorization, "material": source["revision"],
                     "field_hash": source["intake_field_hash"], "resource": source["resource_sha256"], "template": self.template}
             opened = self.ledger.step("open", **args)
             args["work"] = opened["work"]

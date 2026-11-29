@@ -80,6 +80,11 @@ python3 -B skills/resident-welcome-card/welcome_host.py --config /etc/qintopia/w
 列出已审登记的业务目标；空数组只允许制卡。群办理须另登记
 `chat_type: "group"`、具体群及发起人。给第二位 Agent 添加自己的 Profile 条目、凭据和范围。
 
+独立工作流使用自己的调用身份记账。设置 `application_scope=assigned_work` 和
+`assignment_profile=silaoshi`
+时，后台以四老师为指派人，在写入事务内再次核对当前事项。若读取飞书期间申请已改派，原委托不能创建或推进制卡工作项。其他 Profile 若采用
+`registered_applications`，管理员须登记具体申请编号。首批人选四老师与岸岸各自使用本人指派的事项。
+
 ## 从发布包验证调用
 
 发布包可先在隔离环境验收。把 `verify_root` 指向解包后的 `payload`，把 `hermes_core`
