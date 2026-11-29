@@ -44,6 +44,9 @@ python3 -B "$release/skills/resident-welcome-card/render_profile.py" \
 当前 Runner 的普通发布负责交付文件，两个 Profile 目标负责重启。定向首装动作还须加入受审 Runner 及签名请求生产者的固定白名单。生产者、Runner 与回退版本都能识别该动作，且首装授权和私有配置就绪后，才能在目标机执行首装。当前发布清单与制度见
 [Runner 说明](../../deploy/runner/README.md)。
 
+合并前，GitHub 还会对包内代码、配置和测试逐项解析重启归属。功能 PR 首次检查在此处停止。恢复发布工作时，须为共享后台和两个网关确认归属，复核变更路径实际解析出的目标，再执行既有门禁。
+[检查记录](../../docs/reports/2026-11-29-resident-welcome-card-backfill.md)
+
 ## 单独撤权与回退
 
 1. 停止受影响 Profile 的新办理。从后台原子移除该 Profile 条目，或收窄其具体操作者和目标，保留另一位的原条目。核对原会话无法再访问被撤范围，另一位继续办理。

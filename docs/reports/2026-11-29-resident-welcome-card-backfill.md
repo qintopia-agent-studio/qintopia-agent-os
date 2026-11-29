@@ -24,3 +24,8 @@
 
 本次未触发历史欢迎消息。新卡共享服务、两个 Profile 的独立授权和渠道切换按负责人决定留待生产安装。历史归档回读使用经授权的飞书用户身份。生产新服务的专用机器人、实际网关和外发渠道仍须单独验收。
 [办理与切换约定](../../skills/resident-welcome-card/cutover.md)
+
+## 功能 PR 的发布检查
+
+GitHub 对功能提交运行 `Light check`
+时，重启目标解析器在欢迎卡包内发现 18 个尚未登记归属的文件，该检查失败。涉及后台、工具、两个 Profile 模板和测试。负责人选择先交付功能 PR，暂缓生产安装。后续启用阶段须先审核发布归属、重启范围及回退动作，再重新验证。[失败步骤](https://github.com/qintopia-agent-studio/qintopia-agent-os/actions/runs/46279975536/job/141399755512)
