@@ -1,0 +1,7 @@
+{
+  "profile": "anan",
+  "application_scope": "assigned_work",
+  "delivery": "card_only",
+  "restart_target": "hermes-anan",
+  "gateway_unit": "hermes-gateway-anan.service"
+}

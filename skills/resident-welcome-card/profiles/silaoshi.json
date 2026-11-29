@@ -1,0 +1,7 @@
+{
+  "profile": "silaoshi",
+  "application_scope": "assigned_work",
+  "delivery": "conditional",
+  "restart_target": "hermes-silaoshi",
+  "gateway_unit": "hermes-gateway-silaoshi.service"
+}

@@ -16,6 +16,7 @@ pub mod protocol;
 pub mod recovery;
 pub mod review;
 mod runtime_adapter;
+pub mod shared;
 pub mod state;
 pub mod store;
 #[cfg(test)]

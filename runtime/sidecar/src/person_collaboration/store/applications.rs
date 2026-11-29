@@ -76,8 +76,17 @@ impl Store {
         scope: Uuid,
         application: Uuid,
     ) -> Result<Option<String>> {
+        Self::current_application_identity_basis(tx, &self.tenant, scope, application).await
+    }
+
+    pub(crate) async fn current_application_identity_basis(
+        tx: &mut Transaction<'_, Postgres>,
+        tenant: &str,
+        scope: Uuid,
+        application: Uuid,
+    ) -> Result<Option<String>> {
         let row=sqlx::query("SELECT i.identity_hash,i.completed_hash,i.source_version,a.field_hash,a.valid,a.consent_active FROM qintopia_agent_os.application_intake_states i JOIN qintopia_agent_os.welcome_applications a ON a.id=i.application_id AND a.source_instance=i.source_instance AND a.resource_ref=i.resource_alias AND a.record_ref=i.record_ref JOIN qintopia_agent_os.business_property_bindings b ON b.tenant_key=i.tenant_key AND b.id=i.binding_id AND b.version=i.binding_version AND b.source_instance=i.source_instance AND b.property_id=i.property_id JOIN qintopia_agent_os.collaboration_scopes s ON s.tenant_key=b.tenant_key AND s.id=b.scope_id WHERE i.tenant_key=$1 AND b.scope_id=$2 AND i.application_id=$3 AND b.active AND s.status='active' AND i.completed_token IS NOT NULL AND i.identity_hash IS NOT NULL FOR SHARE OF i,a,b,s")
-            .bind(&self.tenant).bind(scope).bind(application).fetch_optional(&mut **tx).await?;
+            .bind(tenant).bind(scope).bind(application).fetch_optional(&mut **tx).await?;
         let Some(row) = row else { return Ok(None) };
         let observed = Observation {
             identity_hash: row.get("identity_hash"),

@@ -1,5 +1,7 @@
 # Reports
 
+- [2026-11-29 历史欢迎卡飞书附件回填](2026-11-29-resident-welcome-card-backfill.md)
+
 - [2026-11-29 温湿度历史、逐点对账与渠道验收](2026-11-29-sensor-history-acceptance.md)
 
 - [2026-11-27 壁炉区报警工作流审阅及发布归属](2026-11-27-fireplace-alarm-review.md)

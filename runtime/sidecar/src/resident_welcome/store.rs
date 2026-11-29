@@ -150,8 +150,20 @@ pub(crate) async fn create_work(
         matches!(target, "anan" | "silaoshi" | "erhua" | "huabaosi"),
         "unsupported welcome agent"
     );
-    let row = sqlx::query("INSERT INTO qintopia_agent_os.work_items(work_item_type,status,requester_agent,target_agent,capability_key,brief_summary,dedupe_key,idempotency_key,source_type) VALUES ($1,$2,'anan',$3,'resident_welcome.coordinate','Resident welcome controlled task',$4,$4,'resident_welcome') ON CONFLICT (idempotency_key) DO NOTHING RETURNING id")
-        .bind(kind).bind(status).bind(target).bind(key).fetch_optional(&mut **tx).await?;
+    create_profile_work(tx, key, kind, "anan", target, status).await
+}
+
+// Only the shared, credential-verified host can select a Profile at runtime.
+pub(super) async fn create_profile_work(
+    tx: &mut Transaction<'_, Postgres>,
+    key: &str,
+    kind: &str,
+    requester: &str,
+    target: &str,
+    status: &str,
+) -> Result<Uuid> {
+    let row = sqlx::query("INSERT INTO qintopia_agent_os.work_items(work_item_type,status,requester_agent,target_agent,capability_key,brief_summary,dedupe_key,idempotency_key,source_type) VALUES ($1,$2,$5,$3,'resident_welcome.coordinate','Resident welcome controlled task',$4,$4,'resident_welcome') ON CONFLICT (idempotency_key) DO NOTHING RETURNING id")
+        .bind(kind).bind(status).bind(target).bind(key).bind(requester).fetch_optional(&mut **tx).await?;
     if let Some(row) = row {
         let id = row.get("id");
         audit(
@@ -165,9 +177,10 @@ pub(crate) async fn create_work(
         Ok(id)
     } else {
         Ok(sqlx::query_scalar(
-            "SELECT id FROM qintopia_agent_os.work_items WHERE idempotency_key=$1",
+            "SELECT id FROM qintopia_agent_os.work_items WHERE idempotency_key=$1 AND work_item_type=$2 AND capability_key='resident_welcome.coordinate'",
         )
         .bind(key)
+        .bind(kind)
         .fetch_one(&mut **tx)
         .await?)
     }

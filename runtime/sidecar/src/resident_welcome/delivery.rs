@@ -385,7 +385,7 @@ async fn lock_action_case(tx: &mut Transaction<'_, Postgres>, action: Uuid) -> R
     Ok(())
 }
 
-async fn check_eligibility(
+pub(super) async fn check_eligibility(
     tx: &mut Transaction<'_, Postgres>,
     case: Uuid,
     approval: Uuid,

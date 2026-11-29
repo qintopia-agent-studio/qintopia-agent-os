@@ -1,0 +1,340 @@
+"""Host-only I/O for a single configured Feishu application table and reviewed senders."""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import warnings
+
+from profile_access import private_file, unique_json
+from service import MAX_CARD_BYTES, WelcomeError, png_hash
+
+
+CARD_FIELDS = ("姓名", "花名", "你的家乡", "专业|职业", "兴趣爱好是", "您最期待在社区入住期间获得什么")
+MAX_PHOTO_BYTES = 64 * 1024 * 1024
+INTAKE_PATH = Path(__file__).resolve().parents[1] / "pms-operations" / "application_intake.py"
+
+
+def require(condition, code="incomplete_configuration"):
+    if not condition:
+        raise WelcomeError(code)
+
+
+def load_intake():
+    spec = importlib.util.spec_from_file_location("_welcome_application_intake", INTAKE_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def valid_id(value, pattern):
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def checked_record(record):
+    require(valid_id(record, r"rec[A-Za-z0-9]{1,100}"), "invalid_request")
+    return record
+
+
+def checked_binary(path):
+    path = Path(path)
+    require(path.is_absolute() and path.is_file() and os.access(path, os.X_OK))
+    return str(path.resolve(strict=True))
+
+
+def material_text(value):
+    if value is None:
+        return ""
+    if type(value) is str:
+        text = value
+    elif type(value) is list:
+        if all(type(item) is str for item in value):
+            text = "、".join(value)
+        else:
+            require(all(isinstance(item, dict) and set(item) <= {"text", "type"}
+                        and isinstance(item.get("text"), str) for item in value), "source_changed")
+            text = "".join(item["text"] for item in value)
+    else:
+        raise WelcomeError("source_changed")
+    require(len(text) <= 2048 and "\x00" not in text, "source_changed")
+    return text.strip()
+
+
+def attachment_cells(raw):
+    if raw is None:
+        return []
+    require(isinstance(raw, list), "attachment_needs_review")
+    result = []
+    for obj in raw:
+        require(isinstance(obj, dict) and valid_id(obj.get("file_token"), r"[A-Za-z0-9_-]{1,200}")
+                and type(obj.get("size")) is int and obj["size"] > 0, "attachment_needs_review")
+        result.append((obj["file_token"], obj["size"]))
+    return result
+
+
+class FeishuWelcomeStore:
+    def __init__(self, config):
+        self.cli = checked_binary(config["lark_cli"])
+        self.profile = config["lark_profile"]
+        self.base = config["base_token"]
+        self.table = config["table_id"]
+        self.card_field = config["card_field_id"]
+        self.photo_field = config["photo_field_name"]
+        self.photo_field_id = config["photo_field_id"]
+        self.historical_index = config.get("historical_index")
+        self.resource_sha256 = hashlib.sha256(f"{self.base}/{self.table}/{self.card_field}".encode()).hexdigest()
+        self.intake = load_intake()
+        self.intake_config = dict(config["intake_projection"])
+        self.intake.validate_fields(self.intake_config)
+        require(valid_id(self.profile, r"[A-Za-z0-9_-]{1,80}")
+                and valid_id(self.base, r"[A-Za-z0-9]{1,160}")
+                and valid_id(self.table, r"tbl[A-Za-z0-9]{1,100}")
+                and valid_id(self.card_field, r"fld[A-Za-z0-9]{1,100}")
+                and valid_id(self.photo_field_id, r"fld[A-Za-z0-9]{1,100}")
+                and self.photo_field_id != self.card_field and self.photo_field == "照片")
+
+    def _lark(self, args, cwd=None):
+        try:
+            reply = subprocess.run(
+                [self.cli, "--profile", self.profile, *args, "--as", "bot", "--format", "json"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                cwd=cwd or "/", timeout=120, check=False,
+            )
+            require(reply.returncode == 0 and len(reply.stdout) <= 512 * 1024, "operation_unavailable")
+            raw = json.loads(reply.stdout)
+            require(isinstance(raw, dict) and raw.get("ok") is not False
+                    and raw.get("code", 0) == 0, "operation_unavailable")
+            return raw
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            raise WelcomeError("operation_unavailable") from None
+
+    def _record_args(self, operation, record):
+        return ["base", operation, "--base-token", self.base, "--table-id", self.table,
+                "--record-id", checked_record(record)]
+
+    def read(self, record):
+        # The intake service hashes the official GET record representation, not the
+        # normalized cells returned by +record-get. Use that exact form and projection.
+        path = f"/open-apis/bitable/v1/apps/{self.base}/tables/{self.table}/records/{checked_record(record)}"
+        reply = self._lark(["api", "GET", path])
+        raw = reply
+        if "code" not in reply and reply.get("ok") is True and isinstance(reply.get("data"), dict):
+            payload = reply["data"]
+            raw = payload if "code" in payload else {"code": 0, "data": payload}
+        try:
+            observed = self.intake.projection(raw, record, self.intake_config)
+        except (ValueError, TypeError, AttributeError, KeyError):
+            raise WelcomeError("source_changed") from None
+        fields = raw["data"]["record"]["fields"]
+        consent = observed["valid"] and observed["consent_active"]
+        material = {key: material_text(fields.get(key)) for key in CARD_FIELDS} if consent else {}
+        photos = attachment_cells(fields.get(self.photo_field)) if consent else []
+        if consent:
+            projected = self._field_files(record, self.photo_field_id)
+            require(photos[:1] == projected[:1], "source_changed")
+        # Preserve the existing first-photo selection in the application's own order.
+        photo = photos[0][0] if photos else None
+        revision = self.intake.fingerprint({"consent": consent, "material": material, "photo_token": photo})
+        return {"consent": consent, "revision": revision, "material": material, "photo_token": photo,
+                "intake_field_hash": observed["field_hash"], "resource_sha256": self.resource_sha256}
+
+    def _field_files(self, record, field):
+        data = self._lark([*self._record_args("+record-get", record), "--field-id", field]).get("data")
+        require(isinstance(data, dict) and data.get("record_id_list") == [record] and data.get("field_id_list") == [field]
+                and data.get("field_type_list") == ["attachment"], "attachment_needs_review")
+        rows = data.get("data")
+        require(isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], list)
+                and len(rows[0]) == 1, "attachment_needs_review")
+        return attachment_cells(rows[0][0])
+
+    def _download(self, record, token, directory):
+        self._lark([*self._record_args("+record-download-attachment", record),
+                    "--file-token", token, "--output", "./download.bin"], cwd=directory)
+        out = directory / "download.bin"
+        require(not out.is_symlink() and out.is_file(), "attachment_needs_review")
+        return out
+
+    def _verify_token(self, record, token, size, digest, destination):
+        if size > MAX_CARD_BYTES:
+            return False
+        with tempfile.TemporaryDirectory(dir=destination.parent) as scratch:
+            data = self._download(record, token, Path(scratch))
+            require(data.stat().st_size == size, "attachment_needs_review")
+            if hashlib.sha256(data.read_bytes()).hexdigest() != digest:
+                return False
+            require((token, size) in self._field_files(record, self.card_field), "attachment_needs_review")
+            os.replace(data, destination)
+            return True
+
+    def reconcile(self, record, expected_sha256, destination_path, token_hash=None):
+        require(valid_id(expected_sha256, r"[a-f0-9]{64}")
+                and (token_hash is None or valid_id(token_hash, r"[a-f0-9]{64}")), "artifact_conflict")
+        for token, size in self._field_files(record, self.card_field):
+            if token_hash is not None and hashlib.sha256(token.encode()).hexdigest() != token_hash:
+                continue
+            if self._verify_token(record, token, size, expected_sha256, Path(destination_path)):
+                return token
+        return None
+
+    def historical(self, record, revision, template_version, destination, known_attachments=()):
+        """Allow only attachments with provenance for this exact row and field."""
+        checked_record(record)
+        require(all(valid_id(digest, r"[a-f0-9]{64}") for digest in known_attachments), "attachment_needs_review")
+        rows = []
+        if self.historical_index:
+            try:
+                index = unique_json(private_file(self.historical_index, limit=2 * 1024 * 1024))
+            except (OSError, TypeError, ValueError):
+                raise WelcomeError("incomplete_configuration") from None
+            require(isinstance(index, dict) and type(index.get("version")) is int and index["version"] == 1
+                    and index.get("resource_sha256") == self.resource_sha256 and isinstance(index.get("records"), dict),
+                    "incomplete_configuration")
+            rows = index["records"].get(record, [])
+        require(isinstance(rows, list), "attachment_needs_review")
+        known = set(known_attachments)
+        for row in rows:
+            # A mixed verified/unresolved history still needs an operator to identify
+            # the intended version before automatic reuse or rendering.
+            require(isinstance(row, dict) and row.get("status") == "verified"
+                    and valid_id(row.get("sha256"), r"[0-9a-f]{64}")
+                    and valid_id(row.get("file_token"), r"[A-Za-z0-9_-]{1,200}")
+                    and valid_id(row.get("revision"), r"[0-9a-f]{64}")
+                    and valid_id(row.get("template_version"), r"[A-Za-z0-9._-]{1,80}"), "attachment_needs_review")
+            known.add(hashlib.sha256(row["file_token"].encode()).hexdigest())
+        current = self._field_files(record, self.card_field)
+        require(all(hashlib.sha256(token.encode()).hexdigest() in known for token, _ in current),
+                "attachment_needs_review")
+        matches = [row for row in rows if row["revision"] == revision and row["template_version"] == template_version]
+        if not matches:
+            return None
+        require(len(matches) == 1, "attachment_needs_review")
+        digest, token = matches[0]["sha256"], matches[0]["file_token"]
+        size = dict(current).get(token)
+        require(size and self._verify_token(record, token, size, digest, Path(destination)), "attachment_needs_review")
+        return digest, token
+
+    def append(self, record, path, expected_sha256):
+        path = Path(path)
+        require(not path.is_symlink() and png_hash(path) == expected_sha256, "artifact_conflict")
+        # The supported CLI appends one attachment to one field. Never replace the
+        # entire record/field and never retry here after an uncertain HTTP outcome.
+        self._lark([*self._record_args("+record-upload-attachment", record),
+                    "--field-id", self.card_field, "--file", "./" + path.name], cwd=path.parent)
+
+    def render(self, record, source, output_path):
+        from PIL import Image
+        from renderer_v10 import generate_card
+
+        require(source["consent"] is True and set(source["material"]) == set(CARD_FIELDS), "source_changed")
+        require(source["material"]["姓名"] or source["material"]["花名"], "source_changed")
+        output_path = Path(output_path)
+        with tempfile.TemporaryDirectory(dir=output_path.parent) as scratch:
+            photo = None
+            token = source["photo_token"]
+            if token:
+                photos = self._field_files(record, self.photo_field_id)
+                require(photos and photos[0][0] == token, "source_changed")
+                require(photos[0][1] <= MAX_PHOTO_BYTES, "attachment_needs_review")
+                photo = self._download(record, token, Path(scratch))
+                require(photo.stat().st_size == photos[0][1], "source_changed")
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("error", Image.DecompressionBombWarning)
+                        with Image.open(photo) as img:
+                            require(img.format in {"JPEG", "PNG", "WEBP", "GIF", "BMP", "TIFF", "AVIF", "HEIF", "MPO"},
+                                    "attachment_needs_review")
+                            img.verify()
+                except (OSError, SyntaxError, Image.DecompressionBombWarning, Image.DecompressionBombError):
+                    raise WelcomeError("attachment_needs_review") from None
+            generate_card(source["material"], str(photo) if photo else None, str(output_path))
+
+
+class RegisteredWeComSender:
+    """Resolve only immutable, reviewed per-target bindings from private host config."""
+    def __init__(self, config):
+        self.routes = {}
+        if not config:
+            return
+        self.python = checked_binary(config["python"])
+        for logical_name, route in config["targets"].items():
+            require(isinstance(logical_name, str) and 0 < len(logical_name) <= 80)
+            namespace = route["namespace"]
+            chat_id = route["conversation_ref"]
+            profiles = route["allowed_profiles"]
+            require(isinstance(namespace, str) and 0 < len(namespace) <= 150
+                    and valid_id(chat_id, r"[A-Za-z0-9._@:\-]{1,200}")
+                    and isinstance(profiles, list) and profiles
+                    and all(valid_id(p, r"[a-z][a-z0-9_-]{0,63}") for p in profiles)
+                    and len(set(profiles)) == len(profiles))
+            programs = {}
+            for part in ("image", "text"):
+                spec = route[part]
+                script = Path(spec["script"])
+                require(script.is_absolute() and script.is_file() and not script.is_symlink()
+                        and valid_id(spec["sha256"], r"[0-9a-f]{64}"))
+                programs[part] = (script, spec["sha256"])
+            self.routes[logical_name] = (namespace, chat_id, frozenset(profiles), programs)
+
+    def target_binding(self, logical_name, profile):
+        route = self.routes.get(logical_name)
+        if route is None or profile not in route[2]:
+            return None
+        return route[0], route[1]
+
+    def __call__(self, target, part, content, attempt_id):
+        require(target in self.routes and part in ("image", "text"), "permission_denied")
+        _, chat_id, _, programs = self.routes[target]
+        script, approved = programs[part]
+        require(not script.is_symlink() and hashlib.sha256(script.read_bytes()).hexdigest() == approved,
+                "incomplete_configuration")
+        command = [self.python, str(script), "--chat-id", chat_id]
+        # Preserve the independently approved parts. The image has no caption; the
+        # text program receives the exact approved body through its private file input.
+        if part == "image":
+            require(isinstance(content, Path) and content.is_absolute() and not content.is_symlink(), "artifact_conflict")
+            png_hash(content)
+            command.extend(["--caption", "", str(content)])
+            result = self._execute(command)
+        else:
+            require(isinstance(content, str) and 0 < len(content) <= 8192 and "\x00" not in content,
+                    "artifact_conflict")
+            with tempfile.NamedTemporaryFile(prefix="welcome-body-", mode="w", encoding="utf-8") as text_file:
+                text_file.write(content)
+                text_file.flush()
+                command.extend(["--bypass-filter", "--file", text_file.name])
+                result = self._execute(command, text_receipt=True)
+        diagnostics = result.stderr or b""
+        require(result.returncode == 0 and len(result.stdout) + len(diagnostics) <= 65536, "operation_unavailable")
+        if part == "image":
+            receipt = json.loads(result.stdout)
+            require(isinstance(receipt, dict) and receipt.get("ok") is True and receipt.get("chat_id") == chat_id,
+                    "operation_unavailable")
+            message_id = receipt.get("message_id")
+        else:
+            lines = [line for output in (result.stdout, diagnostics)
+                     for line in output.decode("utf-8").splitlines() if line.startswith("[wecom_delivery] sent")]
+            require(len(lines) == 1, "operation_unavailable")
+            match = re.fullmatch(r"\[wecom_delivery\] sent chat_id=(\S+) message_id=(\S+)", lines[0])
+            require(match is not None and match[1] == chat_id, "operation_unavailable")
+            message_id = match[2]
+        require(type(message_id) in (int, str) and valid_id(str(message_id), r"[A-Za-z0-9_:.@+=/-]{1,256}")
+                and str(message_id).lower() not in {"0", "-1", "none", "null", "false", "undefined"},
+                "operation_unavailable")
+        return str(message_id)
+
+    @staticmethod
+    def _execute(command, *, text_receipt=False):
+        return subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE if text_receipt else subprocess.DEVNULL, check=False, timeout=90)
+
+
+
+def build_adapters(config):
+    store = FeishuWelcomeStore(config["feishu"])
+    sender = RegisteredWeComSender(config.get("wecom"))
+    return store, store.render, sender

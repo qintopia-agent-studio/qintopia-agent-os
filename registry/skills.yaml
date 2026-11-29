@@ -1,6 +1,13 @@
 registry_version: 1
 domain: skills
 entries:
+  - id: skills/resident-welcome-card
+    path: skills/resident-welcome-card
+    manifest: skills/resident-welcome-card/manifest.yaml
+    status: draft
+    notes:
+      Shared welcome card tool with application-scoped access and source attachment
+      readback.
   - id: skills/qintopia-tuya-sensors
     path: skills/qintopia-tuya-sensors
     manifest: skills/qintopia-tuya-sensors/manifest.yaml

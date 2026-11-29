@@ -25,6 +25,7 @@ validation:
     - python3 -m unittest discover -s skills/pms-operations/tests -v
 dependencies:
   - skills/pms-operations
+  - skills/resident-welcome-card
   - skills/person-foundation
   - workflows/resident-welcome
 tags:

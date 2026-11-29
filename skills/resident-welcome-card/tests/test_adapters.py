@@ -1,0 +1,251 @@
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+PKG = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PKG))
+from adapters import CARD_FIELDS, FeishuWelcomeStore, RegisteredWeComSender
+from service import WelcomeError
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"simulated local artifact"
+HASH = hashlib.sha256(PNG).hexdigest()
+INTAKE = {"fields": {"name": "姓名", "nickname": "花名", "phone": "模拟电话", "consent": "模拟同意"},
+          "consent_value": "同意"}
+
+
+class AdapterTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.directory = Path(self.temp.name)
+        self.store = FeishuWelcomeStore({
+            "lark_cli": sys.executable, "lark_profile": "isolated-test",
+            "base_token": "BaseLocal", "table_id": "tblLocal", "card_field_id": "fldCard",
+            "photo_field_name": "照片", "photo_field_id": "fldPhoto", "intake_projection": INTAKE,
+        })
+        self.raw = {"code": 0, "data": {"record": {
+            "record_id": "recTest", "fields": {"姓名": "模拟住客", "模拟电话": "仅摘要",
+                                                  "模拟同意": "同意", "照片": [{"file_token": "photoToken", "size": 10}]}}}}
+        self.files = [{"file_token": "tokenOther", "size": len(PNG)}, {"file_token": "tokenCard", "size": len(PNG)}]
+        self.downloads = {"tokenCard": PNG, "tokenOther": b"x" * len(PNG)}
+        self.calls = []
+
+    def invoke(self, args, cwd=None):
+        self.calls.append(list(args))
+        if args[0] == "api":
+            self.assertEqual(args[:3], ["api", "GET", "/open-apis/bitable/v1/apps/BaseLocal/tables/tblLocal/records/recTest"])
+            return self.raw
+        self.assertEqual(args[args.index("--record-id") + 1], "recTest")
+        self.assertEqual(args[args.index("--table-id") + 1], "tblLocal")
+        self.assertEqual(args[args.index("--base-token") + 1], "BaseLocal")
+        if args[1] == "+record-get":
+            field = args[args.index("--field-id") + 1]
+            self.assertIn(field, ("fldCard", "fldPhoto"))
+            values = self.files if field == "fldCard" else self.raw["data"]["record"]["fields"].get("照片", [])
+            return {"data": {"data": [[list(values)]], "record_id_list": ["recTest"],
+                             "field_id_list": [field], "field_type_list": ["attachment"]}}
+        if args[1] == "+record-download-attachment":
+            token = args[args.index("--file-token") + 1]
+            (Path(cwd) / "download.bin").write_bytes(self.downloads[token])
+            return {"ok": True}
+        self.assertEqual(args[1], "+record-upload-attachment")
+        self.assertEqual(args[args.index("--field-id") + 1], "fldCard")
+        self.assertEqual((Path(cwd) / args[args.index("--file") + 1]).read_bytes(), PNG)
+        return {"ok": True}
+
+    def test_source_uses_one_observation_for_consent_material_and_intake_hash(self):
+        with patch.object(self.store, "_lark", self.invoke):
+            first = self.store.read("recTest")
+            self.assertEqual(set(first["material"]), set(CARD_FIELDS))
+            self.assertEqual(first["material"]["姓名"], "模拟住客")
+            self.assertNotIn("仅摘要", repr(first))
+            self.assertEqual(first["photo_token"], "photoToken")
+            self.raw["data"]["record"]["fields"]["照片"].append({"file_token": "secondPhoto", "size": 12})
+            self.assertEqual(first, self.store.read("recTest"))
+            expected = self.store.intake.projection(self.raw, "recTest", INTAKE)["field_hash"]
+            self.assertEqual(first["intake_field_hash"], expected)
+            self.raw["data"]["record"]["fields"]["欢迎卡片"] = self.files
+            self.assertEqual(self.store.read("recTest"), first)
+            self.raw["data"]["record"]["fields"]["模拟同意"] = "撤回"
+            changed = self.store.read("recTest")
+            self.assertFalse(changed["consent"])
+            self.assertEqual(changed["material"], {})
+            self.assertIsNone(changed["photo_token"])
+            self.assertNotEqual(first["revision"], changed["revision"])
+
+    def test_cli_wrapper_uses_the_same_authoritative_row(self):
+        with patch.object(self.store, "_lark", self.invoke):
+            expected = self.store.read("recTest")
+        for data in (self.raw, self.raw["data"]):
+            with self.subTest(keys=list(data)):
+                def wrapped(args, cwd=None):
+                    return {"ok": True, "data": data} if args[0] == "api" else self.invoke(args, cwd)
+                with patch.object(self.store, "_lark", wrapped):
+                    self.assertEqual(self.store.read("recTest"), expected)
+
+    def test_unreadable_photo_cannot_be_treated_as_an_empty_field(self):
+        del self.raw["data"]["record"]["fields"]["照片"]
+        with patch.object(self.store, "_lark", self.invoke):
+            with patch.object(self.store, "_field_files", side_effect=WelcomeError("operation_unavailable")):
+                with self.assertRaisesRegex(WelcomeError, "operation_unavailable"):
+                    self.store.read("recTest")
+            with patch.object(self.store, "_field_files", return_value=[("unprojectedPhoto", 12)]):
+                with self.assertRaisesRegex(WelcomeError, "source_changed"):
+                    self.store.read("recTest")
+            self.assertIsNone(self.store.read("recTest")["photo_token"])
+
+    def test_history_needs_matching_provenance_and_current_field_bytes(self):
+        index = self.directory.resolve() / "historical-index.json"
+        scope = hashlib.sha256(b"BaseLocal/tblLocal/fldCard").hexdigest()
+        revision = "3" * 64
+        row = {"status": "verified", "revision": revision, "template_version": "V10",
+               "sha256": HASH, "file_token": "tokenCard"}
+        def write(rows):
+            index.write_text(json.dumps({"version": 1, "resource_sha256": scope, "records": {"recTest": rows}}))
+            index.chmod(0o600)
+        self.store.historical_index = str(index)
+        self.files = [item for item in self.files if item["file_token"] == "tokenCard"]
+        destination = self.directory / "verified.png"
+        with patch.object(self.store, "_lark", self.invoke):
+            write([row])
+            historical = self.store.historical("recTest", revision, "V10", destination)
+            self.assertEqual(historical, (HASH, "tokenCard"))
+            self.assertEqual(destination.read_bytes(), PNG)
+            self.assertIsNone(self.store.historical("recTest", revision, "new-template", destination))
+            self.downloads["tokenCard"] = b"x" * len(PNG)
+            with self.assertRaisesRegex(WelcomeError, "attachment_needs_review"):
+                self.store.historical("recTest", revision, "V10", destination)
+            self.files = [f for f in self.files if f["file_token"] != "tokenCard"]
+            with self.assertRaisesRegex(WelcomeError, "attachment_needs_review"):
+                self.store.historical("recTest", revision, "V10", destination)
+            write([dict(row, status="needs_review")])
+            with self.assertRaisesRegex(WelcomeError, "attachment_needs_review"):
+                self.store.historical("recTest", revision, "V10", destination)
+            write([row, row])
+            with self.assertRaisesRegex(WelcomeError, "attachment_needs_review"):
+                self.store.historical("recTest", revision, "V10", destination)
+            write([])
+            self.assertIsNone(self.store.historical("recTest", revision, "V10", destination))
+            index.write_text(index.read_text().replace(scope, "0" * 64))
+            with self.assertRaisesRegex(WelcomeError, "incomplete_configuration"):
+                self.store.historical("recTest", revision, "V10", destination)
+
+    def test_known_prior_revision_does_not_authorize_an_unidentified_attachment(self):
+        destination = self.directory / "verified.png"
+        revision = "1" * 64
+        known = {hashlib.sha256(x["file_token"].encode()).hexdigest() for x in self.files}
+        index = self.directory.resolve() / "history.json"
+        missing = {"version": 1, "resource_sha256": self.store.resource_sha256, "records": {}}
+        index.write_text(json.dumps(missing))
+        index.chmod(0o600)
+        with patch.object(self.store, "_lark", self.invoke):
+            for configured in (None, str(index)):
+                with self.subTest(index=bool(configured)):
+                    self.store.historical_index = configured
+                    with self.assertRaisesRegex(WelcomeError, "attachment_needs_review"):
+                        self.store.historical("recTest", revision, "V10", destination)
+                    self.assertIsNone(self.store.historical("recTest", revision, "V10", destination, known))
+            verified = {"status": "verified", "template_version": "V10", "revision": revision,
+                        "sha256": HASH, "file_token": "tokenCard"}
+            missing["records"]["recTest"] = [verified]
+            index.write_text(json.dumps(missing))
+            with self.assertRaisesRegex(WelcomeError, "attachment_needs_review"):
+                self.store.historical("recTest", revision, "V10", destination)
+            self.assertEqual(self.store.historical("recTest", revision, "V10", destination, known), (HASH, "tokenCard"))
+            missing["records"]["recTest"].append(dict(verified, status="needs_review", file_token="tokenOther"))
+            index.write_text(json.dumps(missing))
+            with self.assertRaisesRegex(WelcomeError, "attachment_needs_review"):
+                self.store.historical("recTest", revision, "V10", destination, known)
+
+    def test_uses_native_append_and_downloads_the_attached_bytes(self):
+        local, verified = self.directory / "local.png", self.directory / "verified.png"
+        local.write_bytes(PNG)
+        with patch.object(self.store, "_lark", self.invoke):
+            self.store.append("recTest", local, HASH)
+            token = self.store.reconcile("recTest", HASH, verified)
+        self.assertEqual(token, "tokenCard")
+        self.assertEqual(verified.read_bytes(), PNG)
+        self.assertEqual([a[1] for a in self.calls],
+                         ["+record-upload-attachment", "+record-get", "+record-download-attachment",
+                          "+record-download-attachment", "+record-get"])
+
+    def test_reconcile_selected_token_among_identical_attachments(self):
+        destination = self.directory / "verified.png"
+        self.downloads["tokenOther"] = PNG
+        token_hash = hashlib.sha256(b"tokenCard").hexdigest()
+        with patch.object(self.store, "_lark", self.invoke):
+            received = self.store.reconcile("recTest", HASH, destination, token_hash)
+            self.assertEqual(received, "tokenCard")
+            self.assertEqual(destination.read_bytes(), PNG)
+            downloads = [a[a.index("--file-token") + 1] for a in self.calls if "--file-token" in a]
+            self.assertEqual(downloads, ["tokenCard"])
+            self.assertIsNone(self.store.reconcile("recTest", HASH, destination, "0" * 64))
+
+    def test_unmatched_bytes_and_removed_membership_are_not_receipts(self):
+        destination = self.directory / "verified.png"
+        with patch.object(self.store, "_lark", self.invoke):
+            self.assertIsNone(self.store.reconcile("recTest", "0" * 64, destination))
+        self.assertFalse(destination.exists())
+        def changed(args, cwd=None):
+            result = self.invoke(args, cwd)
+            if args[1] == "+record-download-attachment" and args[args.index("--file-token") + 1] == "tokenCard":
+                self.files.clear()
+            return result
+        with patch.object(self.store, "_lark", changed), self.assertRaises(WelcomeError):
+            self.store.reconcile("recTest", HASH, destination)
+        self.assertFalse(destination.exists())
+
+    def test_private_text_and_image_receipts_are_target_bound(self):
+        program = self.directory / "sender.py"
+        program.write_text("# isolated test fixture\n")
+        spec = {"script": str(program), "sha256": hashlib.sha256(program.read_bytes()).hexdigest()}
+        sender = RegisteredWeComSender({"python": sys.executable,
+                                       "targets": {"staff": {"namespace": "simulation", "text": spec, "image": spec,
+                                                             "allowed_profiles": ["test-authorized"],
+                                                             "conversation_ref": "test-group"}}})
+        self.assertEqual(sender.target_binding("staff", "test-authorized"), ("simulation", "test-group"))
+        self.assertIsNone(sender.target_binding("staff", "other-agent"))
+        self.assertIsNone(sender.target_binding("other", "test-authorized"))
+        response = {"ok": True, "chat_id": "test-group", "message_id": "id01"}
+        def success(argv, **kw):
+            self.assertEqual(argv.count("test-group"), 1)
+            self.assertNotIn("模拟文本", argv)
+            if "--file" in argv:
+                private = Path(argv[argv.index("--file") + 1])
+                self.assertEqual(private.read_text(), "模拟文本")
+                self.assertEqual(private.stat().st_mode & 0o077, 0)
+                self.assertIn("--bypass-filter", argv)
+                channel = f"[wecom_delivery] sent chat_id={response['chat_id']} message_id={response.get('message_id')}"
+                stdout = ("local diagnostic\n" + channel + "\n").encode()
+            else:
+                self.assertEqual(argv[argv.index("--caption") + 1], "")
+                stdout = json.dumps(response).encode()
+            return subprocess.CompletedProcess(argv, 0, stdout, b"")
+        with patch("adapters.subprocess.run", side_effect=success) as run:
+            self.assertEqual(sender("staff", "text", "模拟文本", "attempt1"), "id01")
+            self.assertFalse(Path(run.call_args.args[0][-1]).exists())
+            image = self.directory / "verified.png"
+            image.write_bytes(PNG)
+            self.assertEqual(sender("staff", "image", image, "attempt2"), "id01")
+            response["chat_id"] = "different-group"
+            with self.assertRaises(WelcomeError):
+                sender("staff", "image", image, "attempt3")
+            response["chat_id"] = "test-group"
+            response.pop("message_id")
+            with self.assertRaises(WelcomeError):
+                sender("staff", "text", "模拟文本", "attempt4")
+            before = run.call_count
+            program.write_text("# replaced fixture\n")
+            with self.assertRaises(WelcomeError):
+                sender("staff", "text", "模拟文本", "attempt5")
+            self.assertEqual(before, run.call_count)
+
+
+if __name__ == "__main__":
+    unittest.main()

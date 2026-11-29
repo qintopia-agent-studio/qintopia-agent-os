@@ -28,6 +28,7 @@ prompt_sections:
 
 allowed_capabilities:
   - skills/qintopia-tuya-sensors
+  - skills/resident-welcome-card
   - internal operations drafts
   - reviewed scheduled operations scripts
   - workflow support for activity and resident operations

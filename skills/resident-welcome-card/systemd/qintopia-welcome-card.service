@@ -1,0 +1,25 @@
+[Unit]
+Description=Qintopia shared resident welcome card service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=qintopia-welcome-card
+Group=qintopia-welcome-card-clients
+UMask=0077
+Environment=HOME=/var/lib/qintopia-welcome-card
+ExecStart=/usr/bin/python3 -B /opt/qintopia/welcome-card/release/skills/resident-welcome-card/welcome_host.py --config /etc/qintopia/welcome-card/host.json
+Restart=on-failure
+RestartSec=5s
+RuntimeDirectory=qintopia-welcome-card
+RuntimeDirectoryMode=0750
+StateDirectory=qintopia-welcome-card
+StateDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

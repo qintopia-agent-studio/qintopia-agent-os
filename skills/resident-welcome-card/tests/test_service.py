@@ -1,0 +1,184 @@
+import concurrent.futures
+import hashlib
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock
+
+PACKAGE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PACKAGE))
+from service import WelcomeCardService, WelcomeError
+from support import MemoryLedger, MemoryProvider
+
+
+class ServiceTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.spool = Path(temp.name).resolve()
+        self.provider = MemoryProvider()
+        self.ledger = MemoryLedger()
+        self.render = Mock(wraps=self.provider.render)
+        self.service = WelcomeCardService(self.ledger, self.provider, self.render, self.provider,
+                                          self.spool, "fixture-v1")
+
+    def run_card(self, who="silaoshi", send=False):
+        return self.service.process("recFixture", "send_if_allowed" if send else "card_only",
+                                    "room" if send else None, lambda *_: (who, {"scope": "assigned_work", "owner": who}))
+
+    def test_two_workers_one_upload_same_verified_artifact(self):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(self.run_card, ["silaoshi", "anan"]))
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(self.provider.appends, 1)
+        self.assertEqual(self.render.call_count, 1)
+        self.assertFalse(list(self.spool.glob("*.png")))
+        self.assertEqual(self.provider.sends, [])
+
+    def test_lost_append_reply_resolves_from_bytes_at_original_field(self):
+        append = self.provider.append
+        def lost_reply(*args):
+            append(*args)
+            raise TimeoutError()
+        self.provider.append = lost_reply
+        self.assertEqual(self.run_card()["card_status"], "stored")
+        self.assertEqual(self.provider.appends, 1)
+        self.assertFalse(list(self.spool.glob("*.png")))
+
+    def test_uncertain_append_and_bad_remote_bytes_retain_file_for_recovery(self):
+        reconcile = self.provider.reconcile
+        self.provider.reconcile = Mock(return_value=None)
+        with self.assertRaisesRegex(WelcomeError, "upload_unconfirmed"):
+            self.run_card()
+        local, = self.spool.glob("*.png")
+        original = local.read_bytes()
+        with self.assertRaisesRegex(WelcomeError, "attachment_needs_review"):
+            self.run_card("anan")
+        def bad_copy(ref, digest, output, token_hash):
+            output.write_bytes(original + b"different")
+            return "untrusted"
+        self.provider.reconcile = bad_copy
+        with self.assertRaisesRegex(WelcomeError, "upload_unconfirmed"):
+            self.run_card()
+        self.assertEqual(local.read_bytes(), original)
+        self.provider.reconcile = reconcile
+        self.assertEqual(self.run_card("anan")["card_status"], "stored")
+        self.assertFalse(local.exists())
+        self.assertEqual(self.provider.appends, 1)
+        self.assertEqual(self.render.call_count, 1)
+
+    def test_verified_historical_card_can_be_adopted_and_sent_without_render_or_append(self):
+        output = self.spool / "fixture"
+        self.provider.render("fixture", {}, output)
+        raw = output.read_bytes()
+        output.unlink()
+        digest = hashlib.sha256(raw).hexdigest()
+        self.provider.images["recFixture", digest] = raw
+        def historical(record, revision, template, destination, known_attachments=()):
+            destination.write_bytes(raw)
+            return digest, "simulated-attachment"
+        self.provider.historical = historical
+        self.assertEqual(self.run_card(send=True)["delivery_status"], "sent")
+        self.assertEqual(self.run_card("anan")["artifact_ref"], self.ledger.artifact)
+        self.assertFalse(self.render.called)
+        self.assertEqual(self.provider.appends, 0)
+
+    def test_revoked_after_upload_claim_releases_only_unsubmitted_attempt(self):
+        valid = True
+        def authorization(*_):
+            if not valid:
+                raise PermissionError("revoked")
+            return "silaoshi", {"scope": "assigned_work", "owner": "silaoshi"}
+        step = self.ledger.step
+        def revoke(operation, **args):
+            nonlocal valid
+            result = step(operation, **args)
+            if operation == "begin_upload":
+                valid = False
+            return result
+        self.ledger.step = revoke
+        with self.assertRaises(PermissionError):
+            self.service.process("recFixture", authorize=authorization)
+        self.assertEqual(self.provider.appends, 0)
+        self.assertEqual(self.ledger.status, "prepared")
+        self.assertEqual(len(list(self.spool.glob("*.png"))), 1)
+        self.ledger.step = step
+        valid = True
+        self.assertEqual(self.service.process("recFixture", authorize=authorization)["card_status"], "stored")
+        self.assertFalse(list(self.spool.glob("*.png")))
+
+    def test_restart_cleans_orphan_scratch_but_preserves_pending_card_and_active_worker(self):
+        import fcntl
+        stale = self.spool / ("scratch-" + "a" * 64)
+        active = self.spool / ("scratch-" + "b" * 64)
+        pending = self.spool / (self.ledger.work + ".png")
+        for directory in [stale, active]:
+            directory.mkdir()
+            (directory / "verified.png").write_bytes(b"transient download")
+        pending.write_bytes(b"uncertain persistent card")
+        with self.service.record_lock("b" * 64) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            WelcomeCardService(self.ledger, self.provider, self.render, self.provider, self.spool, "fixture-v1")
+        self.assertFalse(stale.exists())
+        self.assertTrue(active.exists())
+        self.assertEqual(pending.read_bytes(), b"uncertain persistent card")
+
+    def test_attachment_removed_between_archiving_and_send_is_not_dispatched(self):
+        original = self.provider.reconcile
+        def reconcile(record, digest, output, token_hash):
+            if token_hash:
+                self.provider.images.clear()
+            return original(record, digest, output, token_hash)
+        self.provider.reconcile = reconcile
+        with self.assertRaisesRegex(WelcomeError, "attachment_needs_review"):
+            self.run_card(send=True)
+        self.assertEqual(self.provider.sends, [])
+        self.assertEqual(self.provider.appends, 1)
+
+    def test_removed_registered_attachment_requires_review_without_regeneration(self):
+        self.run_card()
+        self.provider.images.clear()
+        with self.assertRaisesRegex(WelcomeError, "attachment_needs_review"):
+            self.run_card("anan", send=True)
+        self.assertEqual(self.render.call_count, 1)
+        self.assertEqual(self.provider.appends, 1)
+        self.assertEqual(self.provider.sends, [])
+
+    def test_source_change_during_render_prevents_append_or_send(self):
+        read = self.provider.read
+        self.provider.read = Mock(side_effect=[read("r"), {**read("r"), "consent": False}])
+        with self.assertRaisesRegex(WelcomeError, "consent_required"):
+            self.run_card(send=True)
+        self.assertEqual(self.provider.appends, 0)
+        self.assertEqual(self.provider.sends, [])
+
+    def test_unknown_image_send_never_replays_and_second_part_keeps_its_own_receipt(self):
+        def sender(target, part, content, attempt):
+            self.provider.sends.append(part)
+            if part == "image":
+                raise TimeoutError()
+            return "simulated-receipt"
+        publisher = Mock(side_effect=sender)
+        publisher.target_binding = self.provider.target_binding
+        self.service.sender = publisher
+        self.assertEqual(self.run_card(send=True)["delivery_status"], "unknown")
+        self.assertEqual(self.run_card("anan", send=True)["delivery_status"], "unknown")
+        self.assertEqual(self.provider.sends, ["image", "text"])
+
+    def test_target_review_for_second_part_preserves_first_receipt(self):
+        step = self.ledger.step
+        def blocked_text(operation, **args):
+            if operation == "begin_send" and args["part"] == "text":
+                raise WelcomeError("approval_required")
+            return step(operation, **args)
+        self.ledger.step = blocked_text
+        self.assertEqual(self.run_card(send=True)["delivery_status"], "partially_sent_awaiting_approval")
+        self.assertEqual(self.provider.sends, ["image"])
+        self.ledger.step = step
+        self.assertEqual(self.run_card("anan", send=True)["delivery_status"], "sent")
+        self.assertEqual(self.provider.sends, ["image", "text"])
+
+
+if __name__ == "__main__":
+    unittest.main()

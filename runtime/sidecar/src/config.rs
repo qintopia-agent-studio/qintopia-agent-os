@@ -431,6 +431,8 @@ pub enum Command {
         #[arg(long)]
         username: String,
     },
+    /// Execute one private shared welcome-card ledger transaction from stdin.
+    SharedWelcomeCardLedger,
     /// Serve the synthetic welcome workbench/receiver on literal loopback only.
     RunWelcomeLocal {
         #[arg(long, default_value_t = 18870)]

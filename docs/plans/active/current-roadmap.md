@@ -2,6 +2,10 @@
 
 Updated: 2026-09-25
 
+2026-11-29 欢迎卡成品归档到飞书入住申请。首批共享入口覆盖四老师与岸岸，两位分别授权。历史回填已核验，生产安装按负责人决定暂缓。
+[共享入口](shared-resident-welcome-card.md) ·
+[历史回填结果](../../reports/2026-11-29-resident-welcome-card-backfill.md)
+
 Foundation/welcome, Anan/PMS and Green PMS have completed the agreed local integration.
 Agent OS is closing its single PR #721; Green PMS feature and acceptance docs are
 merged. See the [coordination plan](agent-os-dual-track-coordination.md) for exact

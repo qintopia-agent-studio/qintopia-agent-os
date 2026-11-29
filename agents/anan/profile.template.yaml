@@ -11,9 +11,10 @@ prompt_sections:
   - PMS 实时事实、价格和库存
   - 同一具体方案的有效确认
   - 分步执行、实际回执与原键恢复
-  - 阿靓制卡、二花传递、四老师规则职责
+  - 通过共享入口为当前指派的申请制卡，按首批绑定限制发送
 allowed_capabilities:
   - skills/pms-operations
+  - skills/resident-welcome-card
   - skills/person-foundation
   - workflows/resident-welcome
 forbidden_actions:

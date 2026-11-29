@@ -135,6 +135,43 @@ assertSuccess(
   ["skills/person-foundation/__init__.py"],
   ["hermes-anan", "hermes-erhua"]
 );
+const welcomeCard = "skills/resident-welcome-card";
+const welcomeGateways = ["hermes-anan", "hermes-silaoshi"];
+const welcomeCardRoutes = [
+  [welcomeGateways, ["__init__.py", "plugin.yaml"]],
+  [[...welcomeGateways, "qintopia-system-services"], ["profile_access.py"]],
+  [["hermes-anan"], ["profiles/anan.json"]],
+  [["hermes-silaoshi"], ["profiles/silaoshi.json"]],
+  [
+    ["qintopia-system-services"],
+    [
+      "adapters.py",
+      "renderer_v10.py",
+      "service.py",
+      "systemd/qintopia-welcome-card.service",
+      "welcome_host.py",
+      "workflow_client.py",
+    ],
+  ],
+  [
+    [],
+    [
+      "manifest.yaml",
+      "render_profile.py",
+      "tests/official_hermes_smoke.py",
+      "tests/support.py",
+      "tests/test_adapters.py",
+      "tests/test_profile_access.py",
+      "tests/test_service.py",
+    ],
+  ],
+];
+for (const [targets, files] of welcomeCardRoutes) {
+  for (const file of files) {
+    assertSuccess(`welcome-card ${file}`, [`${welcomeCard}/${file}`], targets);
+  }
+}
+assertFailure("unassigned-welcome-card-runtime", [`${welcomeCard}/new_worker.py`]);
 assertSuccess(
   "shared-sensor-skill-consumers",
   ["skills/qintopia-tuya-sensors/manifest.yaml"],
