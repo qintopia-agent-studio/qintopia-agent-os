@@ -5,6 +5,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import sensors
@@ -91,6 +92,11 @@ TEST_DSN = os.getenv("SENSOR_HISTORY_TEST_DSN") or (
 class HistoryDatabase(unittest.TestCase):
     def setUp(self):
         import psycopg
+
+        chart_font = Path(__file__).with_name("fixtures") / "chart-test.otf"
+        font_config = patch.dict(os.environ, {"SENSOR_HISTORY_FONT": str(chart_font)})
+        font_config.start()
+        self.addCleanup(font_config.stop)
 
         self.db = lambda: psycopg.connect(
             TEST_DSN,

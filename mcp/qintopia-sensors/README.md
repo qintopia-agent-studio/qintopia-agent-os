@@ -24,6 +24,14 @@ python3 -B -m unittest discover -s mcp/qintopia-sensors/tests -v
 
 测试使用模拟设备注册表和云端结果。Hermes 回读、实际设备查询与生产切换属于独立的发布验收。
 
+数据库绘图用例固定使用
+`tests/fixtures/chart-test.otf`，包含曲线标签、测试区域及坐标所需的字形。它由 Noto Sans
+CJK SC Regular 2.004 裁剪并更名为 Qintopia Chart
+Test。正式服务使用主机的中文字体。[字体原件][chart-font]、[SIL 开放字体许可证](tests/fixtures/OFL.txt)
+
+[chart-font]:
+  https://github.com/notofonts/noto-cjk/blob/523d033d6cb47f4a80c58a35753646f5c3608a78/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf
+
 订阅适配器沿用现有接收器的 `pulsar-client==3.5.0` 和
 `pycryptodome==3.23.0`。普通查询和离线规则测试只加载各自需要的依赖。
 
