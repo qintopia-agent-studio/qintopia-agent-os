@@ -50,6 +50,24 @@ async def trusted_chart(digest):
     return data
 
 
+def upload_image(chart):
+    # Each transfer gets its own checksum, including when two chats request the same plot.
+    # A JPEG comment has no effect on the decoded pixels.
+    nonce = os.urandom(32)
+    if not chart.startswith(b"\xff\xd8") or not chart.endswith(b"\xff\xd9"):
+        raise ValueError("invalid_chart_jpeg")
+    data = (
+        chart[:-2]
+        + b"\xff\xfe"
+        + (len(nonce) + 2).to_bytes(2, "big")
+        + nonce
+        + chart[-2:]
+    )
+    if len(data) > MAX_IMAGE:
+        raise ValueError("chart_too_large")
+    return data
+
+
 def https(url):
     u = urlsplit(url)
     if (
@@ -147,11 +165,23 @@ class ChartReplies:
             outer = {k.lower(): v for k, v in envelope.items()}
             for row in outer.get("data", []):
                 event = {k.lower(): v for k, v in row.items()}
-                waiting = self.pending.get(event.get("requestid"))
-                if waiting and not waiting.done():
-                    waiting.set_result(
-                        {k.lower(): v for k, v in event["msgdata"].items()}
+                pending = self.pending.get(event.get("requestid"))
+                if not pending:
+                    continue
+                waiting, md5, size, filename, guid = pending
+                fields = {k.lower(): v for k, v in event["msgdata"].items()}
+                if (
+                    not waiting.done()
+                    and event.get("guid", outer.get("guid", guid)) == guid
+                    and fields.get("filename", filename) == filename
+                    and str(fields.get("filemd5", "")).lower() == md5
+                    and str(fields.get("filesize", "")) == str(size)
+                    and all(
+                        isinstance(fields.get(k), str) and 0 < len(fields[k]) <= 4096
+                        for k in ("fileaeskey", "fileid")
                     )
+                ):
+                    waiting.set_result(fields)
 
     async def deliver(self, adapter, event, chat, digest):
         from aiohttp import ClientSession, ClientTimeout, FormData
@@ -177,7 +207,8 @@ class ChartReplies:
             ).success
         ):
             raise ValueError("contact_denied")
-        data = await trusted_chart(digest)
+        data = upload_image(await trusted_chart(digest))
+        md5 = hashlib.md5(data).hexdigest()
         filename = digest + ".jpg"
         # Claim before any external write. Lost receipts, process death or duplicate callbacks
         # cannot repeat an upload/send for this inbound event and image.
@@ -227,16 +258,12 @@ class ChartReplies:
                 if not isinstance(rid, str) or not rid.strip() or rid in self.pending:
                     raise ValueError("invalid_correlation")
                 future = asyncio.get_running_loop().create_future()
-                self.pending[rid] = future
+                self.pending[rid] = (future, md5, len(data), filename, q.guid)
             try:
                 fields = await asyncio.wait_for(future, 45)
             finally:
                 self.pending.pop(rid, None)
-            if (
-                fields.get("filemd5", "").lower() != hashlib.md5(data).hexdigest()
-                or int(fields["filesize"]) != len(data)
-                or not self.allowed(adapter, event, chat)
-            ):
+            if not self.allowed(adapter, event, chat):
                 raise ValueError("callback_or_origin_mismatch")
             if (
                 self.recent[event][1] == "direct"

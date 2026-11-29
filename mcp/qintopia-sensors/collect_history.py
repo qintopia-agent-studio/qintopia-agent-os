@@ -150,6 +150,11 @@ def sync_device(db, get, device, model, now, retention, overlap, window, log):
     if saved and saved[0] > now:
         raise ValueError("clock_before_progress")
     pos = min(saved[0], max(floor, saved[0] - overlap)) if saved else floor
+    failed = db.execute(
+        "SELECT start_ms FROM sync_failures WHERE device_id=%s", (did,)
+    ).fetchone()
+    if failed:
+        pos = min(pos, failed[0])
     while pos < now:
         expired = pos < floor
         limit = floor if expired else min(now, pos + window)
@@ -197,6 +202,7 @@ def sync_device(db, get, device, model, now, retention, overlap, window, log):
                         end_ms=end,
                         status="failed",
                         error=error_code(exc),
+                        remaining_until_ms=now,
                     )
                 )
                 raise

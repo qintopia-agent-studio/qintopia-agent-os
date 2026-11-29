@@ -10,7 +10,12 @@ from PIL import Image, ImageDraw, ImageFont
 from history_store import CODES
 
 COLORS = ("#ad4b24", "#16716c")
-GAPS = {"no_report": "#e2e7e9", "pending": "#f8e8cb", "expired": "#e7dfed"}
+GAPS = {
+    "no_report": "#e2e7e9",
+    "pending": "#f8e8cb",
+    "expired": "#e7dfed",
+    "unassigned": "#d9e9e1",
+}
 
 
 def font(size):
@@ -36,9 +41,18 @@ def render(day, start, end, series):
         font=sub,
         fill="#53635f",
     )
-    for i, (kind, label) in enumerate(
-        (("no_report", "无新上报"), ("pending", "尚未同步"), ("expired", "云端已过期"))
+    legend = [
+        ("no_report", "无新上报"),
+        ("pending", "尚未同步"),
+        ("expired", "云端已过期"),
+    ]
+    if any(
+        span["status"] == "unassigned"
+        for summary, _ in series
+        for span in summary["coverage"]
     ):
+        legend.append(("unassigned", "设备未在此区"))
+    for i, (kind, label) in enumerate(legend):
         x = 47 + i * 185
         draw.rectangle((x, 144, x + 23, 161), fill=GAPS[kind], outline="#9caaa5")
         draw.text((x + 32, 133), label, font=tick, fill="#394744")

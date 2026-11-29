@@ -12,7 +12,7 @@ GRANT USAGE ON SCHEMA qintopia_environment TO qt_sensor_history_reader, qt_senso
 GRANT SELECT ON qintopia_environment.observations, qintopia_environment.coverage,
     qintopia_environment.progress, qintopia_environment.sync_failures TO qt_sensor_history_reader;
 GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA qintopia_environment TO qt_sensor_history_writer;
-GRANT UPDATE (value,unit) ON qintopia_environment.observations TO qt_sensor_history_writer;
+GRANT UPDATE (value,unit,source) ON qintopia_environment.observations TO qt_sensor_history_writer;
 GRANT UPDATE (setting) ON qintopia_environment.unit_reports TO qt_sensor_history_writer;
 GRANT UPDATE (next_ms,area,cloud_floor_ms,updated_at) ON qintopia_environment.progress TO qt_sensor_history_writer;
 GRANT UPDATE, DELETE ON qintopia_environment.sync_failures TO qt_sensor_history_writer;

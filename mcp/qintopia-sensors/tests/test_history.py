@@ -8,9 +8,10 @@ from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import sensors
+from acceptance_export import SOURCE, reconcile
 from collect_history import report_pages, run_cycle
 from history_query import largest_rise, metric, read_history
-from history_store import MINUTE, day_bounds, lock_device
+from history_store import MINUTE, cover, day_bounds, lock_device, write_rows
 
 
 class PageContract(unittest.TestCase):
@@ -287,3 +288,116 @@ class HistoryDatabase(unittest.TestCase):
         self.assertEqual(before["metrics"]["humidity_value"]["count"], 1)
         self.assertEqual(after["metrics"]["humidity_value"]["count"], 2)
         self.assertEqual(after["metrics"]["temp_current"]["count"], 0)
+
+    def test_export_repairs_only_after_cloud_check_and_retains_unit_provenance(self):
+        device = self.devices[0]
+        did, area = device["device_id"], device["area"]
+        key = (did, "temp_current", self.start + MINUTE)
+        records = {key: (area, 210, 21, "℃")}
+        with self.db() as db:
+            write_rows(db, [(*key, area, 210, None, None)], "cloud")
+            with self.assertRaisesRegex(ValueError, "cloud_window_unchecked"):
+                reconcile(db, records, {area: did}, apply=True)
+            cover(db, did, area, self.start, self.end, "cloud")
+            result = reconcile(db, records, {area: did}, apply=True)
+            self.assertEqual((result["added"], result["unit_confirmed"]), (0, 1))
+            self.assertEqual(
+                db.execute(
+                    "SELECT source FROM observations WHERE device_id=%s", (did,)
+                ).fetchone()[0],
+                "cloud+" + SOURCE,
+            )
+            self.assertEqual(
+                reconcile(db, records, {area: did}, apply=True)["unit_confirmed"], 0
+            )
+
+    def test_updated_relocation_clips_old_observations_and_coverage(self):
+        device = self.devices[0]
+        old = device["area"]
+        moved = self.start + 30 * MINUTE
+
+        def page(path):
+            points = (
+                [moved - 1, moved, moved + 1] if device["device_id"] in path else []
+            )
+            return {
+                "result": {
+                    "hasMore": False,
+                    "logs": [
+                        dict(eventTime=ms, code="humidity_value", value=420)
+                        for ms in points
+                    ],
+                }
+            }
+
+        self.assertTrue(self.tick(page))
+        device["area"] = "新区域" + self.prefix
+        device["history_areas"] = [
+            dict(from_ms=0, area=old),
+            dict(from_ms=moved, area=device["area"]),
+        ]
+        old_result, new_result = read_history(
+            [old, device["area"]],
+            "2026-11-28",
+            self.devices,
+            self.model,
+            at="00:30",
+            database=self.db,
+        )["devices"]
+        self.assertEqual(old_result["metrics"]["humidity_value"]["count"], 1)
+        self.assertEqual(
+            old_result["metrics"]["humidity_value"]["at_minute"]["coverage"],
+            "unassigned",
+        )
+        self.assertEqual(new_result["metrics"]["humidity_value"]["count"], 0)
+        self.assertEqual(
+            new_result["metrics"]["humidity_value"]["at_minute"]["coverage"], "pending"
+        )
+
+    def test_first_failed_window_retains_unread_tail_until_recovery(self):
+        device = self.devices[0]
+        attempts = []
+
+        def read(path):
+            query = parse_qs(urlsplit(path).query)
+            attempts.append(int(query["start_time"][0]))
+            if len(attempts) == 1:
+                raise sensors.QueryError("涂鸦 HTTP 503。")
+            return {"result": {"hasMore": False, "logs": []}}
+
+        def run(now):
+            return run_cycle(
+                read,
+                [device],
+                self.model,
+                now=now,
+                retention=60 * MINUTE,
+                overlap=MINUTE,
+                window=20 * MINUTE,
+                database=self.db,
+                log=self.logs.append,
+            )
+
+        self.assertFalse(run(self.now))
+        failed = next(r for r in self.logs if r["status"] == "failed")
+        self.assertEqual(
+            (failed["start_ms"], failed["end_ms"], failed["remaining_until_ms"]),
+            (self.start, self.start + 20 * MINUTE, self.now),
+        )
+        self.assertTrue(run(self.now + MINUTE))
+        self.assertEqual(attempts[:2], [self.start, self.start + MINUTE])
+        with self.db() as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT start_ms,end_ms FROM coverage WHERE device_id=%s AND source='expired'",
+                    (device["device_id"],),
+                ).fetchall(),
+                [(self.start, self.start + MINUTE)],
+            )
+            self.assertEqual(
+                db.execute(
+                    "SELECT next_ms FROM progress WHERE device_id=%s",
+                    (device["device_id"],),
+                ).fetchone()[0],
+                self.now + MINUTE,
+            )

@@ -89,7 +89,9 @@ def write_rows(db, rows, source):
             (device_id,code,reported_ms,area,raw_value,value,unit,source)
             VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT (device_id,code,reported_ms) DO UPDATE
-            SET value=EXCLUDED.value,unit=EXCLUDED.unit
+            SET value=EXCLUDED.value,unit=EXCLUDED.unit,
+                source=CASE WHEN observations.source=EXCLUDED.source THEN observations.source
+                            ELSE observations.source || '+' || EXCLUDED.source END
             WHERE observations.unit IS NULL AND EXCLUDED.unit IS NOT NULL
               AND observations.raw_value=EXCLUDED.raw_value AND observations.area=EXCLUDED.area""",
             [(*r, source) for r in rows],

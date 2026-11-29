@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import io
 import os
 import sys
 import tempfile
@@ -63,6 +64,12 @@ class ChartReplyTest(unittest.IsolatedAsyncioTestCase):
         session = MagicMock()
         session.__aenter__.return_value = session
         stages = []
+        uploaded = []
+
+        class Upload:
+            def add_field(_, field, value, **options):
+                if field == "file":
+                    uploaded.append(value)
 
         async def post(_, url, token, **args):
             if "data" in args:
@@ -72,23 +79,20 @@ class ChartReplyTest(unittest.IsolatedAsyncioTestCase):
             stages.append(body["method"])
             if body["method"] == "/cloud/cdnUploadByUrlAsync":
                 # Return the upload callback before the HTTP handler has stored its request ID.
-                self.task = asyncio.create_task(
-                    receiver.callback(
-                        {
-                            "data": [
-                                {
-                                    "requestId": "test-upload",
-                                    "msgData": {
-                                        "fileAesKey": "fixture",
-                                        "fileId": "fixture",
-                                        "fileMd5": hashlib.md5(self.bytes).hexdigest(),
-                                        "fileSize": len(self.bytes),
-                                    },
-                                }
-                            ]
-                        }
-                    )
-                )
+                async def callback():
+                    for data in (self.bytes, uploaded[0]):
+                        fields = dict(
+                            fileAesKey="fixture",
+                            fileId="fixture",
+                            fileMd5=hashlib.md5(data).hexdigest(),
+                            fileSize=len(data),
+                        )
+                        row = dict(requestId="test-upload", cmd=20000, msgData=fields)
+                        await receiver.callback(dict(code=0, data=[row]))
+                        if data == self.bytes:
+                            self.assertFalse(receiver.pending["test-upload"][0].done())
+
+                self.task = asyncio.create_task(callback())
                 return {"requestId": "test-upload"}
             self.assertEqual(body["params"]["toId"], "friend")
             return {"isSendSuccess": 1}
@@ -111,7 +115,12 @@ class ChartReplyTest(unittest.IsolatedAsyncioTestCase):
             ),
             patch.object(replies, "trusted_chart", AsyncMock(return_value=self.bytes)),
             patch.object(replies, "post", post),
-            patch.object(replies, "response_bytes", AsyncMock(return_value=self.bytes)),
+            patch.object(
+                replies,
+                "response_bytes",
+                AsyncMock(side_effect=lambda *args: uploaded[0]),
+            ),
+            patch("aiohttp.FormData", Upload),
             patch("aiohttp.ClientSession", return_value=session),
         ):
             self.assertTrue(await self.adapter._send_image_batch(event))
@@ -120,6 +129,24 @@ class ChartReplyTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             stages, ["temp", "/cloud/cdnUploadByUrlAsync", "/msg/sendImage"]
         )
+        self.assertNotEqual(uploaded[0], self.bytes)
+
+    def test_transfer_comments_preserve_pixels_with_unique_receipts(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("image rendering environment required")
+        original = io.BytesIO()
+        Image.new("RGB", (16, 16), "green").save(original, format="JPEG")
+        content = original.getvalue()
+        first, second = (replies.upload_image(content) for _ in range(2))
+        self.assertNotEqual(first, second)
+        for data in (first, second):
+            with (
+                Image.open(io.BytesIO(data)) as image,
+                Image.open(io.BytesIO(content)) as source,
+            ):
+                self.assertEqual(image.tobytes(), source.tobytes())
 
     async def test_group_gate_and_unconfirmed_file_stays_claimed(self):
         receiver = self.adapter._chart_replies

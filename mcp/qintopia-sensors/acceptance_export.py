@@ -14,6 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sensors
 from collect_history import numeric, scaled
+from history_query import spans
 from history_store import (
     CODES,
     area_windows,
@@ -129,11 +130,23 @@ def reconcile(db, records, binding, apply=False):
         if apply:
             if extras or differing - unknown:
                 raise ValueError("stored_export_disagreement")
-            write_rows(
-                db, [(*k, *records[k]) for k in sorted(missing | unknown)], SOURCE
-            )
-            for did in binding.values():
-                area = next(v[0] for k, v in records.items() if k[0] == did)
+            repairs = missing | unknown
+            affected = {k[0]: records[k][0] for k in repairs}
+            for did, area in affected.items():
+                floor = db.execute(
+                    "SELECT cloud_floor_ms FROM progress WHERE device_id=%s", (did,)
+                ).fetchone()
+                coverage = db.execute(
+                    """SELECT start_ms,end_ms,source FROM coverage
+                    WHERE device_id=%s AND area=%s AND start_ms<%s AND end_ms>%s
+                    AND source IN ('cloud','expired')""",
+                    (did, area, end, start),
+                ).fetchall()
+                evidence = spans(start, end, coverage, floor[0] if floor else 0)
+                if any(state == "pending" for _, _, state in evidence):
+                    raise ValueError("cloud_window_unchecked")
+            write_rows(db, [(*k, *records[k]) for k in sorted(repairs)], SOURCE)
+            for did, area in affected.items():
                 cover(db, did, area, start, end, SOURCE)
             result.update(added=len(missing), unit_confirmed=len(unknown))
         return result

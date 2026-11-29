@@ -7,23 +7,34 @@ from collections import defaultdict
 from datetime import datetime
 
 import sensors
-from history_store import CODES, MINUTE, climate_devices, connect, day_bounds
+from history_store import (
+    CODES,
+    MINUTE,
+    area_windows,
+    climate_devices,
+    connect,
+    day_bounds,
+)
 
 GAP = 30 * MINUTE
 
 
-def spans(start, end, coverage, floor):
+def spans(start, end, coverage, floor, assigned=None):
     bounds = {start, end}
     if start < floor < end:
         bounds.add(floor)
     for a, b, _ in coverage:
         bounds.update((max(start, a), min(end, b)))
+    for a, b in assigned or ():
+        bounds.update((a, b))
     result = []
     edges = sorted(bounds)
     for a, b in zip(edges, edges[1:]):
         sources = {s for x, y, s in coverage if x <= a and b <= y}
         status = (
-            "complete"
+            "unassigned"
+            if assigned is not None and not any(x <= a < y for x, y in assigned)
+            else "complete"
             if sources - {"expired"}
             else "expired"
             if "expired" in sources or b <= floor
@@ -169,6 +180,19 @@ def read_history(areas, date, devices, profiles, at=None, database=None):
             labels = [name for name in names if sensors.lookup_key(name) == key]
             if not labels:
                 raise sensors.QueryError("历史登记中找不到该区域，请先核对区域名称。")
+            assigned = {}
+            expected = set()
+            for device, _ in climate:
+                did = device["device_id"]
+                timeline = device.get("history_areas")
+                if timeline:
+                    since = max(start, timeline[0]["from_ms"])
+                    active = area_windows(device, since, end) if since < end else []
+                    assigned[did] = [(a, b) for area, a, b in active if area in labels]
+                    if assigned[did]:
+                        expected.add(did)
+                elif device["area"] in labels:
+                    expected.add(did)
             records = db.execute(
                 """SELECT device_id,code,reported_ms,value,unit FROM observations
                 WHERE area=ANY(%s) AND reported_ms>=%s AND reported_ms<%s ORDER BY reported_ms""",
@@ -176,21 +200,18 @@ def read_history(areas, date, devices, profiles, at=None, database=None):
             ).fetchall()
             data = defaultdict(list)
             for did, code, ms, value, unit in records:
-                data[did, code].append((ms, display_value(code, value, unit)))
+                if did not in assigned or any(a <= ms < b for a, b in assigned[did]):
+                    data[did, code].append((ms, display_value(code, value, unit)))
             windows = defaultdict(list)
             for did, a, b, source in db.execute(
                 """SELECT device_id,start_ms,end_ms,source FROM coverage
                     WHERE area=ANY(%s) AND start_ms<%s AND end_ms>%s""",
                 (labels, end, start),
             ):
-                windows[did].append((a, b, source))
-            expected = set()
-            for d, _ in climate:
-                timeline = d.get("history_areas") or [{"from_ms": 0, "area": d["area"]}]
-                for i, h in enumerate(timeline):
-                    until = timeline[i + 1]["from_ms"] if i + 1 < len(timeline) else end
-                    if h["area"] in labels and h["from_ms"] < end and until > start:
-                        expected.add(d["device_id"])
+                for x, y in assigned.get(did, [(start, end)]):
+                    lo, hi = max(a, x), min(b, y)
+                    if lo < hi:
+                        windows[did].append((lo, hi, source))
             for n, did in enumerate(
                 sorted(expected | set(windows) | {k[0] for k in data}), 1
             ):
@@ -199,7 +220,11 @@ def read_history(areas, date, devices, profiles, at=None, database=None):
                     (did,),
                 ).fetchone()
                 segments = spans(
-                    start, end, windows[did], progress[1] if progress else 0
+                    start,
+                    end,
+                    windows[did],
+                    progress[1] if progress else 0,
+                    assigned.get(did),
                 )
                 summary = {
                     "area": labels[0],
