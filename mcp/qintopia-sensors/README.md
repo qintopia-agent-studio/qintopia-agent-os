@@ -6,6 +6,10 @@ socket 请求共享查询服务。查询服务从涂鸦云读取已登记设备�
 
 ## Production Boundary
 
+历史工具 `read_environment_history(areas, date, at?)` 经同一个 socket 读取 Agent OS
+PostgreSQL，返回北京自然日内的温湿度图、范围、升温和空白。采集脚本 `collect_history.py`
+由一个系统定时器运行，单独持有写库身份。[历史采集、发布与回退](history-runbook.md)
+
 本包接管现行四个程序的源码。设备注册表由 `TUYA_DEVICES_FILE` 指定，服务从 systemd 的
 `CREDENTIALS_DIRECTORY` 读取
 `tuya.json`。线上 secrets、设备 ID 和云端状态保留在主机。MCP 调用方只能读取清单和状态。单个设备或属性查询失败时，仍保留成功的结果。

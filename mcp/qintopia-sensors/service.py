@@ -1,6 +1,9 @@
 """Local socket-activated, read-only interface for the registered Tuya sensors."""
 
 import json
+import base64
+import hashlib
+from collections import OrderedDict
 import os
 import socket
 import sys
@@ -13,15 +16,40 @@ import sensors
 
 class Reader:
     def __init__(self):
+        self._cloud = None
+        self.expires = 0
+        self.history_charts = OrderedDict()
+
+    @property
+    def cloud(self):
+        if self._cloud is not None:
+            return self._cloud
         path = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "tuya.json"
         credentials = json.loads(path.read_text(encoding="utf-8"))
         os.environ["TUYA_CLIENT_ID"] = credentials["client_id"]
         os.environ["TUYA_CLIENT_SECRET"] = credentials["client_secret"]
         try:
-            self.cloud = sensors.TuyaCloud()
+            self._cloud = sensors.TuyaCloud()
         finally:
             del os.environ["TUYA_CLIENT_ID"], os.environ["TUYA_CLIENT_SECRET"]
-        self.expires = 0
+        return self._cloud
+
+    def cached_chart(self, digest=None, encoded=None):
+        # Only database-rendered charts enter this bounded, service-owned reply cache.
+        # Gateways can forward a chart without treating arbitrary profile files as media.
+        now = time.monotonic()
+        cache = self.history_charts
+        while cache and next(iter(cache.values()))[0] <= now:
+            cache.popitem(last=False)
+        if encoded is not None:
+            digest = hashlib.sha256(base64.b64decode(encoded, validate=True)).hexdigest()
+            cache.pop(digest, None)
+            cache[digest] = (now + 1800, encoded)
+            while sum(len(item[1]) for item in cache.values()) > 16 * 1024 * 1024:
+                cache.popitem(last=False)
+        if digest not in cache:
+            raise sensors.QueryError("历史图表附件已过期，请重新查询。")
+        return {"ok":True, "chart_jpeg":cache[digest][1]}
 
     def sign_in(self):
         if self.cloud.token and time.monotonic() < self.expires:
@@ -48,8 +76,22 @@ class Reader:
 
     def handle(self, request):
         devices, profiles = sensors.load_registry()
+        if (isinstance(request,dict) and set(request)=={"op","digest"}
+                and request["op"]=="chart" and isinstance(request["digest"],str)):
+            return self.cached_chart(request["digest"])
         if request == {"op": "list"}:
             return {"ok": True, "devices": [{"name": d["name"], "area": d["area"]} for d in devices]}
+        if isinstance(request, dict) and request.get("op") == "history" and set(request) in (
+                {"op","areas","date"}, {"op","areas","date","at"}):
+            from history_query import read_history
+            try:
+                result = read_history(request["areas"], request["date"], devices, profiles, request.get("at"))
+                self.cached_chart(encoded=result["chart_jpeg"])
+                return result
+            except sensors.QueryError:
+                raise
+            except Exception:
+                raise sensors.QueryError("历史数据库或绘图服务暂不可用。") from None
         if request == {"op": "read", "all": True}:
             chosen = devices
         elif (isinstance(request, dict) and set(request) == {"op", "target"}

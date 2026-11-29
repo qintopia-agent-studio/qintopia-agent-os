@@ -5,6 +5,8 @@
 
 ## 包归属
 
+历史查询支持按北京自然日回看多个区域的温湿度和数据空白。两个渠道使用同一查询工具和图表数据。[上线和验收](../../mcp/qintopia-sensors/history-runbook.md)
+
 - 本包维护查询说明和[群通知文案](references/alarm-messages.json)。两位智能体的 profile 声明使用权限。
 - [传感器 MCP](../../mcp/qintopia-sensors/README.md) 维护查询接口、设备映射和数据换算。
 - [壁炉区报警工作流](../../workflows/fireplace-alarm/README.md)

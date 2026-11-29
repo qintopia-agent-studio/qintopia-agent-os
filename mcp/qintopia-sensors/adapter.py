@@ -1,19 +1,25 @@
 """Expose the host's registered sensor readings to Hermes over stdio."""
 import json
 import subprocess
+import base64
+import hashlib
+import os
+import tempfile
+from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
 
 server = MCPServer("qintopia-sensors", log_level="WARNING")
+SENSOR_CLI = "/usr/local/bin/qintopia-sensors"
 read_only = ToolAnnotations.model_validate({"readOnlyHint": True, "destructiveHint": False,
                                             "idempotentHint": True, "openWorldHint": False})
 
 
 def query(*arguments):
     try:
-        process = subprocess.run(["/usr/local/bin/qintopia-sensors", *arguments],
+        process = subprocess.run([SENSOR_CLI, *arguments],
                                  capture_output=True, text=True, timeout=95)
         result = json.loads(process.stdout)
         if isinstance(result, dict) and isinstance(result.get("ok"), bool):
@@ -37,6 +43,31 @@ def read_environment(area: str | None = None) -> dict:
 def list_sensor_areas() -> dict:
     """列出秦托邦已登记的传感器名称与区域，供查询新地点时使用。"""
     return query("list")
+
+
+@server.tool(annotations=read_only)
+def read_environment_history(areas: list[str], date: str, at: str | None = None) -> dict:
+    """按北京日期（YYYY-MM-DD 或「昨天」）读取区域温湿度、缺口和实测升温。at 可指定 HH:mm。返回原会话附件指令。"""
+    if not 1 <= len(areas) <= 4 or any(not a.strip() or len(a) > 128 for a in areas):
+        return {"ok": False, "error": "请选择一至四个已登记区域。"}
+    result = query("history", "--date="+date, *(["--at="+at] if at is not None else []), "--", *areas)
+    if not result.get("ok"):
+        return result
+    try:
+        data = base64.b64decode(result.pop("chart_jpeg"), validate=True)
+        if not data.startswith(b"\xff\xd8\xff") or not data.endswith(b"\xff\xd9"):
+            raise ValueError
+        home = Path(os.getenv("HERMES_HOME") or Path.home()/".hermes")
+        cache = home/"cache"/"images"/"sensor-history"
+        cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+        target = cache/(hashlib.sha256(data).hexdigest()+".jpg")
+        with tempfile.NamedTemporaryFile(dir=cache, delete=False) as f:
+            f.write(data)
+        os.replace(f.name,target)
+        result["reply_media"] = "MEDIA:"+str(target)
+        return result
+    except (OSError, KeyError, ValueError):
+        return {"ok":False, "error":"历史图表附件生成失败，请稍后重新查询。"}
 
 
 if __name__ == "__main__":

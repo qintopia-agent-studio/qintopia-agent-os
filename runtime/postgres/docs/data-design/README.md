@@ -19,6 +19,8 @@ Agent OS data layer.
 
 ## Versions
 
+- `2026-11-29.001`：[区域温湿度历史](2026-11-29-sensor-history.md)
+
 - `2026-09-24.004`:
   [Application readback and dispatch](2026-09-24-application-event-intake.md)
 

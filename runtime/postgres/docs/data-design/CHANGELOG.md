@@ -1,5 +1,9 @@
 # Data Design Changelog
 
+## 2026-11-29.001 — 区域温湿度历史
+
+登记设备上报、历史温标、冲突值、覆盖窗口和设备进度。[数据设计](2026-11-29-sensor-history.md)
+
 ## 2026-09-24.005 — Welcome matching and group presentations
 
 - Add expiring source hints and durable version-bound local presentations.

@@ -21,6 +21,8 @@ change production server files.
 
 ## Production Boundary
 
+二花回应历史温湿度时，图片取自本机传感器服务刚生成的图。QiWe 用已认证入站消息和原会话绑定回复，沿用临时文件、异步 CDN 上传、回调再发图的协议。入口和启用配置见[传感器历史发布说明](../../mcp/qintopia-sensors/history-runbook.md)。
+
 When group mentions stop receiving replies, distinguish process health, webhook
 delivery, model execution and channel delivery. `/health=ok` only proves the local HTTP
 listener. Compare fresh official Core status and PID identity, then the last real
