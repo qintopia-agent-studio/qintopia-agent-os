@@ -1,0 +1,21 @@
+[Unit]
+Description=Collect registered Tuya environmental reports into Agent OS PostgreSQL
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+User=qt-tuya-history
+LoadCredential=tuya.json:/etc/qintopia-tuya-sensors/secrets/tuya.json
+LoadCredential=history-dsn:/etc/qintopia-tuya-sensors/secrets/history-writer.dsn
+Environment=TUYA_DEVICES_FILE=/etc/qintopia-tuya-sensors/devices.json
+ExecStart=/usr/bin/python3 -IB /opt/qintopia-tuya-sensors/current/collect_history.py
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+TimeoutStartSec=90min
+UMask=0077

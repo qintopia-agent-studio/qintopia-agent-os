@@ -5,21 +5,22 @@ owner: PatrickLiveCool
 status: draft
 risk_level: medium
 description:
-  Read registered Tuya devices by area through the existing local socket and Hermes MCP
-  tools.
+  Read current Tuya readings and historical charts by area. A separate host collector
+  saves registered environmental reports in PostgreSQL.
 source:
   path: mcp/qintopia-sensors/adapter.py
-  reference: read_environment and list_sensor_areas on the existing sensor service
+  reference: existing local sensor service and both profiles' read-only MCP registration
   disposition: adopt
 production_boundary:
   external_sends: false
-  database_writes: false
-  runtime_profile: false
+  database_writes: true # standalone collector; the MCP and socket query role are read-only
+  runtime_profile: true # each Profile receives only its own history credential
   secrets: true
 validation:
   commands:
     - python3 -B -m unittest discover -s mcp/qintopia-sensors/tests -v
-dependencies: []
+dependencies:
+  - runtime/postgres
 next_actions:
   - Verify both scoped MCP registrations against a reviewed query-service release before
     cutover.

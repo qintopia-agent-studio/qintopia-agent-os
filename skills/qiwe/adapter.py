@@ -86,6 +86,7 @@ try:
         QiWeImageCallbackBridge,
         classify_async_image_callback,
     )
+    from .sensor_history_reply import ChartReplies, chart_digest, reply_event
     from .passive_pipeline import PassiveEventPipeline, PassivePipelineConfig
     from .nats_capture import (
         QiWeNatsCaptureConfig,
@@ -118,6 +119,7 @@ except ImportError:  # pragma: no cover - local tests import adapter.py directly
         QiWeImageCallbackBridge,
         classify_async_image_callback,
     )
+    from sensor_history_reply import ChartReplies, chart_digest, reply_event
     from nats_capture import (
         QiWeNatsCaptureConfig,
         QiWeNatsPublisher,
@@ -2024,6 +2026,7 @@ class QiWeAdapter(BasePlatformAdapter):
         self._auditor = QiWeAuditor(self.qiwe.state_dir, self.qiwe.audit_enabled)
         self._nats_capture = self._build_nats_capture()
         self._image_callback_bridge = self._build_image_callback_bridge(config)
+        self._chart_replies = ChartReplies()
         self._space_agent_completion = SpaceAgentCompletionServer.from_environment(llm)
         self._passive_pipeline = PassiveEventPipeline(
             PassivePipelineConfig(
@@ -2428,6 +2431,29 @@ class QiWeAdapter(BasePlatformAdapter):
     async def send_typing(self, chat_id: str, metadata=None) -> None:
         return None
 
+    async def _send_image_batch(self, event, *args, **kwargs):
+        # Hermes passes the actual inbound event here; send_image_file itself has no anchor.
+        token = reply_event.set((self, event.message_id, event.source.chat_id))
+        try:
+            return await super()._send_image_batch(event, *args, **kwargs)
+        finally:
+            reply_event.reset(token)
+
+    async def send_image_file(self, chat_id, image_path, caption=None, reply_to=None, metadata=None, **kwargs):
+        digest = chart_digest(image_path)
+        if digest is None:
+            return await super().send_image_file(chat_id, image_path, caption=caption,
+                                                 reply_to=reply_to, metadata=metadata, **kwargs)
+        origin = reply_event.get()
+        if not origin or origin[0] is not self or origin[2] != chat_id:
+            return SendResult(success=False, error="历史图需要从提问的原会话回复。")
+        try:
+            await self._chart_replies.deliver(self, origin[1], chat_id, digest)
+        except Exception as exc:
+            logger.warning("[qiwe] sensor chart delivery unconfirmed class=%s", type(exc).__name__)
+            return SendResult(success=False, error="历史图的企微送达尚未确认。")
+        return SendResult(success=True)
+
     async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:
         return {"name": str(chat_id), "type": "chat", "chat_id": str(chat_id)}
 
@@ -2586,6 +2612,10 @@ class QiWeAdapter(BasePlatformAdapter):
             )
 
         if image_callback_kind == "all":
+            if ingress_auth_verified and self._chart_replies.awaiting_callback():
+                task = asyncio.create_task(self._chart_replies.callback(envelope))
+                self._dispatch_tasks.add(task)
+                task.add_done_callback(self._dispatch_tasks.discard)
             parsed = ParsedQiWeMessage(
                 accepted=False,
                 reason="qiwe_async_callback",
@@ -2813,6 +2843,8 @@ class QiWeAdapter(BasePlatformAdapter):
             return {"ok": True, "accepted": True, "triggered": False, "reason": "duplicate_message"}
 
         self._auditor.record(parsed, decision="dispatch_scheduled")
+        if ingress_auth_verified:
+            self._chart_replies.remember(parsed.message_id, parsed.chat_id, parsed.conversation_type)
         task = asyncio.create_task(self._dispatch_message_safe(parsed))
         self._dispatch_tasks.add(task)
         task.add_done_callback(self._dispatch_tasks.discard)

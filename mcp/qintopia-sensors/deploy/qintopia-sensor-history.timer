@@ -1,0 +1,11 @@
+[Unit]
+Description=Incrementally collect environmental reports for all registered areas
+
+[Timer]
+OnCalendar=*-*-* *:00/15:00
+AccuracySec=10s
+Persistent=true
+Unit=qintopia-sensor-history.service
+
+[Install]
+WantedBy=timers.target

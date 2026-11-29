@@ -2,6 +2,33 @@
   "schema_version": 1,
   "businesses": [
     {
+      "id": "sensor-history",
+      "name": "区域温湿度历史",
+      "aliases": ["环境历史", "涂鸦历史"],
+      "scenarios": [
+        {
+          "id": "sensor-history/collect-query",
+          "name": "分页续采、按日读库与数据空白",
+          "aliases": ["温湿度曲线"],
+          "executor": "unittest",
+          "target": {
+            "path": "mcp/qintopia-sensors/tests/test_history.py",
+            "args": ["-v"],
+            "count_strategy": "unittest",
+            "cwd": "mcp/qintopia-sensors"
+          },
+          "requires": ["python", "docker", "postgres", "rust"],
+          "timeout_seconds": 300,
+          "required": true,
+          "boundary": {
+            "real": ["PostgreSQL 窗口提交、失败恢复、设备归属与绘图"],
+            "simulated": ["涂鸦分页上报"]
+          },
+          "notes": "Python 需安装 psycopg 和 Pillow，绘图需可用中文字体。"
+        }
+      ]
+    },
+    {
       "id": "erhua-morning-brief",
       "name": "二花早报文本发布",
       "aliases": ["早报", "二花早报", "morning brief"],
@@ -179,6 +206,25 @@
           "boundary": {
             "real": ["消息捕获授权、确认和超时规则"],
             "simulated": ["NATS 服务与真实 channel"]
+          }
+        },
+        {
+          "id": "qiwe/sensor-history-reply",
+          "name": "原会话历史曲线附件",
+          "aliases": ["温湿度图回复"],
+          "executor": "unittest",
+          "target": {
+            "path": "skills/qiwe/tests/test_sensor_history_reply.py",
+            "args": ["-v"],
+            "count_strategy": "unittest",
+            "cwd": "skills/qiwe"
+          },
+          "requires": ["python"],
+          "timeout_seconds": 120,
+          "required": true,
+          "boundary": {
+            "real": ["原会话限制、回调关联和重复投递抑制"],
+            "simulated": ["QiWe 网络与回执"]
           }
         },
         {
