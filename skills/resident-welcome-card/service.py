@@ -1,0 +1,285 @@
+"""One welcome-card operation. Only the protected host constructs these adapters."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+from uuid import UUID
+
+
+MAX_CARD_BYTES = 10 * 1024 * 1024
+PUBLIC_ERRORS = frozenset({
+    "invalid_request", "permission_denied", "case_not_ready", "scope_unavailable",
+    "source_changed", "consent_required", "ledger_unavailable", "renderer_unavailable",
+    "attachment_needs_review", "upload_unconfirmed", "artifact_conflict",
+    "approval_required", "operation_unavailable", "incomplete_configuration",
+})
+
+
+class WelcomeError(ValueError):
+    def __init__(self, code):
+        self.code = code if code in PUBLIC_ERRORS else "operation_unavailable"
+        super().__init__(self.code)
+
+
+class SidecarLedger:
+    """The service user owns the privileged DB connection; clients never receive it."""
+    def __init__(self, binary, environment=None):
+        self.binary = Path(binary)
+        if not self.binary.is_absolute():
+            raise WelcomeError("incomplete_configuration")
+        self.environment = dict(environment or {})
+
+    def step(self, operation, **arguments):
+        try:
+            result = subprocess.run(
+                [str(self.binary), "shared-welcome-card-ledger"], cwd="/",
+                input=json.dumps({"operation": operation, **arguments}, allow_nan=False).encode(),
+                capture_output=True, env=self.environment, timeout=30, check=False,
+            )
+            if result.returncode or len(result.stdout) > 65536:
+                raise WelcomeError("ledger_unavailable")
+            reply = json.loads(result.stdout)
+            if not reply["ok"]:
+                raise WelcomeError(reply["error"])
+            return reply["result"]
+        except (OSError, subprocess.TimeoutExpired, KeyError, json.JSONDecodeError) as error:
+            raise WelcomeError("ledger_unavailable") from error
+
+
+def png_hash(path):
+    size = path.stat().st_size
+    if not 8 < size <= MAX_CARD_BYTES:
+        raise WelcomeError("artifact_conflict")
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_CARD_BYTES + 1)
+    if len(raw) != size or not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise WelcomeError("artifact_conflict")
+    return hashlib.sha256(raw).hexdigest()
+
+
+class WelcomeCardService:
+    def __init__(self, ledger, provider, renderer, sender, spool_dir, template_version):
+        self.ledger = ledger
+        self.provider = provider
+        self.renderer = renderer
+        self.sender = sender
+        self.spool = Path(spool_dir)
+        if not self.spool.is_absolute() or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", template_version):
+            raise WelcomeError("incomplete_configuration")
+        self.spool.mkdir(mode=0o700, exist_ok=True)
+        st = self.spool.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+            raise WelcomeError("incomplete_configuration")
+        self.template = template_version
+        # A killed worker can strand source photos and verified downloads. Only
+        # remove scratch belonging to idle requests, never pending work UUID PNGs.
+        for scratch in self.spool.glob("scratch-*"):
+            key = scratch.name.removeprefix("scratch-")
+            if re.fullmatch(r"[0-9a-f]{64}", key):
+                with self.record_lock(key) as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue
+                    if scratch.is_dir() and not scratch.is_symlink():
+                        shutil.rmtree(scratch)
+
+    def record_lock(self, key):
+        fd = os.open(self.spool / (key + ".lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        return os.fdopen(fd, "rb")
+
+    def process(self, application_ref, mode="card_only", target=None, authorize=None):
+        if not (isinstance(application_ref, str) and re.fullmatch(r"rec[A-Za-z0-9]{1,100}", application_ref)
+                and mode in ("card_only", "send_if_allowed") and callable(authorize)):
+            raise WelcomeError("invalid_request")
+        if ((mode == "card_only" and target is not None)
+                or (mode == "send_if_allowed" and not (isinstance(target, str) and 0 < len(target) <= 80))):
+            raise WelcomeError("invalid_request")
+        profile = authorize(application_ref)
+        if not isinstance(profile, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", profile):
+            raise PermissionError("permission_denied")
+        # Serialize local scratch use across workers, while Postgres fences remote effects.
+        lock_key = hashlib.sha256(application_ref.encode()).hexdigest()
+        with self.record_lock(lock_key) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            authorize(application_ref)
+            source = self.provider.read(application_ref)
+            self.check_source(source)
+            args = {"record": application_ref, "profile": profile, "material": source["revision"],
+                    "field_hash": source["intake_field_hash"], "resource": source["resource_sha256"], "template": self.template}
+            opened = self.ledger.step("open", **args)
+            args["work"] = opened["work"]
+            path = self.spool / (str(UUID(opened["work"])) + ".png")
+            scratch = self.spool / ("scratch-" + lock_key)
+            if scratch.exists():
+                shutil.rmtree(scratch)
+            scratch.mkdir(mode=0o700)
+            try:
+                downloaded = scratch / "verified.png"
+                authorize(application_ref)
+                artifact, digest, token_hash = self.archive(application_ref, source, args, opened, path, downloaded, authorize)
+                authorize(application_ref)
+                result = {"card_status": "stored", "artifact_ref": artifact, "delivery_status": "not_requested"}
+                if mode == "send_if_allowed":
+                    result["delivery_status"] = self.deliver(args, source, artifact, target, downloaded, digest, token_hash, authorize)
+                authorize(application_ref)
+                return result
+            finally:
+                shutil.rmtree(scratch)
+
+    @staticmethod
+    def check_source(source):
+        if source.get("consent") is not True:
+            raise WelcomeError("consent_required")
+        if any(not isinstance(source.get(key), str) or not re.fullmatch(r"[a-f0-9]{64}", source[key])
+               for key in ("revision", "intake_field_hash", "resource_sha256")):
+            raise WelcomeError("source_changed")
+
+    def check_current(self, record, source, authorize, target=None):
+        scope = (record,) if target is None else (record, target)
+        authorize(*scope)
+        fresh = self.provider.read(record)
+        self.check_source(fresh)
+        if any(fresh[k] != source[k] for k in ("revision", "intake_field_hash", "resource_sha256")):
+            raise WelcomeError("source_changed")
+        authorize(*scope)
+
+    def archive(self, record, source, args, opened, path, downloaded, authorize):
+        digest = opened.get("digest")
+        token_hash = opened.get("token_hash")
+        historical_token = None
+        if digest is None:
+            if not path.exists():
+                evidence = self.provider.historical(record, source["revision"], self.template, downloaded,
+                                                    known_attachments=opened.get("known_attachments", ()))
+                if evidence is not None:
+                    digest, historical_token = evidence
+                    if not historical_token or not downloaded.is_file() or png_hash(downloaded) != digest:
+                        raise WelcomeError("attachment_needs_review")
+                    token_hash = hashlib.sha256(historical_token.encode()).hexdigest()
+            if digest is None and not path.exists():
+                # Interrupted rendering leaves no purported complete PNG at the stable path.
+                with tempfile.TemporaryDirectory(dir=downloaded.parent) as temp:
+                    image = Path(temp) / "render.png"
+                    self.renderer(record, source, image)
+                    png_hash(image)
+                    with image.open("rb") as complete:
+                        os.fsync(complete.fileno())
+                    os.replace(image, path)
+                    directory = os.open(self.spool, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        os.fsync(directory)
+                    finally:
+                        os.close(directory)
+            if digest is None:
+                digest = png_hash(path)
+            self.check_current(record, source, authorize)
+            opened = self.ledger.step("register", digest=digest, attachment=historical_token, **args)
+        elif path.exists() and png_hash(path) != digest:
+            raise WelcomeError("artifact_conflict")
+
+        self.check_current(record, source, authorize)
+        found = self.provider.reconcile(record, digest, downloaded, token_hash)
+        if historical_token is not None and found != historical_token:
+            raise WelcomeError("attachment_needs_review")
+        if not found:
+            if opened["upload_status"] != "prepared" or not path.exists():
+                raise WelcomeError("attachment_needs_review")
+            self.check_current(record, source, authorize)
+            claim = self.ledger.step("begin_upload", digest=digest, **args)
+            if not claim["started"]:
+                raise WelcomeError("upload_unconfirmed")
+            try:
+                authorize(record)
+            except Exception:
+                self.ledger.step("cancel_unstarted_upload", attempt=claim["attempt"], **args)
+                raise
+            # A raised exception or a killed process can mean the append succeeded.
+            # Always attempt readback; never call append twice for the same intent.
+            try:
+                self.provider.append(record, path, digest)
+            except Exception:
+                pass
+            self.check_current(record, source, authorize)
+            found = self.provider.reconcile(record, digest, downloaded, token_hash)
+        if not found or not downloaded.is_file() or png_hash(downloaded) != digest:
+            raise WelcomeError("upload_unconfirmed")
+        self.check_current(record, source, authorize)
+        result = self.ledger.step("finish_upload", digest=digest, attachment=found, **args)
+        if path.exists():
+            if png_hash(path) != digest:
+                raise WelcomeError("artifact_conflict")
+            path.unlink()
+        return result["artifact"], digest, hashlib.sha256(found.encode()).hexdigest()
+
+    def deliver(self, args, source, artifact, target, downloaded, digest, token_hash, authorize):
+        record = args["record"]
+        try:
+            authorize(record, target)
+        except PermissionError:
+            return "not_authorized"
+        binding = self.sender.target_binding(target, args["profile"]) if self.sender is not None else None
+        if not binding:
+            return "not_authorized"
+        statuses = []
+        for part in ("image", "text"):
+            delivery = {**args, "artifact": artifact, "target": target, "namespace": binding[0],
+                        "conversation": binding[1], "part": part}
+            try:
+                self.check_current(record, source, authorize, target)
+                if part == "image":
+                    token = self.provider.reconcile(record, digest, downloaded, token_hash)
+                    if (not token or hashlib.sha256(token.encode()).hexdigest() != token_hash
+                            or not downloaded.is_file() or png_hash(downloaded) != digest):
+                        raise WelcomeError("attachment_needs_review")
+                    authorize(record, target)
+                statuses.append(self.deliver_part(delivery, downloaded, authorize))
+            except PermissionError:
+                statuses.append("not_authorized")
+                break
+            except WelcomeError as error:
+                if error.code != "approval_required":
+                    raise
+                statuses.append("awaiting_approval")
+        if "unknown" in statuses:
+            return "unknown"
+        if "needs_review" in statuses:
+            return "needs_review"
+        if statuses == ["sent", "sent"]:
+            return "sent"
+        if set(statuses) == {"sent", "awaiting_approval"}:
+            return "partially_sent_awaiting_approval"
+        if "sent" in statuses:
+            return "partially_sent"
+        if "not_authorized" in statuses:
+            return "not_authorized"
+        return "failed" if "failed" in statuses else "awaiting_approval"
+
+    def deliver_part(self, delivery, downloaded, authorize):
+        # The transaction refreshes case, target, rule and approvals after the source read.
+        started = self.ledger.step("begin_send", **delivery)
+        if started["status"] != "started":
+            return started["status"]
+        content = downloaded if delivery["part"] == "image" else started["text"]
+        attempt = started["attempt"]
+        try:
+            authorize(delivery["record"], delivery["target"])
+        except Exception:
+            self.ledger.step("finish_send", attempt=attempt, outcome="not_sent", **delivery)
+            raise
+        try:
+            receipt = self.sender(delivery["target"], delivery["part"], content, attempt)
+            if not isinstance(receipt, str) or not receipt:
+                raise ValueError("missing_receipt")
+            receipt_hash = hashlib.sha256(receipt.encode()).hexdigest()
+        except Exception:
+            self.ledger.step("finish_send", attempt=attempt, outcome="unknown", **delivery)
+            return "unknown"
+        self.ledger.step("finish_send", attempt=attempt, outcome="sent", receipt=receipt_hash, **delivery)
+        return "sent"

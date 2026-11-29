@@ -67,6 +67,8 @@ def load_config(path: Path) -> dict[str, Any]:
 def application_config(cfg: dict[str, Any]) -> dict[str, Any] | None:
     intake = cfg.get("application_intake")
     if intake is None:
+        if os.environ.get("QINTOPIA_WELCOME_WORKFLOW_CONFIG"):
+            raise BridgeError("shared welcome requires application intake")
         return None
     if not isinstance(intake, dict):
         raise BridgeError("application intake configuration is invalid")
@@ -397,6 +399,62 @@ def application_readback(resource: str, record: str) -> Any:
     return adapter.readback_one(resource, record)
 
 
+def submit_shared_welcome(config: str, resource: str, record: str, version: int) -> dict[str, Any]:
+    # Bind the source to this durable, authenticated wake. Re-entering its version
+    # reconnects to the existing card/delivery action in the shared host.
+    event = "intake:" + hashlib.sha256(canonical_json([resource, record, version])).hexdigest()
+    path = Path(__file__).resolve().parents[3] / "skills/resident-welcome-card/workflow_client.py"
+    config_path = Path(config)
+    if not config_path.is_absolute() or not config_path.is_relative_to("/etc/qintopia") or ".." in config_path.parts:
+        raise BridgeError("shared welcome workflow configuration is invalid")
+    result = subprocess.run(
+        [sys.executable, str(path), "--config", str(config_path), "--application-ref", record, "--event-ref", event],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=180, check=False,
+    )
+    if result.returncode not in (0, 2) or len(result.stdout) > MAX_RESPONSE_BYTES:
+        raise BridgeError("shared welcome acknowledgement unavailable")
+    receipt = json.loads(result.stdout)
+    if not isinstance(receipt, dict) or receipt.get("ok") is not (result.returncode == 0):
+        raise BridgeError("shared welcome acknowledgement invalid")
+    return receipt
+
+
+def welcome_wake_result(resource, record, version, projection, welcome):
+    """Return (should_retry, operator_status); absence of a binding keeps the existing path."""
+    config = os.environ.get("QINTOPIA_WELCOME_WORKFLOW_CONFIG")
+    if not config:
+        return False, None
+    if isinstance(projection, dict) and projection.get("status") == "not_eligible":
+        return False, "welcome_not_eligible"
+    status = welcome.get("status") if isinstance(welcome, dict) else None
+    if status == "source_withdrawn":
+        return False, "welcome_source_withdrawn"
+    if status != "awaiting_operations_confirmation":
+        return True, "welcome_case_pending"
+    receipt = submit_shared_welcome(config, resource, record, version)
+    if not receipt.get("ok"):
+        if receipt.get("error") in ("not_authorized", "permission_denied", "consent_required"):
+            return False, "welcome_not_authorized"
+        if receipt.get("error") in ("attachment_needs_review", "artifact_conflict"):
+            return False, "welcome_archive_review"
+        return True, "welcome_followup_pending"
+    result = receipt.get("result")
+    if not isinstance(result, dict) or result.get("card_status") != "stored":
+        raise BridgeError("shared welcome card unconfirmed")
+    delivery = result.get("delivery_status")
+    if delivery in ("not_requested", "sent"):
+        return False, None
+    if delivery in ("awaiting_approval", "partially_sent_awaiting_approval"):
+        return True, "welcome_approval_pending"
+    if delivery == "not_authorized":
+        return False, "welcome_not_authorized"
+    if delivery in ("unknown", "partially_sent", "failed", "needs_review"):
+        # The delivery ledger retains each part; an operator reconciles unknown
+        # outcomes. Do not turn an uncertain receipt into a fresh group send.
+        return False, "welcome_delivery_review"
+    raise BridgeError("shared welcome delivery unconfirmed")
+
+
 def run_application_one(conn: sqlite3.Connection, intake: dict[str, Any], current: int) -> bool:
     row = conn.execute("""SELECT record_ref,requested_version,attempts FROM application_wakes
         WHERE resource_alias=? AND requested_version>completed_version AND next_attempt_at<=?
@@ -422,9 +480,14 @@ def run_application_one(conn: sqlite3.Connection, intake: dict[str, Any], curren
                 WHERE resource_alias=? AND record_ref=?""", (intake["resource_alias"], record))
             conn.commit()
             return True
-        conn.execute("""UPDATE application_wakes SET completed_version=max(completed_version,?),
-            attempts=0,last_error_code=NULL WHERE resource_alias=? AND record_ref=?""",
-            (version, intake["resource_alias"], record))
+        pending, disposition = welcome_wake_result(intake["resource_alias"], record, version, projection, welcome)
+        if pending:
+            conn.execute("""UPDATE application_wakes SET last_error_code=?
+                WHERE resource_alias=? AND record_ref=?""", (disposition, intake["resource_alias"], record))
+        else:
+            conn.execute("""UPDATE application_wakes SET completed_version=max(completed_version,?),
+                attempts=0,last_error_code=? WHERE resource_alias=? AND record_ref=?""",
+                (version, disposition, intake["resource_alias"], record))
     except Exception:
         conn.execute("""UPDATE application_wakes SET last_error_code='readback_pending'
             WHERE resource_alias=? AND record_ref=?""", (intake["resource_alias"], record))

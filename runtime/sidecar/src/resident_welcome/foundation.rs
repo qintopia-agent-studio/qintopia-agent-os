@@ -128,8 +128,16 @@ impl AgentTaskContext {
 }
 
 async fn target(tx: &mut Transaction<'_, Postgres>, target: Uuid) -> Result<(String, Uuid)> {
-    let row=sqlx::query("SELECT f.tenant_key,f.scope_id FROM qintopia_agent_os.welcome_foundation_targets f JOIN qintopia_agent_os.welcome_targets t ON t.id=f.target_id JOIN qintopia_agent_os.collaboration_scopes s ON s.id=f.scope_id AND s.tenant_key=f.tenant_key JOIN qintopia_agent_os.welcome_sources w ON w.source_instance=t.source_instance AND w.property_id=t.property_id WHERE f.target_id=$1 AND t.enabled AND w.mode='synthetic'")
-        .bind(target).fetch_one(&mut **tx).await?;
+    target_in_mode(tx, target, "synthetic").await
+}
+
+async fn target_in_mode(
+    tx: &mut Transaction<'_, Postgres>,
+    target: Uuid,
+    source_mode: &str,
+) -> Result<(String, Uuid)> {
+    let row=sqlx::query("SELECT f.tenant_key,f.scope_id FROM qintopia_agent_os.welcome_foundation_targets f JOIN qintopia_agent_os.welcome_targets t ON t.id=f.target_id JOIN qintopia_agent_os.collaboration_scopes s ON s.id=f.scope_id AND s.tenant_key=f.tenant_key JOIN qintopia_agent_os.welcome_sources w ON w.source_instance=t.source_instance AND w.property_id=t.property_id WHERE f.target_id=$1 AND t.enabled AND w.mode=$2 AND ($2='synthetic' OR s.status='active')")
+        .bind(target).bind(source_mode).fetch_one(&mut **tx).await?;
     let tenant: String = row.get("tenant_key");
     sqlx::query(
         "SELECT 1 FROM qintopia_agent_os.collaboration_tenants WHERE tenant_key=$1 FOR UPDATE",
@@ -425,6 +433,7 @@ impl Store {
             target_ref,
             &setting.text_template,
             &rule.id.to_string(),
+            None,
         )
         .await?;
         let artifacts=sqlx::query("SELECT DISTINCT ON (a.artifact_type) a.id,a.artifact_type FROM qintopia_agent_os.artifacts a JOIN qintopia_agent_os.welcome_artifact_bindings b ON b.artifact_id=a.id JOIN qintopia_agent_os.welcome_cases c ON c.id=b.case_id WHERE b.case_id=$1 AND (b.target_id=$2 OR (b.target_id IS NULL AND a.artifact_type='welcome_card')) AND b.revoked_at IS NULL AND b.case_version=c.version ORDER BY a.artifact_type,a.created_at DESC,a.id DESC")
@@ -451,7 +460,16 @@ impl Store {
                 waiting.push(json!({"part":part,"reason":"content_required"}));
                 continue;
             };
-            let decision = decision(&self.pool, &mut tx, case, target_ref, phase, artifact).await;
+            let decision = decision(
+                &self.pool,
+                &mut tx,
+                case,
+                target_ref,
+                phase,
+                artifact,
+                "synthetic",
+            )
+            .await;
             let basis = match decision {
                 Ok(b) => b,
                 Err(e) => {
@@ -991,6 +1009,7 @@ pub(crate) async fn check_action(
         row.get("target_id"),
         &row.get::<String, _>("phase"),
         artifact,
+        "synthetic",
     )
     .await?;
     ensure!(
@@ -1000,15 +1019,16 @@ pub(crate) async fn check_action(
     Ok(())
 }
 
-async fn decision(
+pub(super) async fn decision(
     pool: &sqlx::PgPool,
     tx: &mut Transaction<'_, Postgres>,
     case: Uuid,
     target_ref: Uuid,
     phase: &str,
     artifact: Uuid,
+    source_mode: &str,
 ) -> Result<Value> {
-    let (tenant, scope) = target(tx, target_ref).await?;
+    let (tenant, scope) = target_in_mode(tx, target_ref, source_mode).await?;
     check_case_target(tx, case, target_ref).await?;
     crate::person_collaboration::assert_welcome_operations_review(
         pool, tx, &tenant, scope, case, artifact,
@@ -1159,12 +1179,38 @@ async fn decision(
     )
 }
 
+pub(super) async fn shared_template_text(
+    tx: &mut Transaction<'_, Postgres>,
+    case: Uuid,
+    target_ref: Uuid,
+    profile: &str,
+) -> Result<Uuid> {
+    let (tenant, scope) = target_in_mode(tx, target_ref, "live").await?;
+    check_case_target(tx, case, target_ref).await?;
+    let rule = effective_knowledge_in(tx, &tenant, scope, "resident_welcome", Some(case))
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("approval_required"))?;
+    let setting: WelcomeSetting = serde_json::from_value(rule.content.clone())?;
+    setting.validate()?;
+    ensure!(setting.phase == "formal", "approval_required");
+    register_template_text(
+        tx,
+        case,
+        target_ref,
+        &setting.text_template,
+        &rule.id.to_string(),
+        Some(profile),
+    )
+    .await
+}
+
 async fn register_template_text(
     tx: &mut Transaction<'_, Postgres>,
     case: Uuid,
     target: Uuid,
     template: &str,
     rule: &str,
+    profile: Option<&str>,
 ) -> Result<Uuid> {
     ensure!(evaluate_tx(tx, case).await?.card_ready, "case_not_ready");
     let row=sqlx::query("SELECT c.version,c.application_id,a.revision,a.consent_version,coalesce(p.preferred_name,p.display_name) AS name FROM qintopia_agent_os.welcome_cases c JOIN qintopia_agent_os.welcome_applications a ON a.id=c.application_id JOIN qintopia_identity.persons p ON p.id=c.person_id WHERE c.id=$1").bind(case).fetch_one(&mut **tx).await?;
@@ -1176,18 +1222,18 @@ async fn register_template_text(
     let hash = digest(text.as_bytes());
     let version: i64 = row.get("version");
     let revision: i64 = row.get("revision");
-    let work = create_work(
-        tx,
-        &format!("welcome-text/{case}/{target}/{version}/{revision}/{hash}"),
-        "welcome_card",
-        "anan",
-        "completed",
-    )
-    .await?;
-    let artifact:Uuid=sqlx::query_scalar("INSERT INTO qintopia_agent_os.artifacts(work_item_id,artifact_type,created_by_agent,content_hash,content_text,review_status) VALUES($1,'welcome_text','anan',$2,$3,'pending') ON CONFLICT(work_item_id,content_hash) WHERE content_hash IS NOT NULL AND content_hash<>'' DO UPDATE SET content_hash=EXCLUDED.content_hash RETURNING id")
-        .bind(work).bind(&hash).bind(&text).fetch_one(&mut **tx).await?;
+    let author = profile.unwrap_or("anan");
+    let key = format!("welcome-text/{case}/{target}/{version}/{revision}/{hash}");
+    let work =
+        super::store::create_profile_work(tx, &key, "welcome_card", author, author, "completed")
+            .await?;
+    let artifact:Uuid=sqlx::query_scalar("INSERT INTO qintopia_agent_os.artifacts(work_item_id,artifact_type,created_by_agent,content_hash,content_text,review_status) VALUES($1,'welcome_text',$4,$2,$3,'pending') ON CONFLICT(work_item_id,content_hash) WHERE content_hash IS NOT NULL AND content_hash<>'' DO UPDATE SET content_hash=EXCLUDED.content_hash RETURNING id")
+        .bind(work).bind(&hash).bind(&text).bind(author).fetch_one(&mut **tx).await?;
     sqlx::query("INSERT INTO qintopia_agent_os.welcome_artifact_bindings(artifact_id,case_id,application_id,application_revision,case_version,consent_version,template_version,target_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(artifact_id) DO NOTHING")
         .bind(artifact).bind(case).bind(row.get::<Uuid,_>("application_id")).bind(revision).bind(version).bind(row.get::<i64,_>("consent_version")).bind(rule).bind(target).execute(&mut **tx).await?;
+    if profile.is_some() {
+        return Ok(artifact);
+    }
     sqlx::query("INSERT INTO qintopia_agent_os.welcome_local_artifact_data(artifact_id,content_hash,content,media_type) VALUES($1,$2,$3,'text/plain') ON CONFLICT DO NOTHING")
         .bind(artifact).bind(&hash).bind(text.as_bytes()).execute(&mut **tx).await?;
     AgentTaskContext::from_task(tx, work, "anan")

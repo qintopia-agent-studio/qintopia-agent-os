@@ -1,0 +1,30 @@
+id: skills/resident-welcome-card
+type: skill
+name: Resident Welcome Card
+owner: PatrickLiveCool
+status: draft
+risk_level: high
+description:
+  Shared application-scoped card production and conditional delivery with independent
+  Profile grants, durable action receipts and verified attachment storage.
+source:
+  path: skills/resident-welcome-card
+  reference: current-monorepo
+  disposition: adopt
+production_boundary:
+  external_sends: true
+  database_writes: true
+  runtime_profile: true
+  secrets: true
+validation:
+  commands:
+    - python3 -B -m unittest discover -s skills/resident-welcome-card/tests
+    - pnpm registry:check
+dependencies:
+  - workflows/resident-welcome
+  - runtime/sidecar
+tags:
+  - skill
+  - resident-welcome
+next_actions:
+  - Verify per-Profile isolation and target bindings on the reviewed release.

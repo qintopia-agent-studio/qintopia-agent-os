@@ -73,6 +73,16 @@ do not replay it through the old card/send script.
 See the
 [source/version design](../../runtime/postgres/docs/data-design/2026-09-24-application-event-intake.md).
 
+### Shared welcome card routing
+
+After the application readback and reliable case handoff, the optional
+`QINTOPIA_WELCOME_WORKFLOW_CONFIG` binds this authenticated worker to the shared
+welcome-card service. Its private client config fixes the application workflow identity
+and approved logical target. The bridge stores the disposition of pending approvals or
+uncertain deliveries alongside the wake. Installed routes and historical queue state
+must be reconciled during cutover. See the
+[welcome-card cutover guide](../../skills/resident-welcome-card/cutover.md).
+
 ### Existing production route
 
 - The bridge may invoke only the pinned server-local resident action and notification

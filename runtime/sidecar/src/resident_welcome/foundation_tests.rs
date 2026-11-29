@@ -842,3 +842,216 @@ async fn foundation_welcome_approval_replay_recovers_preparation_without_resendi
     assert_eq!(effects(&f).await?, 0, "approval retry must never send");
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "explicit isolated database required"]
+async fn shared_profile_ledger_reuses_card_and_fences_parts_after_unknown() -> Result<()> {
+    // The fixture can connect only to the explicitly enabled disposable loopback database.
+    let f = fixture().await?;
+    let pool = &f.welcome.pool;
+    let source = f.seed["source"].as_str().unwrap();
+    setting(&f, 0, "direct", &["image", "text"], None, 0).await?;
+    let binding: Uuid = sqlx::query_scalar("INSERT INTO qintopia_agent_os.business_property_bindings(tenant_key,scope_id,source_instance,property_id) VALUES($1,$2,$3,'fixture-property') RETURNING id")
+        .bind(&f.tenant).bind(scope(&f,0)).bind(source).fetch_one(pool).await?;
+    let record = "recSharedFixture";
+    let field_hash = super::digest(b"fixture material projection");
+    let intake = f
+        .people
+        .application_read_open(binding, "resident-application", record)
+        .await?;
+    let saved=f.people.application_read_save(binding,"resident-application",record,id(&intake["read_token"]),
+        &serde_json::from_value(json!({"field_hash":field_hash,"identity_hash":super::digest(b"fixture identity"),"valid":true,"consent_active":true,"source_version":null}))?).await?;
+    let application = id(&saved["application"]);
+    sqlx::query("UPDATE qintopia_agent_os.welcome_applications SET person_id=(SELECT person_id FROM qintopia_agent_os.welcome_cases WHERE id=$2) WHERE id=$1").bind(application).bind(case(&f,0)).execute(pool).await?;
+    sqlx::query("UPDATE qintopia_agent_os.welcome_cases SET application_id=$2 WHERE id=$1")
+        .bind(case(&f, 0))
+        .bind(application)
+        .execute(pool)
+        .await?;
+    let mut r = json!({"operation":"open","profile":"silaoshi","record":record,"template":"fixture-v10",
+                          "material":super::digest(b"fixture material"),"resource":super::digest(b"fixture attachment cell"),"field_hash":field_hash});
+    let call = |r: Value| super::shared::fixture_step(pool, &f.tenant, binding, r);
+    assert_eq!(
+        call(r.clone()).await.unwrap_err().to_string(),
+        "scope_unavailable"
+    );
+    sqlx::query(
+        "UPDATE qintopia_agent_os.welcome_sources SET mode='live' WHERE source_instance=$1",
+    )
+    .bind(source)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE qintopia_agent_os.collaboration_tenants SET mode='live' WHERE tenant_key=$1",
+    )
+    .bind(&f.tenant)
+    .execute(pool)
+    .await?;
+    // The fixture uses the real ingestion path in its isolated tenant. Model the
+    // same two active assignments at the live-mode boundary without network I/O.
+    let work_ids: Vec<Uuid> = serde_json::from_value(saved["work_items"].clone())?;
+    sqlx::query("UPDATE qintopia_agent_os.work_items SET purpose='application_review', metadata=metadata || '{\"local_only\":false}'::jsonb WHERE id=ANY($1)")
+        .bind(&work_ids).execute(pool).await?;
+    let assignment = |who: &str, rec: &str| {
+        call(json!({"operation":"profile_assignment","profile":who,"record":rec}))
+    };
+    assert_eq!(assignment("anan", record).await?["assigned"], true);
+    assert_eq!(assignment("silaoshi", record).await?["assigned"], true);
+    assert_eq!(assignment("anan", "recNeighbour").await?["assigned"], false);
+    assert_eq!(assignment("other-agent", record).await?["assigned"], false);
+    sqlx::query("UPDATE qintopia_agent_os.work_items SET target_agent='elsewhere' WHERE id=$1")
+        .bind(work_ids[0])
+        .execute(pool)
+        .await?;
+    assert_eq!(assignment("anan", record).await?["assigned"], false);
+    assert_eq!(assignment("silaoshi", record).await?["assigned"], true);
+    sqlx::query("UPDATE qintopia_agent_os.work_items SET target_agent='anan',status='cancelled' WHERE id=$1").bind(work_ids[0]).execute(pool).await?;
+    assert_eq!(assignment("anan", record).await?["assigned"], false);
+    let mut outside = r.clone();
+    outside["profile"] = json!("anan");
+    assert_eq!(
+        call(outside).await.unwrap_err().to_string(),
+        "permission_denied"
+    );
+    let work = call(r.clone()).await?["work"].clone();
+    r["profile"] = json!("other-agent");
+    assert_eq!(call(r.clone()).await?["work"], work);
+    r["work"] = work;
+    r["digest"] = json!(super::digest(b"fixture PNG bytes"));
+    r["operation"] = json!("register");
+    let artifact = call(r.clone()).await?["artifact"].clone();
+    r["operation"] = json!("begin_upload");
+    let (first, second) = tokio::join!(call(r.clone()), call(r.clone()));
+    let replies = [first?, second?];
+    assert_ne!(replies[0]["started"], replies[1]["started"]);
+    let attempt = replies.iter().find(|v| v["started"] == true).unwrap()["attempt"].clone();
+    r["operation"] = json!("cancel_unstarted_upload");
+    r["attempt"] = attempt;
+    assert_eq!(call(r.clone()).await?["released"], true);
+    r["operation"] = json!("begin_upload");
+    assert_eq!(call(r.clone()).await?["started"], true);
+    r["operation"] = json!("cancel_unstarted_upload");
+    assert_eq!(
+        call(r.clone()).await.unwrap_err().to_string(),
+        "artifact_conflict"
+    );
+    r["operation"] = json!("finish_upload");
+    r["attachment"] = json!("fixtureToken");
+    assert_eq!(call(r.clone()).await?["artifact"], artifact);
+    r["attachment"] = json!("differentToken");
+    assert_eq!(
+        call(r.clone()).await.unwrap_err().to_string(),
+        "artifact_conflict"
+    );
+    r["operation"] = json!("begin_send");
+    r["artifact"] = artifact;
+    r["target"] = json!("building-1");
+    r["namespace"] = json!(format!("{source}/qiwe"));
+    r["conversation"] = json!("not-the-authorized-group");
+    r["part"] = json!("image");
+    assert_eq!(
+        call(r.clone()).await.unwrap_err().to_string(),
+        "approval_required"
+    );
+    let internal:Uuid=sqlx::query_scalar("INSERT INTO qintopia_agent_os.welcome_targets(source_instance,property_id,kind,display_name,namespace,conversation_ref,enabled) VALUES($1,'fixture-property','internal','模拟内部群',$2,'fixture-internal',true) RETURNING id")
+        .bind(source).bind(format!("{source}/qiwe")).fetch_one(pool).await?;
+    let mut staff = r.clone();
+    staff["conversation"] = json!("fixture-internal");
+    staff["target"] = json!("staff");
+    staff["profile"] = json!("silaoshi");
+    assert_eq!(call(staff.clone()).await?["status"], "awaiting_approval");
+    for action in ["review", "publish"] {
+        sqlx::query("INSERT INTO qintopia_agent_os.welcome_grants(person_id,source_instance,property_id,target_id,action,expires_at,appointed_by) VALUES($1,$2,'fixture-property',$3,$4,now()+interval '1 hour',$1)")
+            .bind(f.stewards[0]).bind(source).bind(internal).bind(action).execute(pool).await?;
+    }
+    assert_eq!(call(staff.clone()).await?["status"], "awaiting_approval");
+    let reviewer = super::store::Actor {
+        person: f.stewards[0],
+        source: source.into(),
+        property: "fixture-property".into(),
+        expires: Utc::now() + Duration::minutes(5),
+    };
+    f.welcome
+        .approve(
+            &reviewer,
+            &ReviewRequest {
+                operation: Uuid::new_v4(),
+                artifact: id(&staff["artifact"]),
+                target: internal,
+                target_version: 1,
+                phase: "internal".into(),
+                content_hash: staff["digest"].as_str().unwrap().into(),
+            },
+        )
+        .await?;
+    let sent = call(staff.clone()).await?;
+    assert_eq!(sent["status"], "started");
+    staff["operation"] = json!("finish_send");
+    staff["attempt"] = sent["attempt"].clone();
+    staff["outcome"] = json!("not_sent");
+    assert_eq!(call(staff.clone()).await?["status"], "retryable");
+    // Work left over from an earlier live executor must be reconciled at cutover.
+    sqlx::query(
+        "UPDATE qintopia_agent_os.welcome_actions SET execution_epoch=0 WHERE target_id=$1",
+    )
+    .bind(internal)
+    .execute(pool)
+    .await?;
+    staff["operation"] = json!("begin_send");
+    assert_eq!(call(staff).await?["status"], "needs_review");
+    r["conversation"] = json!("synthetic-building-0");
+    let started = call(r.clone()).await?;
+    assert_eq!(started["status"], "started");
+    assert_eq!(call(r.clone()).await?["status"], "unknown");
+    r["operation"] = json!("finish_send");
+    r["attempt"] = started["attempt"].clone();
+    r["outcome"] = json!("unknown");
+    assert_eq!(call(r.clone()).await?["status"], "unknown");
+    r["operation"] = json!("begin_send");
+    assert_eq!(call(r.clone()).await?["status"], "unknown");
+    r["part"] = json!("text");
+    let text = call(r.clone()).await?;
+    assert_eq!(text["status"], "started");
+    assert!(text["text"].as_str().unwrap().contains("欢迎"));
+    r["operation"] = json!("finish_send");
+    r["attempt"] = text["attempt"].clone();
+    r["outcome"] = json!("sent");
+    r["receipt"] = json!(super::digest(b"fixture receipt"));
+    let final_text_receipt = r.clone();
+    r["attempt"] = started["attempt"].clone();
+    r["part"] = json!("image");
+    assert_eq!(call(r.clone()).await?["status"], "succeeded");
+    r["material"] = json!(super::digest(b"new version"));
+    r["operation"] = json!("open");
+    let revised = call(r.clone()).await?;
+    assert_eq!(
+        revised["known_attachments"],
+        json!([super::digest(b"fixtureToken")])
+    );
+    let mut other_cell = r.clone();
+    other_cell["resource"] = json!(super::digest(b"separate cell"));
+    assert_eq!(call(other_cell).await?["known_attachments"], json!([]));
+    r["work"] = revised["work"].clone();
+    r["operation"] = json!("register");
+    r["digest"] = json!(super::digest(b"new picture"));
+    r["attachment"] = json!("newToken");
+    r["artifact"] = call(r.clone()).await?["artifact"].clone();
+    r["operation"] = json!("finish_upload");
+    call(r.clone()).await?;
+    r["operation"] = json!("begin_send");
+    assert_eq!(call(r.clone()).await?["status"], "needs_review");
+    r = final_text_receipt;
+    sqlx::query(
+        "UPDATE qintopia_agent_os.welcome_applications SET consent_active=false WHERE id=$1",
+    )
+    .bind(application)
+    .execute(pool)
+    .await?;
+    assert_eq!(call(r.clone()).await?["status"], "succeeded");
+    r["operation"] = json!("open");
+    assert_eq!(
+        call(r.clone()).await.unwrap_err().to_string(),
+        "case_not_ready"
+    );
+    Ok(())
+}

@@ -1,0 +1,23 @@
+name: resident-welcome-card
+label: 入住欢迎卡
+kind: standalone
+version: 0.1.0
+description: 从受权飞书申请制作、保存欢迎卡并按目标规则发送。
+provides_tools:
+  - qintopia_welcome_card
+optional_env:
+  - name: QINTOPIA_WELCOME_CARD_DELIVERY
+    description: 由受管 Profile 绑定选择 card_only 或 conditional。
+    password: false
+  - name: QINTOPIA_WELCOME_CARD_TOOL_ENABLE
+    description: 设为 1 时在本 Profile 注册欢迎卡工具。
+    password: false
+  - name: QINTOPIA_WELCOME_CARD_SOCKET
+    description: 受控欢迎卡服务的本机 Unix socket 路径。
+    password: false
+  - name: QINTOPIA_WELCOME_CARD_SERVER_UID
+    description: 管理员登记的服务端 Unix UID。
+    password: false
+  - name: QINTOPIA_WELCOME_CARD_CREDENTIAL_FILE
+    description: 此 Profile 独占的受保护凭据文件路径。
+    password: false

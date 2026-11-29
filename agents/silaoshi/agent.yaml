@@ -25,6 +25,7 @@ validation:
     - pnpm policy:check
 dependencies:
   - skills/qintopia-tuya-sensors
+  - skills/resident-welcome-card
   - runtime/sidecar
 tags:
   - agent

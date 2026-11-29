@@ -296,6 +296,40 @@ class ScriptActionBridgeTest(unittest.TestCase):
                     self.assertEqual(self.conn.execute("SELECT requested_version,completed_version FROM application_wakes").fetchone(), (2, 2))
                     self.assertEqual(self.conn.execute("SELECT status,attempts FROM jobs").fetchone(), ("queued", 0))
 
+    def test_shared_card_has_one_sender_and_rechecks_pending_approval(self):
+        wake = {"status": "accepted", "welcome": {"status": "awaiting_operations_confirmation"}}
+        def response(delivery):
+            return {"ok": True, "result": {"card_status": "stored", "delivery_status": delivery}}
+        with self.application_mode(), patch.dict(os.environ, {"QINTOPIA_WELCOME_WORKFLOW_CONFIG": "/etc/qintopia/example.json"}):
+            self.bridge.enqueue(self.conn, self.envelope(), cfg=self.cfg, now=1000)
+            with patch.object(self.bridge, "application_readback", return_value=wake), \
+                    patch.object(self.bridge, "_run_bounded_action", side_effect=AssertionError("legacy sender used")), \
+                    patch.object(self.bridge, "submit_shared_welcome", side_effect=[
+                        response("awaiting_approval"), response("partially_sent_awaiting_approval"), response("unknown")
+                    ]) as submit:
+                self.assertTrue(self.bridge.run_one(self.conn, self.cfg, now=1000))
+                self.assertEqual(self.conn.execute("SELECT completed_version,last_error_code FROM application_wakes").fetchone(),
+                                 (0, "welcome_approval_pending"))
+                self.assertTrue(self.bridge.run_one(self.conn, self.cfg, now=1031))
+                self.assertEqual(self.conn.execute("SELECT completed_version,last_error_code FROM application_wakes").fetchone(),
+                                 (0, "welcome_approval_pending"))
+                self.assertTrue(self.bridge.run_one(self.conn, self.cfg, now=1100))
+                self.assertEqual(self.conn.execute("SELECT completed_version,last_error_code FROM application_wakes").fetchone(),
+                                 (1, "welcome_delivery_review"))
+                self.assertFalse(self.bridge.run_one(self.conn, self.cfg, now=2000))
+                self.assertEqual(submit.call_count, 3)
+                self.assertEqual(submit.call_args_list[0], submit.call_args_list[1])
+
+    def test_shared_card_rejects_legacy_mode_and_waits_for_reliable_case(self):
+        with patch.dict(os.environ, {"QINTOPIA_WELCOME_WORKFLOW_CONFIG": "/etc/qintopia/example.json"}):
+            with self.assertRaises(self.bridge.BridgeError):
+                self.bridge.application_config({})
+            with patch.object(self.bridge, "submit_shared_welcome", side_effect=AssertionError("premature invocation")):
+                self.assertEqual(self.bridge.welcome_wake_result("resource", "recExample", 1, None,
+                                 {"status": "awaiting_reliable_stay_link"}), (True, "welcome_case_pending"))
+                self.assertEqual(self.bridge.welcome_wake_result("resource", "recExample", 1, None,
+                                 {"status": "source_withdrawn"}), (False, "welcome_source_withdrawn"))
+
     def test_new_intake_uses_only_configured_reference_and_stores_no_payload(self):
         payload = {"record_id": "recABCDEFGH", "person": "private-person", "withdrawn": True, "approved": True}
         with self.application_mode():

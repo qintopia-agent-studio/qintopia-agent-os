@@ -1,0 +1,211 @@
+import contextvars
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+from threading import Thread
+import types
+import unittest
+from unittest.mock import patch
+
+PACKAGE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PACKAGE))
+from service import WelcomeCardService
+from welcome_host import Server, WelcomeHost
+from workflow_client import submit
+from support import MemoryLedger, MemoryProvider
+
+
+def plugin():
+    spec = importlib.util.spec_from_file_location("welcome_tools_test", PACKAGE / "__init__.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class ProfileAccessTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="wct-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.policy = self.root / "grants.json"
+        self.socket = self.root / "wc.sock"
+        self.credentials = {}
+        self.grants = {}
+        self.ref = "recExampleABC"
+        self.target = "员工工作群"
+        for who, targets in (("silaoshi", [self.target]), ("anan", [])):
+            self.add_profile(who, dict(platform="wecom", chat_type="direct", sender_id="operator", chat_id="private"), targets)
+        self.write_grants()
+        self.provider = MemoryProvider()
+        self.ledger = MemoryLedger()
+        service = WelcomeCardService(self.ledger, self.provider, self.provider.render, self.provider,
+                                     self.root / "spool", "example-v1")
+        self.server = Server(self.socket, WelcomeHost(self.policy, service))
+        self.thread = Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.stop_server)
+        self.plugin = plugin()
+        self.registry = {"existing_independent_tool": lambda _: "still available"}
+        def register_tool(**tool):
+            self.registry[tool["name"]] = tool["handler"]
+        with patch.dict(os.environ, {"QINTOPIA_WELCOME_CARD_TOOL_ENABLE": "1"}):
+            self.plugin.register(types.SimpleNamespace(register_tool=register_tool))
+        self.turn = {"PROFILE": "silaoshi", "PLATFORM": "wecom", "CHAT_TYPE": "dm", "CHAT_ID": "private",
+                     "USER_ID": "operator", "MESSAGE_ID": "incoming-message"}
+
+    def stop_server(self):
+        self.server.shutdown()
+        self.thread.join(1)
+        self.server.server_close()
+
+    def add_profile(self, who, origin, targets):
+        token = secrets.token_hex(32)
+        path = self.root / (who + ".credential")
+        path.write_text(token)
+        path.chmod(0o600)
+        self.credentials[who] = path
+        self.grants[who] = {"peer_uid": os.geteuid(), "token_sha256": hashlib.sha256(token.encode()).hexdigest(),
+                            "application_scope": "registered_applications" if who == "intake" else "assigned_work",
+                            "delivery": "conditional" if who == "silaoshi" else "card_only",
+                            "operators": [{**origin, "applications": [self.ref], "send_targets": targets}]}
+
+    def write_grants(self):
+        pending = self.policy.with_suffix(".tmp")
+        pending.write_text(json.dumps({"profiles": self.grants}))
+        pending.chmod(0o600)
+        pending.replace(self.policy)
+
+    def call(self, who, *, data=None, turn=None, use_credential=None):
+        values = {**self.turn, "PROFILE": who, **(turn or {})}
+        sc = types.SimpleNamespace(_VAR_MAP={})
+        gateway = types.ModuleType("gateway")
+        gateway.session_context = sc
+        for name in values:
+            key = "HERMES_SESSION_" + name
+            sc._VAR_MAP[key] = contextvars.ContextVar(key)
+        def invoke():
+            for name, value in values.items():
+                if value is not None:
+                    sc._VAR_MAP["HERMES_SESSION_" + name].set(value)
+            return json.loads(self.registry["qintopia_welcome_card"](data or {"application_ref": self.ref}))
+        env = {"QINTOPIA_WELCOME_CARD_TOOL_ENABLE": "1", "QINTOPIA_WELCOME_CARD_SOCKET": str(self.socket),
+               "QINTOPIA_WELCOME_CARD_SERVER_UID": str(os.geteuid()),
+               "QINTOPIA_WELCOME_CARD_CREDENTIAL_FILE": str(self.credentials[use_credential or who])}
+        with patch.dict(os.environ, env), patch.dict(sys.modules, {"gateway": gateway}):
+            return contextvars.Context().run(invoke)
+
+    def test_two_profiles_share_one_artifact_independently_revoke_and_restore(self):
+        first = self.call("silaoshi")["result"]
+        self.assertEqual(self.call("anan")["result"], first)
+        self.assertEqual(self.provider.appends, 1)
+        saved = self.grants.pop("anan")
+        self.write_grants()
+        self.assertEqual(self.call("anan")["error"], "not_authorized")
+        self.assertEqual(self.registry["existing_independent_tool"]({}), "still available")
+        self.assertEqual(self.call("silaoshi")["result"], first)
+        self.grants["anan"] = saved
+        self.write_grants()
+        self.assertEqual(self.call("anan")["result"], first)
+        self.assertEqual(self.provider.appends, 1)
+        self.assertEqual(self.provider.sends, [])
+
+    def test_send_target_can_be_revoked_during_a_call_without_removing_render(self):
+        command = {"application_ref": self.ref, "mode": "send_if_allowed", "target": self.target}
+        self.assertEqual(self.call("anan", data=command)["result"]["delivery_status"], "not_authorized")
+        def revoke():
+            self.grants["silaoshi"]["operators"][0]["send_targets"] = []
+            self.write_grants()
+        self.ledger.after_begin_send = revoke
+        self.assertEqual(self.call("silaoshi", data=command)["result"]["delivery_status"], "not_authorized")
+        self.assertEqual(self.provider.sends, [])
+        self.assertEqual(self.call("silaoshi")["result"]["card_status"], "stored")
+        self.grants["silaoshi"]["operators"][0]["send_targets"] = [self.target]
+        self.write_grants()
+        self.ledger.after_begin_send = lambda: None
+        self.assertEqual(self.call("silaoshi", data=command)["result"]["delivery_status"], "sent")
+        self.assertEqual(self.provider.sends, ["image", "text"])
+
+    def test_assignment_and_capability_guard_ignore_broader_operator_allowlist(self):
+        self.grants["anan"]["operators"][0].update(applications=["*"], send_targets=[self.target])
+        self.write_grants()
+        self.assertEqual(self.call("anan", data={"application_ref": "recNeighbor"})["error"], "not_authorized")
+        self.assertEqual(self.provider.appends, 0)
+        send = {"application_ref": self.ref, "mode": "send_if_allowed", "target": self.target}
+        self.assertEqual(self.call("anan", data=send)["result"]["delivery_status"], "not_authorized")
+        self.assertEqual(self.provider.sends, [])
+        self.ledger.assignments.remove(("anan", self.ref))
+        self.assertEqual(self.call("anan")["error"], "not_authorized")
+        self.assertTrue(self.call("silaoshi")["ok"])
+
+    def test_first_cohort_rendered_caps_and_profile_schema(self):
+        for who, delivery in (("anan", "card_only"), ("silaoshi", "conditional")):
+            source = self.root / (who + "-subjects.json")
+            subs = {key: self.grants[who][key] for key in ("peer_uid", "token_sha256", "operators")}
+            subs["server_uid"] = os.geteuid() or 10001
+            subs["peer_uid"] = os.geteuid() or 10002
+            source.write_text(json.dumps(subs))
+            source.chmod(0o600)
+            dest = self.root / who
+            cmd = [sys.executable, "-B", str(PACKAGE / "render_profile.py"), "--profile", who,
+                   "--subjects", str(source), "--output-dir", str(dest)]
+            self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+            grant = json.loads((dest / "grant.json").read_text())["profiles"][who]
+            self.assertEqual((grant["application_scope"], grant["delivery"]), ("assigned_work", delivery))
+            self.assertIn("/profiles/" + who + "/credential", (dest / "gateway.conf").read_text())
+            self.assertEqual((dest / "grant.json").stat().st_mode & 0o777, 0o600)
+            with patch.dict(os.environ, {"QINTOPIA_WELCOME_CARD_TOOL_ENABLE": "1", "QINTOPIA_WELCOME_CARD_DELIVERY": delivery}):
+                tools = []
+                self.plugin.register(types.SimpleNamespace(register_tool=lambda **kwargs: tools.append(kwargs)))
+                fields = set(tools[0]["schema"]["parameters"]["properties"])
+                self.assertEqual(fields, {"application_ref"} if who == "anan" else {"application_ref", "mode", "target"})
+                if who == "anan":
+                    self.assertEqual(json.loads(self.plugin.handle({"application_ref": self.ref, "mode": "send_if_allowed",
+                                                                    "target": self.target}))["error"], "not_authorized")
+                    subs["operators"][0]["send_targets"] = [self.target]
+                    source.write_text(json.dumps(subs))
+                    self.assertNotEqual(subprocess.run(cmd[:-2], capture_output=True).returncode, 0)
+
+    def test_wrong_operator_scope_credential_or_untrusted_arguments(self):
+        self.assertFalse(self.call("anan", use_credential="silaoshi")["ok"])
+        self.assertFalse(self.call("anan", turn={"USER_ID": "stranger"})["ok"])
+        self.assertFalse(self.call("anan", turn={"MESSAGE_ID": None})["ok"])
+        self.assertFalse(self.call("anan", turn={"CHAT_ID": "another-chat"})["ok"])
+        self.assertFalse(self.call("anan", data={"application_ref": "recOther"})["ok"])
+        self.assertFalse(self.call("anan", data={"application_ref": self.ref, "agent": "silaoshi"})["ok"])
+        self.assertEqual(self.provider.appends, 0)
+        self.grants["anan"]["peer_uid"] += 1
+        self.write_grants()
+        self.assertFalse(self.call("anan")["ok"])
+
+    def test_duplicate_or_exposed_credential_fails_closed(self):
+        digest = self.grants["anan"]["token_sha256"]
+        self.grants["anan"]["token_sha256"] = self.grants["silaoshi"]["token_sha256"]
+        self.write_grants()
+        self.assertFalse(self.call("silaoshi")["ok"])
+        self.assertFalse(self.call("anan", use_credential="silaoshi")["ok"])
+        self.grants["anan"]["token_sha256"] = digest
+        self.write_grants()
+        self.credentials["anan"].chmod(0o644)
+        self.assertFalse(self.call("anan")["ok"])
+        self.assertEqual(self.provider.appends, 0)
+        self.assertTrue(self.call("silaoshi")["ok"])
+
+    def test_verified_intake_client_and_hermes_reuse_same_operation(self):
+        self.add_profile("intake", dict(platform="workflow", chat_type="task", sender_id="runner", chat_id="application_intake"), [])
+        self.write_grants()
+        config = {"source": "application_intake", "runner": "runner", "identity": "intake",
+                  "socket": str(self.socket), "server_uid": os.geteuid(), "credential_file": self.credentials["intake"]}
+        automatic = submit(config, self.ref, "simulated-event")
+        self.assertEqual(automatic["result"], self.call("silaoshi")["result"])
+        self.assertEqual(self.provider.appends, 1)
+        self.assertEqual(self.provider.sends, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

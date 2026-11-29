@@ -283,6 +283,7 @@ const sourceDirs = [
   "agents/anan",
   "skills/pms-operations",
   "skills/person-foundation",
+  "skills/resident-welcome-card",
   "agents/xiaoman/profile-bundle",
   "fixtures/qiwe/event-mappings",
   "fixtures/qiwe/system",
@@ -303,6 +304,7 @@ const sourceDirs = [
   "skills/feishu-base/docs",
   "skills/feishu-base/tests",
   "workflows/erhua-morning-brief",
+  "workflows/silaoshi-daily-ops",
   "runtime/hermes/cron",
   "runtime/hermes/scripts",
 ];

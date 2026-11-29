@@ -2865,6 +2865,45 @@
           }
         },
         {
+          "id": "resident-welcome/shared-card-service",
+          "name": "多 Agent 欢迎卡归档与逐次授权",
+          "aliases": [],
+          "executor": "unittest",
+          "target": {
+            "path": "skills/resident-welcome-card/tests",
+            "args": ["-v"],
+            "count_strategy": "unittest"
+          },
+          "requires": ["python"],
+          "timeout_seconds": 180,
+          "required": true,
+          "boundary": {
+            "real": ["共享工具、授权服务、附件回读、工作流与恢复"],
+            "simulated": ["入住申请、渠道与宿主凭据"]
+          }
+        },
+        {
+          "id": "resident-welcome/shared-card-ledger",
+          "name": "欢迎卡跨 Profile 共用 PostgreSQL 账本与独立消息回执",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/resident_welcome/foundation_tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": ["postgres-integration-tests"],
+            "filter": "resident_welcome::foundation_tests::shared_profile_ledger_reuses_card_and_fences_parts_after_unknown",
+            "args": ["--", "--ignored", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["docker", "postgres", "rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": ["PostgreSQL 同一业务办理、楼栋发送授权、上传及动作幂等"],
+            "simulated": ["本地住客、飞书附件及渠道回执"]
+          }
+        },
+        {
           "id": "resident-welcome/foundation-approval-replay",
           "name": "审批已保存后的准备失败重试，不重复发送",
           "aliases": [],
