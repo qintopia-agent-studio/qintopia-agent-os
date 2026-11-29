@@ -58,8 +58,10 @@ commands and prerequisites.
 - Collaboration and PR readiness: `pnpm collaboration:check`, `pnpm pr:doctor`.
 - Validate the completed PR body with `pnpm pr:check-body`.
 
-Report what changed, actual validation results and remaining acceptance items. Respect
-the user's browser-tool preference; unavailable verification is not a pass. Record
+In every development handoff, give the owner the
+[module inventory](docs/engineering/programming-agent-guardrails.md#development-delivery-inventory),
+actual validation results and remaining acceptance items. Respect the user's
+browser-tool preference; unavailable verification is not a pass. Record
 production/deployment/preflight/CI integration failures in an indexed dated report and
 update the relevant runbook or check. Keep detailed procedures in their owning docs.
 

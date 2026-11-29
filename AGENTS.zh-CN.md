@@ -47,6 +47,7 @@
 - 不要创建顶层 `python/`、`rust/`、`typescript/` 等语言桶。
 - 不要直接在 `master` 上开发；先创建 feature branch。
 - 新功能、行为变更、迁移、runtime 改动或生产相邻改动必须先写文档。
+- 每次开发交付都向负责人说明[本次模组清单](docs/engineering/programming-agent-guardrails.md#development-delivery-inventory)、实际验证结果和待验项。
 - commit message 必须使用 Conventional Commits。允许的类型只有 `build`、`chore`、
   `ci`、`docs`、`feat`、`fix`、`perf`、`refactor`、`revert`、`style` 和 `test`。
 - 不要把预填的 GitHub compare 链接交给人作为默认 PR 流程。先运行
