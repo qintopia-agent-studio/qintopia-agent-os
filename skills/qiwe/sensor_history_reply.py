@@ -28,10 +28,33 @@ def chart_digest(path):
 
 
 async def trusted_chart(digest):
+    if not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise ValueError("invalid_chart_digest")
+    command = ["/usr/local/bin/qintopia-sensors", "chart", digest]
+    child_env = None
+    if os.getenv("QIWE_SENSOR_HISTORY_GROUP_READER") == "1":
+        uid = os.getuid()
+        if uid == 0 or uid != os.geteuid():
+            raise ValueError("chart_reader_identity")
+        command = [
+            "/usr/bin/sudo",
+            "-n",
+            "-u",
+            f"#{uid}",
+            "-g",
+            "qt-history-erhua",
+            "--",
+            "/usr/bin/setpriv",
+            "--no-new-privs",
+            "/usr/bin/env",
+            "-i",
+            "QINTOPIA_SENSOR_HISTORY_TOKEN_FILE=/etc/qintopia-tuya-sensors/history-profile-credentials/erhua.token",
+            *command,
+        ]
+        child_env = {"PATH": "/usr/bin:/bin"}
     proc = await asyncio.create_subprocess_exec(
-        "/usr/local/bin/qintopia-sensors",
-        "chart",
-        digest,
+        *command,
+        env=child_env,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
     )
@@ -127,7 +150,7 @@ class ChartReplies:
 
     @staticmethod
     def enabled():
-        return os.getenv("QIWE_SENSOR_HISTORY_REPLIES") == "1"
+        return os.getenv("QIWE_SENSOR_HISTORY_REPLIES") in ("1", "private")
 
     def remember(self, event, chat, kind):
         if self.enabled():
@@ -152,7 +175,11 @@ class ChartReplies:
         ):
             return False
         if item[1] == "group":
-            return chat in os.getenv("QIWE_SENSOR_HISTORY_REPLY_GROUPS", "").split(",")
+            return os.getenv(
+                "QIWE_SENSOR_HISTORY_REPLIES"
+            ) == "1" and chat in os.getenv(
+                "QIWE_SENSOR_HISTORY_REPLY_GROUPS", ""
+            ).split(",")
         return (
             item[1] == "direct"
             and q.direct_enabled
@@ -229,7 +256,7 @@ class ChartReplies:
             upload.add_field("file", data, filename=filename, content_type="image/jpeg")
             temp = await post(
                 http,
-                u._replace(path="/qiwe/api/qw/doFileApi").geturl(),
+                q.api_url,
                 q.token,
                 data=upload,
             )

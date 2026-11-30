@@ -55,6 +55,9 @@ class PageContract(unittest.TestCase):
     def test_incomplete_pages_and_out_of_window_fail_closed(self):
         for result in (
             {"logs": []},
+            {"hasMore": False, "total": 2},
+            {"hasMore": False, "logs": None},
+            {"hasMore": 0},
             {"has_more": True, "logs": []},
             {"hasMore": True, "lastRowKey": "repeat", "logs": []},
             {
@@ -72,6 +75,20 @@ class PageContract(unittest.TestCase):
                         20,
                     )
                 )
+
+    def test_empty_terminal_marker_after_a_cursor_is_incomplete(self):
+        pages = iter(
+            [
+                {"hasMore": True, "lastRowKey": "next", "logs": []},
+                {"hasMore": False},
+            ]
+        )
+        with self.assertRaisesRegex(ValueError, "invalid_page"):
+            list(
+                report_pages(
+                    lambda _: {"result": next(pages)}, "fixture", {"temp_current"}, 10, 20
+                )
+            )
 
     def test_yesterday_and_rise_never_bridge_unknown_coverage(self):
         now = datetime.fromisoformat("2026-11-28T16:01:00+00:00")
@@ -154,6 +171,30 @@ class HistoryDatabase(unittest.TestCase):
             database=self.db,
             log=self.logs.append,
         )
+
+    def test_empty_first_page_advances_only_coverage_and_progress(self):
+        first, second = self.devices
+
+        def empty_page(path):
+            key = "hasMore" if first["device_id"] in path else "has_more"
+            return {"result": {key: False}}
+
+        self.assertTrue(self.tick(empty_page))
+        with self.db() as db:
+            for device in (first, second):
+                params = (device["device_id"],)
+                coverage = db.execute(
+                    "SELECT start_ms,end_ms,source FROM coverage WHERE device_id=%s", params
+                ).fetchall()
+                progress = db.execute(
+                    "SELECT next_ms FROM progress WHERE device_id=%s", params
+                ).fetchone()
+                observations = db.execute(
+                    "SELECT count(*) FROM observations WHERE device_id=%s", params
+                ).fetchone()
+                self.assertEqual(coverage, [(self.now - 60 * MINUTE, self.now, "cloud")])
+                self.assertEqual(progress, (self.now,))
+                self.assertEqual(observations, (0,))
 
     def test_failed_window_other_area_restart_late_conflict_lock_and_expiry(self):
         a, b = self.devices

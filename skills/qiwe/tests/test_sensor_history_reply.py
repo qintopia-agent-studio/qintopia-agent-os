@@ -1,6 +1,8 @@
 import asyncio
+import base64
 import hashlib
 import io
+import json
 import os
 import sys
 import tempfile
@@ -55,6 +57,49 @@ class ChartReplyTest(unittest.IsolatedAsyncioTestCase):
         self.digest = hashlib.sha256(self.bytes).hexdigest()
         self.image = self.home / "cache/images/sensor-history" / (self.digest + ".jpg")
 
+    async def test_group_reader_only_claims_chart_as_same_nonroot_user(self):
+        proc = MagicMock(returncode=0)
+        body = {"ok": True, "chart_jpeg": base64.b64encode(self.bytes).decode()}
+        proc.communicate = AsyncMock(return_value=(json.dumps(body).encode(), b""))
+        with (
+            patch.dict(os.environ, {"QIWE_SENSOR_HISTORY_GROUP_READER": "1"}),
+            patch.object(os, "getuid", return_value=1200),
+            patch.object(os, "geteuid", return_value=1200),
+            patch.object(
+                asyncio, "create_subprocess_exec", new=AsyncMock(return_value=proc)
+            ) as spawn,
+        ):
+            self.assertEqual(await replies.trusted_chart(self.digest), self.bytes)
+            self.assertEqual(
+                spawn.call_args.args,
+                (
+                    "/usr/bin/sudo",
+                    "-n",
+                    "-u",
+                    "#1200",
+                    "-g",
+                    "qt-history-erhua",
+                    "--",
+                    "/usr/bin/setpriv",
+                    "--no-new-privs",
+                    "/usr/bin/env",
+                    "-i",
+                    "QINTOPIA_SENSOR_HISTORY_TOKEN_FILE=/etc/qintopia-tuya-sensors/history-profile-credentials/erhua.token",
+                    "/usr/local/bin/qintopia-sensors",
+                    "chart",
+                    self.digest,
+                ),
+            )
+            self.assertEqual(spawn.call_args.kwargs["env"], {"PATH": "/usr/bin:/bin"})
+            with (
+                patch.object(os, "geteuid", return_value=0),
+                self.assertRaises(ValueError),
+            ):
+                await replies.trusted_chart(self.digest)
+            with self.assertRaises(ValueError):
+                await replies.trusted_chart("--help")
+            spawn.assert_awaited_once()
+
     async def test_actual_inbound_event_only_and_confirmed_native_protocol(self):
         receiver = self.adapter._chart_replies
         receiver.remember("m1", "friend", "direct")
@@ -72,6 +117,7 @@ class ChartReplyTest(unittest.IsolatedAsyncioTestCase):
                     uploaded.append(value)
 
         async def post(_, url, token, **args):
+            self.assertEqual(url, "https://provider.example.test/qiwe/api/qw/doApi")
             if "data" in args:
                 stages.append("temp")
                 return {"cloudUrl": "https://media.example.test/image"}
@@ -150,6 +196,12 @@ class ChartReplyTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_group_gate_and_unconfirmed_file_stays_claimed(self):
         receiver = self.adapter._chart_replies
+        with patch.dict(os.environ, {"QIWE_SENSOR_HISTORY_REPLIES": "private"}):
+            receiver.remember("dm", "friend", "direct")
+            receiver.remember("room", "fixture-room", "group")
+            self.assertTrue(receiver.allowed(self.adapter, "dm", "friend"))
+            self.assertFalse(receiver.allowed(self.adapter, "dm", "another-friend"))
+            self.assertFalse(receiver.allowed(self.adapter, "room", "fixture-room"))
         receiver.remember("m2", "other-room", "group")
         self.assertFalse(receiver.allowed(self.adapter, "m2", "other-room"))
         receiver.remember("m3", "fixture-room", "group")

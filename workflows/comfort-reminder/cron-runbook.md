@@ -27,6 +27,9 @@ Hermes 在每小时第 3、18、33、48 分钟唤起纯脚本，给先前刻钟�
 先登记默认停用的声明。核对 Hermes 中的任务名称、`local`
 目标、禁用状态和私有 wrapper 后，再启用。每次变更会先在私有 cron 目录备份当时的 jobs.json，保留其他任务字段并同步本机快照。
 
+Hermes 原生任务文件含 `jobs` 和 `updated_at`。安装器同时兼容显式标记 `schema_version=1`
+的任务文件。未知版本需要核对；不要给线上文件补写版本号。
+
 ```sh
 cd /home/ubuntu/qintopia-agent-os-releases/current
 export QINTOPIA_COMFORT_CRON_APPLY=approved-production-erhua-comfort-shadow
@@ -34,6 +37,30 @@ python3 workflows/comfort-reminder/apply_cron.py install
 # 核对默认停用、其他任务和配置，决定开始静默验收后执行
 python3 workflows/comfort-reminder/apply_cron.py enable
 ```
+
+## v0.3.13 已发布版本的原生 Hermes 操作
+
+该版本的安装器遇到原生格式会报
+`unsupported Hermes job store`。先在二花 Profile 内按任务全名和脚本名检查是否已经登记。只缺登记时，备份私有任务文件，执行已发布的
+`deploy/sidecar/scripts/sync-hermes-cron-snapshot.sh`。将同一发布包内
+`runtime/hermes/scripts/qintopia_erhua_comfort_reminder.sh` 原样安装到二花的
+`scripts/`，核对内容相同、所有者为二花 Profile 所有者、权限为
+`0700`。已有同名脚本或任务时先核对归属和内容。
+
+```sh
+export HERMES_HOME=/home/ubuntu/.hermes/profiles/erhua
+hermes cron create --paused --name '二花·舒适区域静默试判' \
+  --deliver local --no-agent --script qintopia_erhua_comfort_reminder.sh \
+  '3,18,33,48 * * * *'
+```
+
+登记后从本机取回唯一任务 ID。逐项比对发布模板，确认 `enabled=false`、
+`deliver=local`、`origin=null`，失败投递为空或 `local`。核对其他任务并同步快照后，用
+`hermes cron resume "$job_id"` 启用，再检查下次执行时间并同步快照。该版本暂停使用
+`hermes cron pause "$job_id"`。回退时先暂停，再用 `hermes cron remove "$job_id"`
+移除已核对的任务，并归档与发布版内容相同的专用脚本。
+
+## 观察运行
 
 在下一次刻钟后观察任务状态及账本。用上面指定的 Python 执行下列命令，核对有无新读数、判断时间、现场反馈与草稿。持续跨过两个批次并记录结果，生产验收以真实新上报为准。
 
