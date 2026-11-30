@@ -102,6 +102,26 @@ set -euo pipefail
 printf 'nginx-reload\n' >> ${JSON.stringify(callLog)}
 `
   );
+  const fakeSystemdRun = writeExecutable(
+    "systemd-run",
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2);
+const bind = args.find((s) => s.startsWith("--property=BindPaths=")) || "";
+const [file, target] = bind.slice("--property=BindPaths=".length).split(":");
+const end = args.indexOf("--");
+if (!args.includes("--property=ProtectSystem=strict") ||
+    !args.includes("--property=NoNewPrivileges=yes") ||
+    !args.includes("--property=TemporaryFileSystem=/var/log/nginx:rw,nosuid,nodev,noexec") ||
+    !file.startsWith(${JSON.stringify(stateDir + "/action.")}) ||
+    target !== "/run/nginx.pid" || !fs.statSync(file).isFile() ||
+    end < 0 || args.length !== end + 3 ||
+    args[end + 1] !== ${JSON.stringify(fakeNginx)} || args[end + 2] !== "-t") process.exit(2);
+const result = spawnSync(args[end + 1], ["-t"], { stdio: "inherit" });
+process.exit(result.status ?? 1);
+`
+  );
   const fakeCurl = writeExecutable(
     "curl",
     `#!/usr/bin/env bash
@@ -123,7 +143,12 @@ fi
 if [[ "$config" == *${JSON.stringify(`/qiwe/webhook/${publicToken}"`)}* ]] && \
    grep -Fq ${JSON.stringify(`location = /qiwe/webhook/${publicToken} {`)} "\${FAKE_SNIPPET_FILE}" && \
    grep -Fq ${JSON.stringify(`proxy_set_header X-Qintopia-Qiwe-Ingress-Auth ${internalToken};`)} "\${FAKE_SNIPPET_FILE}"; then
-  printf '200'
+  if [[ -n "\${FAKE_OLD_WORKER_ONCE:-}" && ! -e "\${FAKE_OLD_WORKER_ONCE}" ]]; then
+    touch "\${FAKE_OLD_WORKER_ONCE}"
+    printf '404'
+  else
+    printf '200'
+  fi
 else
   printf '404'
 fi
@@ -139,6 +164,7 @@ fi
     QINTOPIA_QIWE_WEBHOOK_INGRESS_SNIPPET_FILE: snippetFile,
     QINTOPIA_QIWE_WEBHOOK_INGRESS_STATE_DIR: stateDir,
     QINTOPIA_QIWE_WEBHOOK_INGRESS_NGINX_BIN: fakeNginx,
+    QINTOPIA_QIWE_WEBHOOK_INGRESS_SYSTEMD_RUN_BIN: fakeSystemdRun,
     QINTOPIA_QIWE_WEBHOOK_INGRESS_SYSTEMCTL_BIN: fakeSystemctl,
     QINTOPIA_QIWE_WEBHOOK_INGRESS_CURL_BIN: fakeCurl,
     QINTOPIA_QIWE_WEBHOOK_INGRESS_RELEASE_SHA: sha,
@@ -155,11 +181,15 @@ fi
       encoding: "utf8",
     });
 
-  let result = runIngress("--apply", "approved-production-qiwe-webhook-ingress-apply");
+  const oldWorker = path.join(tmpRoot, "old-worker-observed");
+  let result = runIngress("--apply", "approved-production-qiwe-webhook-ingress-apply", {
+    FAKE_OLD_WORKER_ONCE: oldWorker,
+  });
   assertNoSecrets(result, "apply");
   if (result.status !== 0) {
     throw new Error(`ingress apply failed\n${result.stdout}\n${result.stderr}`);
   }
+  if (!fs.existsSync(oldWorker)) throw new Error("old-worker retry was not exercised");
   const rendered = fs.readFileSync(snippetFile, "utf8");
   if (
     !rendered.includes(`location = /qiwe/webhook/${publicToken} {`) ||

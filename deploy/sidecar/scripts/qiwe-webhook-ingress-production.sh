@@ -30,6 +30,7 @@ if [[ "$test_mode" == "1" ]]; then
   snippet_file="${QINTOPIA_QIWE_WEBHOOK_INGRESS_SNIPPET_FILE:?test snippet file is required}"
   state_dir="${QINTOPIA_QIWE_WEBHOOK_INGRESS_STATE_DIR:?test state directory is required}"
   nginx_bin="${QINTOPIA_QIWE_WEBHOOK_INGRESS_NGINX_BIN:?test nginx binary is required}"
+  systemd_run_bin="${QINTOPIA_QIWE_WEBHOOK_INGRESS_SYSTEMD_RUN_BIN:?test systemd-run binary is required}"
   systemctl_bin="${QINTOPIA_QIWE_WEBHOOK_INGRESS_SYSTEMCTL_BIN:?test systemctl binary is required}"
   curl_bin="${QINTOPIA_QIWE_WEBHOOK_INGRESS_CURL_BIN:?test curl binary is required}"
 else
@@ -40,6 +41,7 @@ else
     QINTOPIA_QIWE_WEBHOOK_INGRESS_SNIPPET_FILE \
     QINTOPIA_QIWE_WEBHOOK_INGRESS_STATE_DIR \
     QINTOPIA_QIWE_WEBHOOK_INGRESS_NGINX_BIN \
+    QINTOPIA_QIWE_WEBHOOK_INGRESS_SYSTEMD_RUN_BIN \
     QINTOPIA_QIWE_WEBHOOK_INGRESS_SYSTEMCTL_BIN \
     QINTOPIA_QIWE_WEBHOOK_INGRESS_CURL_BIN; do
     if [[ -n "${!override:-}" ]]; then
@@ -55,6 +57,7 @@ else
   snippet_file="/etc/nginx/snippets/qintopia-qiwe-webhook.conf"
   state_dir="/var/lib/qintopia-agent-os-deploy/qiwe-webhook-ingress"
   nginx_bin="/usr/sbin/nginx"
+  systemd_run_bin="/usr/bin/systemd-run"
   systemctl_bin="/usr/bin/systemctl"
   curl_bin="/usr/bin/curl"
 fi
@@ -244,11 +247,28 @@ PY
 }
 
 nginx_test() {
-  "$nginx_bin" -t >/dev/null 2>&1
+  local scratch_pid
+  scratch_pid="$(mktemp "${work_dir}/nginx.pid.XXXXXX")" || return 1
+  "$systemd_run_bin" --system --wait --pipe --quiet --collect \
+    --property=ProtectSystem=strict --property=ProtectHome=read-only \
+    --property=PrivateTmp=yes --property=NoNewPrivileges=yes \
+    --property=RuntimeMaxSec=15 '--property=CapabilityBoundingSet=~CAP_SYS_ADMIN' \
+    "--property=BindPaths=${scratch_pid}:/run/nginx.pid" \
+    --property=TemporaryFileSystem=/var/log/nginx:rw,nosuid,nodev,noexec \
+    -- "$nginx_bin" -t >/dev/null 2>&1
 }
 
 reload_nginx() {
   "$systemctl_bin" reload nginx.service >/dev/null 2>&1
+}
+
+wait_for_workers() {
+  local attempt
+  for attempt in 1 2 3 4; do
+    "$@" && return 0
+    if [[ "$attempt" != 4 ]]; then sleep 0.3; fi
+  done
+  return 1
 }
 
 curl_status() {
@@ -394,7 +414,7 @@ restore_and_reload() {
   atomic_copy "$restore_file" "$snippet_file" 0600 || return 1
   nginx_test || return 1
   reload_nginx || return 1
-  smoke_file "$restore_file"
+  wait_for_workers smoke_file "$restore_file"
 }
 
 canonical_values "$snippet_file" >/dev/null || \
@@ -433,7 +453,7 @@ with os.fdopen(descriptor, "w", encoding="utf-8") as fh:
   fi
 
   if cmp -s "$candidate" "$snippet_file"; then
-    nginx_test && reload_nginx && run_active_smoke "$public_token" "$internal_token" || \
+    nginx_test && reload_nginx && wait_for_workers run_active_smoke "$public_token" "$internal_token" || \
       safe_failure "Qiwe webhook ingress idempotent smoke failed" 1
     printf 'qiwe_webhook_ingress_action=apply\nqiwe_webhook_ingress_state=enabled\n'
     exit 0
@@ -449,10 +469,12 @@ with os.fdopen(descriptor, "w", encoding="utf-8") as fh:
     safe_failure "Qiwe webhook ingress atomic apply failed" 1
   fi
   if ! nginx_test; then
-    restore_and_reload "$previous" >/dev/null 2>&1 || true
-    safe_failure "Qiwe webhook ingress nginx validation failed and previous config was restored" 1
+    if restore_and_reload "$previous" >/dev/null 2>&1; then
+      safe_failure "Qiwe webhook ingress nginx validation failed and previous config was restored" 1
+    fi
+    safe_failure "Qiwe webhook ingress nginx validation failed and recovery was not confirmed" 1
   fi
-  if ! reload_nginx || ! run_active_smoke "$public_token" "$internal_token"; then
+  if ! reload_nginx || ! wait_for_workers run_active_smoke "$public_token" "$internal_token"; then
     if restore_and_reload "$previous" >/dev/null 2>&1; then
       safe_failure "Qiwe webhook ingress activation smoke failed and previous config was restored" 1
     fi
@@ -468,7 +490,7 @@ validate_file "$rollback_file" "Qiwe webhook ingress rollback config" 1 || \
 canonical_values "$rollback_file" >/dev/null || \
   safe_failure "Qiwe webhook ingress rollback state is not canonical" 2
 if cmp -s "$rollback_file" "$snippet_file"; then
-  nginx_test && reload_nginx && smoke_file "$rollback_file" || \
+  nginx_test && reload_nginx && wait_for_workers smoke_file "$rollback_file" || \
     safe_failure "Qiwe webhook ingress idempotent rollback smoke failed" 1
   printf 'qiwe_webhook_ingress_action=rollback\nqiwe_webhook_ingress_state=restored\n'
   exit 0
@@ -480,7 +502,7 @@ atomic_copy "$snippet_file" "$current" 0600 || \
 if ! atomic_copy "$rollback_file" "$snippet_file" 0600; then
   safe_failure "Qiwe webhook ingress atomic rollback failed" 1
 fi
-if ! nginx_test || ! reload_nginx || ! smoke_file "$rollback_file"; then
+if ! nginx_test || ! reload_nginx || ! wait_for_workers smoke_file "$rollback_file"; then
   if restore_and_reload "$current" >/dev/null 2>&1; then
     safe_failure "Qiwe webhook ingress rollback smoke failed and current config was restored" 1
   fi
