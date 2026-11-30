@@ -12,6 +12,8 @@ from service import WelcomeError
 
 
 def reply_error(code):
+    if code == "photo_too_large":
+        return {"ok": False, "error": code, "message": "原照片超过 10 MiB，本次已停止发送。"}
     return {"ok": False, "error": code}
 
 

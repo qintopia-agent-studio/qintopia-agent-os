@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 
 PACKAGE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE))
-from service import WelcomeCardService
+from service import PhotoTooLarge, WelcomeCardService
 from welcome_host import Server, WelcomeHost
 from workflow_client import submit
 from support import MemoryLedger, MemoryProvider
@@ -191,6 +191,22 @@ class ProfileAccessTests(unittest.TestCase):
         self.assertEqual(result, {"card_status": "not_requested", "delivery_status": "sent"})
         self.assertEqual(self.provider.sent_items, ["模拟申请通知"])
         self.assertEqual(self.provider.uploads, previous)
+
+    def test_oversize_photo_returns_private_tool_feedback_without_group_delivery(self):
+        request = self.manual_operators("requested_media")
+        group = {"CHAT_TYPE": "group", "CHAT_ID": "approved-group"}
+        self.ledger.message = "请发我recExampleABC的照片"
+        expected = {"ok": False, "error": "photo_too_large", "message": "原照片超过 10 MiB，本次已停止发送。"}
+        with patch.object(self.provider, "source_photo", side_effect=PhotoTooLarge()):
+            for profile in ("silaoshi", "anan"):
+                self.assertEqual(self.call(profile, data=request, turn=group), expected)
+        self.assertEqual(self.ledger.deliveries, {})
+        # A size change at the last pre-send check is also a confirmed non-delivery.
+        with patch.object(type(self.provider), "__call__", side_effect=PhotoTooLarge()):
+            self.assertEqual(self.call("silaoshi", data=request, turn=group), expected)
+        self.assertEqual(self.ledger.deliveries, {"photo": "not_sent"})
+        self.assertEqual(self.provider.sends, [])
+        self.assertEqual(self.provider.uploads, 0)
 
     def test_requesting_original_photo_or_card_stays_in_origin_group(self):
         send = self.manual_operators("requested_media")

@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -10,7 +11,7 @@ from unittest.mock import patch
 PKG = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PKG))
 from adapters import CARD_FIELDS, FeishuWelcomeStore, RegisteredWeComSender
-from service import WelcomeError
+from service import PhotoTooLarge, WelcomeError
 from support import PNG
 
 
@@ -237,6 +238,65 @@ class AdapterTests(unittest.TestCase):
         with patch.object(self.store, "_lark", changed), self.assertRaises(WelcomeError):
             self.store.reconcile("recTest", HASH, destination)
         self.assertFalse(destination.exists())
+
+    def test_original_photo_formats_keep_source_bytes_and_extension(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("original photo decoding requires the production Pillow dependency")
+        source = {"consent": True, "photo_token": "photoToken"}
+        attachment = self.raw["data"]["record"]["fields"]["照片"][0]
+        for fmt in ("JPEG", "WEBP", "GIF", "PNG"):
+            with self.subTest(format=fmt), patch.object(self.store, "_lark", self.invoke):
+                image = Image.new("RGB", (12, 8), "navy")
+                output = io.BytesIO()
+                frames = dict(save_all=True, append_images=[Image.new("RGB", image.size, "red")],
+                              duration=100, loop=0) if fmt in ("GIF", "WEBP") else {}
+                image.save(output, format=fmt, **frames)
+                original = output.getvalue()
+                attachment["size"] = len(original)
+                self.downloads["photoToken"] = original
+                ready = self.store.source_photo("recTest", source, self.directory)
+                self.assertEqual(ready.suffix, "." + fmt.lower())
+                self.assertEqual(ready.read_bytes(), original)
+
+    def test_oversize_original_photo_stops_on_reported_or_actual_bytes(self):
+        limit = 10 * 1024 * 1024
+        source = {"consent": True, "photo_token": "photoToken"}
+        attachment = self.raw["data"]["record"]["fields"]["照片"][0]
+        attachment["size"] = limit + 1
+        with patch.object(self.store, "_lark", self.invoke), patch.object(self.store, "_download") as download:
+            with self.assertRaises(PhotoTooLarge):
+                self.store.source_photo("recTest", source, self.directory)
+            download.assert_not_called()
+            attachment["size"] = limit
+            local = self.directory / "download.bin"
+            with local.open("wb") as stream:
+                stream.truncate(limit + 1)
+            download.return_value = local
+            with self.assertRaises(PhotoTooLarge):
+                self.store.source_photo("recTest", source, self.directory)
+            download.assert_called_once()
+
+    def test_channel_allows_exact_photo_limit_and_never_launches_for_one_byte_over(self):
+        program = self.directory / "sender.py"
+        program.write_text("# isolated test fixture\n")
+        spec = {"script": str(program), "sha256": hashlib.sha256(program.read_bytes()).hexdigest()}
+        sender = RegisteredWeComSender({"python": sys.executable, "targets": {"photos": {
+            "namespace": "simulation", "conversation_ref": "test-group", "allowed_profiles": ["anan"],
+            "manual_delivery": "requested_media", "text": spec, "image": spec}}})
+        image = self.directory.resolve() / "photo.png"
+        with image.open("wb") as stream:
+            stream.write(PNG)
+            stream.truncate(10 * 1024 * 1024)
+        response = b'{"ok":true,"chat_id":"test-group","message_id":"sim-photo"}'
+        with patch.object(sender, "_execute", return_value=subprocess.CompletedProcess([], 0, response)) as run:
+            self.assertEqual(sender("photos", "photo", image, "attempt"), "sim-photo")
+            with image.open("ab") as stream:
+                stream.write(b"x")
+            with self.assertRaises(PhotoTooLarge):
+                sender("photos", "photo", image, "attempt")
+            run.assert_called_once()
 
     def test_private_text_and_image_receipts_are_target_bound(self):
         program = self.directory / "sender.py"

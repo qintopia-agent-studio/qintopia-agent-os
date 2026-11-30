@@ -19,7 +19,7 @@ PUBLIC_ERRORS = frozenset({
     "invalid_request", "permission_denied", "case_not_ready", "scope_unavailable",
     "source_changed", "consent_required", "ledger_unavailable", "renderer_unavailable",
     "attachment_needs_review", "upload_unconfirmed", "artifact_conflict", "attachment_permission_required",
-    "approval_required", "operation_unavailable", "incomplete_configuration",
+    "approval_required", "operation_unavailable", "incomplete_configuration", "photo_too_large",
 })
 
 
@@ -27,6 +27,12 @@ class WelcomeError(ValueError):
     def __init__(self, code):
         self.code = code if code in PUBLIC_ERRORS else "operation_unavailable"
         super().__init__(self.code)
+
+
+class PhotoTooLarge(WelcomeError):
+    """The original photo exceeded the limit before the channel was invoked."""
+    def __init__(self):
+        super().__init__("photo_too_large")
 
 
 class SidecarLedger:
@@ -448,6 +454,9 @@ class WelcomeCardService:
             if not isinstance(receipt, str) or not receipt:
                 raise ValueError("missing_receipt")
             receipt_hash = hashlib.sha256(receipt.encode()).hexdigest()
+        except PhotoTooLarge:
+            self.ledger.step(operation, attempt=attempt, outcome="not_sent", **delivery)
+            raise
         except Exception:
             self.ledger.step(operation, attempt=attempt, outcome="unknown", **delivery)
             return "unknown"

@@ -15,17 +15,23 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
 
 from profile_access import private_file, unique_json
-from service import MAX_CARD_BYTES, WelcomeError, png_hash
+from service import MAX_CARD_BYTES, PhotoTooLarge, WelcomeError, png_hash
 
 
 CARD_FIELDS = ("姓名", "花名", "你的家乡", "专业|职业", "兴趣爱好是", "您最期待在社区入住期间获得什么")
 MAX_PHOTO_BYTES = 64 * 1024 * 1024
+MAX_WECOM_PHOTO_BYTES = 10 * 1024 * 1024
 INTAKE_PATH = Path(__file__).resolve().parents[1] / "pms-operations" / "application_intake.py"
 
 
 def require(condition, code="incomplete_configuration"):
     if not condition:
         raise WelcomeError(code)
+
+
+def check_wecom_photo_size(size):
+    if size > MAX_WECOM_PHOTO_BYTES:
+        raise PhotoTooLarge()
 
 
 def load_intake():
@@ -217,13 +223,15 @@ class FeishuWelcomeStore:
                 (material_text(items[0].get("fields", {}).get(key)) for key in ("姓名", "花名")))
 
     def source_photo(self, record, source, directory):
+        photos = self._field_files(record, self.photo_field_id)
+        require(source["consent"] and photos and photos[0][0] == source["photo_token"], "attachment_needs_review")
+        check_wecom_photo_size(photos[0][1])
+        photo = self._download(record, photos[0][0], directory)
+        size = photo.stat().st_size
+        check_wecom_photo_size(size)
+        require(size == photos[0][1], "attachment_needs_review")
         from PIL import Image
 
-        photos = self._field_files(record, self.photo_field_id)
-        require(source["consent"] and photos and photos[0][0] == source["photo_token"]
-                and photos[0][1] <= MAX_PHOTO_BYTES, "attachment_needs_review")
-        photo = self._download(record, photos[0][0], directory)
-        require(photo.stat().st_size == photos[0][1], "attachment_needs_review")
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             with Image.open(photo) as image:
@@ -421,8 +429,10 @@ class RegisteredWeComSender:
         if part in ("image", "photo"):
             require(isinstance(content, Path) and content.is_absolute() and not content.is_symlink(), "artifact_conflict")
             if part == "photo":
-                require(self.manual_route(target) == "requested_media" and 0 < content.stat().st_size <= MAX_PHOTO_BYTES,
-                        "permission_denied")
+                require(self.manual_route(target) == "requested_media", "permission_denied")
+                size = content.stat().st_size
+                require(size > 0, "artifact_conflict")
+                check_wecom_photo_size(size)
             else:
                 png_hash(content)
             command.extend(["--caption", "", str(content)])
