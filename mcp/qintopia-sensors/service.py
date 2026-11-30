@@ -116,7 +116,7 @@ class Reader:
             return self.cached_chart(principal, request["digest"])
         devices, profiles = sensors.load_registry()
         if request == {"op": "list"}:
-            return {"ok": True, "devices": [{"name": d["name"], "area": d["area"]} for d in devices]}
+            return {"ok": True, "devices": [sensors.public_device(d) for d in devices]}
         if isinstance(request, dict) and request.get("op") == "history" and set(request) in (
                 {"op","areas","date"}, {"op","areas","date","at"}):
             from history_query import read_history
@@ -140,7 +140,7 @@ class Reader:
             raise sensors.QueryError("设备清单为空。")
         rows = []
         for device in chosen:
-            row = {"name": device["name"], "area": device["area"]}
+            row = sensors.public_device(device)
             try:
                 row.update(self.read(device, profiles))
             except sensors.QueryError as error:

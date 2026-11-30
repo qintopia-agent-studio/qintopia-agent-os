@@ -308,6 +308,63 @@ class HistoryDatabase(unittest.TestCase):
             x["metrics"]["temp_current"]["at_minute"]["coverage"], "pending"
         )
 
+    def test_sunroom_aliases_share_the_registered_readings_and_chart_title(self):
+        from PIL import ImageDraw
+        from history_chart import font
+
+        device = self.devices[1]
+        device["area"] = "3楼活动区"
+        did = device["device_id"]
+        with self.db() as db:
+            cover(db, did, device["area"], self.start, self.end, "cloud")
+            write_rows(
+                db,
+                [
+                    (
+                        did,
+                        "temp_current",
+                        self.start + MINUTE,
+                        device["area"],
+                        217,
+                        21.7,
+                        "℃",
+                    )
+                ],
+                "cloud",
+            )
+        with patch.object(
+            ImageDraw.ImageDraw,
+            "text",
+            autospec=True,
+            side_effect=ImageDraw.ImageDraw.text,
+        ) as draw:
+            result = read_history(
+                ["三楼晴窗山房", "晴窗", "3楼活动区"],
+                "2026-11-28",
+                self.devices,
+                self.model,
+                at="05:30",
+                database=self.db,
+            )
+        (item,) = [row for row in result["devices"] if row["device"] == device["name"]]
+        self.assertEqual(
+            (item["area"], item["display_area"]), ("3楼活动区", "三楼晴窗山房")
+        )
+        temp = item["metrics"]["temp_current"]
+        self.assertEqual(
+            (temp["count"], temp["range"], temp["at_minute"]["reports"]),
+            (1, [21.7, 21.7], 0),
+        )
+        self.assertIn("no_report", [gap["status"] for gap in temp["gaps"]])
+        titles = [call.args[2] for call in draw.call_args_list if call.args[1][0] == 42]
+        self.assertTrue(any(title.startswith("三楼晴窗山房") for title in titles))
+        self.assertFalse(any("活动区" in title for title in titles))
+        face = font(24)
+        missing = bytes(face.getmask("\uffff"))
+        self.assertTrue(
+            all(bytes(face.getmask(c)) != missing for c in item["display_area"])
+        )
+
     def test_midnight_relocation_and_old_area_survives_rename(self):
         device = self.devices[0]
         old = "旧区域" + self.prefix

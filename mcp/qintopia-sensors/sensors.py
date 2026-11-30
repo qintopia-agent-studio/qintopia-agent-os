@@ -88,6 +88,15 @@ def lookup_key(label):
     return label
 
 
+def display_area(area):
+    return "三楼晴窗山房" if lookup_key(area) == "3楼活动区" else area
+
+
+def public_device(device):
+    area = device["area"]
+    return {"name": device["name"], "area": area, "display_area": display_area(area)}
+
+
 def load_registry():
     path = Path(os.environ.get("TUYA_DEVICES_FILE") or DEFAULT_REGISTRY)
     registry = json.loads(path.read_text(encoding="utf-8"))
@@ -196,7 +205,7 @@ def describe_device(cloud, device):
 def run(args):
     devices, profiles = load_registry()
     if args.command == "list":
-        return {"ok": True, "devices": [{"name": d["name"], "area": d["area"]} for d in devices]}
+        return {"ok": True, "devices": [public_device(d) for d in devices]}
     selected = select_devices(devices, args.target)
     if not selected:
         raise QueryError("设备清单为空。")
@@ -204,7 +213,7 @@ def run(args):
     cloud.connect()
     results = []
     for device in selected:
-        row = {"name": device["name"], "area": device["area"]}
+        row = public_device(device)
         try:
             if args.command == "describe":
                 row.update(describe_device(cloud, device))

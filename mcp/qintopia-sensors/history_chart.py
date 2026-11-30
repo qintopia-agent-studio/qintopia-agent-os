@@ -8,6 +8,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 from history_store import CODES
+from sensors import display_area
 
 COLORS = ("#ad4b24", "#16716c")
 GAPS = {
@@ -71,10 +72,11 @@ def render(day, start, end, series):
         else:
             low, high = (0, 1)
         limits[code] = (low, high)
+    titles = [display_area(summary["area"]) for summary, _ in series]
     for idx, (summary, plots) in enumerate(series):
         y = 178 + idx * 309
-        title = summary["area"]
-        if sum(other["area"] == title for other, _ in series) > 1:
+        title = titles[idx]
+        if titles.count(title) > 1:
             title += "   /   " + summary["device"]
         draw.text((42, y), title, font=sub, fill="#233f3b")
         for j, (code, label) in enumerate(zip(CODES, ("温度  ℃", "相对湿度  %"))):

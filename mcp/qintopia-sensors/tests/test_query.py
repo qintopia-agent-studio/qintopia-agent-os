@@ -78,6 +78,8 @@ class EnvironmentalQuery(unittest.TestCase):
         self.assertEqual(sensors.select_devices(devices, None), self.devices)
 
     def test_sunroom_names_find_the_existing_area(self):
+        third = self.reader.handle({"op": "list"})["devices"][1]
+        self.assertEqual((third["area"], third["display_area"]), ("3楼活动区", "三楼晴窗山房"))
         for name in ("三楼晴窗山房", "晴窗山房", "晴窗", "山房", "三楼阳光房", "三楼山景房", "三楼活动区"):
             with self.subTest(name=name):
                 self.assertEqual(sensors.select_devices(self.devices, name), [self.devices[1]])
