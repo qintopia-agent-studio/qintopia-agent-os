@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import tempfile
 import warnings
@@ -102,14 +103,29 @@ class FeishuWelcomeStore:
         try:
             reply = subprocess.run(
                 [self.cli, "--profile", self.profile, *args, "--as", "bot", "--format", "json"],
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 cwd=cwd or "/", timeout=120, check=False,
             )
+            if reply.returncode and args[:3] == ["api", "POST", self._append_endpoint()]:
+                # Only Feishu's explicit denial proves the append never took effect.
+                for channel in (reply.stdout, reply.stderr):
+                    if not channel or len(channel) > 512 * 1024:
+                        continue
+                    try:
+                        data = json.loads(channel)
+                    except (ValueError, UnicodeError):
+                        continue
+                    if isinstance(data, dict):
+                        error = data.get("error", {})
+                        if data.get("code") == 99991672 or (isinstance(error, dict) and error.get("code") == 99991672):
+                            raise WelcomeError("attachment_permission_required")
             require(reply.returncode == 0 and len(reply.stdout) <= 512 * 1024, "operation_unavailable")
             raw = json.loads(reply.stdout)
             require(isinstance(raw, dict) and raw.get("ok") is not False
                     and raw.get("code", 0) == 0, "operation_unavailable")
             return raw
+        except WelcomeError:
+            raise
         except (OSError, subprocess.TimeoutExpired, ValueError):
             raise WelcomeError("operation_unavailable") from None
 
@@ -218,13 +234,33 @@ class FeishuWelcomeStore:
         require(size and self._verify_token(record, token, size, digest, Path(destination)), "attachment_needs_review")
         return digest, token
 
-    def append(self, record, path, expected_sha256):
+    def _append_endpoint(self):
+        return f"/open-apis/base/v3/bases/{self.base}/tables/{self.table}/append_attachments"
+
+    def upload_media(self, path, expected_sha256):
         path = Path(path)
         require(not path.is_symlink() and png_hash(path) == expected_sha256, "artifact_conflict")
-        # The supported CLI appends one attachment to one field. Never replace the
-        # entire record/field and never retry here after an uncertain HTTP outcome.
-        self._lark([*self._record_args("+record-upload-attachment", record),
-                    "--field-id", self.card_field, "--file", "./" + path.name], cwd=path.parent)
+        form = {"file_name": path.name, "parent_type": "bitable_file",
+                "parent_node": self.base, "size": str(path.stat().st_size)}
+        reply = self._lark(["api", "POST", "/open-apis/drive/v1/medias/upload_all",
+                            "--file", "./" + path.name, "--data", json.dumps(form)], cwd=path.parent)
+        data = reply.get("data")
+        if isinstance(data, dict) and data.get("code") == 0:
+            data = data.get("data")
+        require(isinstance(data, dict) and valid_id(data.get("file_token"), r"[A-Za-z0-9_-]{1,200}"),
+                "upload_unconfirmed")
+        return data["file_token"]
+
+    def attach_media(self, record, token, path):
+        require(valid_id(token, r"[A-Za-z0-9_-]{1,200}"), "attachment_needs_review")
+        with path.open("rb") as image:
+            header = image.read(24)
+        require(len(header) == 24 and header[:16] == b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", "artifact_conflict")
+        width, height = struct.unpack(">II", header[16:24])
+        require(width > 0 and height > 0, "artifact_conflict")
+        item = {"file_token": token, "image_width": width, "image_height": height}
+        body = {"attachments": {checked_record(record): {self.card_field: [item]}}}
+        self._lark(["api", "POST", self._append_endpoint(), "--data", json.dumps(body)])
 
     def render(self, record, source, output_path):
         from PIL import Image

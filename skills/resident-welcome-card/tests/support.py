@@ -1,11 +1,18 @@
 """Isolated adapters used by shared workflow and gateway tests."""
 import base64
+import hashlib
 import uuid
+
+
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+BhcAAAAAASUVORK5CYII=")
 
 
 class MemoryProvider:
     def __init__(self):
         self.images = {}
+        self.media = {}
+        self.uploads = 0
         self.appends = 0
         self.sends = []
 
@@ -16,15 +23,20 @@ class MemoryProvider:
         return None
 
     def render(self, ref, source, path):
-        path.write_bytes(base64.b64decode(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+BhcAAAAAASUVORK5CYII="))
+        path.write_bytes(PNG)
 
-    def append(self, ref, path, digest):
-        self.images[ref, digest] = path.read_bytes()
+    def upload_media(self, path, digest):
+        self.uploads += 1
+        self.media["simulated-attachment"] = (digest, path.read_bytes())
+        return "simulated-attachment"
+
+    def attach_media(self, ref, token, path):
+        digest, raw = self.media[token]
+        self.images[ref, digest] = raw
         self.appends += 1
 
     def reconcile(self, ref, digest, output, token_hash=None):
-        if (ref, digest) in self.images:
+        if (ref, digest) in self.images and token_hash in (None, hashlib.sha256(b"simulated-attachment").hexdigest()):
             output.write_bytes(self.images[ref, digest])
             return "simulated-attachment"
         return None

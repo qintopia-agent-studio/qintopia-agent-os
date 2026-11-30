@@ -11,12 +11,14 @@ import subprocess
 import tempfile
 from uuid import UUID
 
+from profile_access import private_file, unique_json
+
 
 MAX_CARD_BYTES = 10 * 1024 * 1024
 PUBLIC_ERRORS = frozenset({
     "invalid_request", "permission_denied", "case_not_ready", "scope_unavailable",
     "source_changed", "consent_required", "ledger_unavailable", "renderer_unavailable",
-    "attachment_needs_review", "upload_unconfirmed", "artifact_conflict",
+    "attachment_needs_review", "upload_unconfirmed", "artifact_conflict", "attachment_permission_required",
     "approval_required", "operation_unavailable", "incomplete_configuration",
 })
 
@@ -61,6 +63,45 @@ def png_hash(path):
     if len(raw) != size or not raw.startswith(b"\x89PNG\r\n\x1a\n"):
         raise WelcomeError("artifact_conflict")
     return hashlib.sha256(raw).hexdigest()
+
+
+def sync_directory(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+class MediaReceipt:
+    """Durable while an uploaded Feishu material is waiting for its original cell."""
+    def __init__(self, png, scratch, args, digest):
+        self.path = png.with_suffix(".media.json")
+        self.scratch = scratch
+        self.scope = {key: args[key] for key in ("work", "record", "resource", "material", "template")}
+        self.scope["digest"] = digest
+
+    def read(self):
+        try:
+            value = unique_json(private_file(self.path, limit=4096))
+            if (value["scope"] != self.scope or value["state"] not in ("ready", "submitted")
+                    or not isinstance(value["token"], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", value["token"])):
+                raise ValueError
+            return value
+        except FileNotFoundError:
+            return None
+        except (KeyError, TypeError, ValueError, OSError):
+            raise WelcomeError("attachment_needs_review") from None
+
+    def save(self, token, state):
+        if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", token):
+            raise WelcomeError("upload_unconfirmed")
+        with tempfile.NamedTemporaryFile(mode="w", dir=self.scratch, delete=False) as staged:
+            json.dump({"scope": self.scope, "token": token, "state": state}, staged)
+            staged.flush()
+            os.fsync(staged.fileno())
+        os.replace(staged.name, self.path)
+        sync_directory(self.path.parent)
 
 
 class WelcomeCardService:
@@ -174,11 +215,7 @@ class WelcomeCardService:
                     with image.open("rb") as complete:
                         os.fsync(complete.fileno())
                     os.replace(image, path)
-                    directory = os.open(self.spool, os.O_RDONLY | os.O_DIRECTORY)
-                    try:
-                        os.fsync(directory)
-                    finally:
-                        os.close(directory)
+                    sync_directory(self.spool)
             if digest is None:
                 digest = png_hash(path)
             self.check_current(record, source, authorize)
@@ -186,12 +223,38 @@ class WelcomeCardService:
         elif path.exists() and png_hash(path) != digest:
             raise WelcomeError("artifact_conflict")
 
+        journal = MediaReceipt(path, downloaded.parent, args, digest)
+        pending = journal.read()
+        if pending and pending["state"] == "submitted":
+            pending_hash = hashlib.sha256(pending["token"].encode()).hexdigest()
+            if token_hash and token_hash != pending_hash:
+                raise WelcomeError("artifact_conflict")
+            token_hash = pending_hash
         self.check_current(record, source, authorize)
         found = self.provider.reconcile(record, digest, downloaded, token_hash)
         if historical_token is not None and found != historical_token:
             raise WelcomeError("attachment_needs_review")
         if not found:
-            if opened["upload_status"] != "prepared" or not path.exists():
+            found = self.complete_attachment(record, source, args, opened, path, downloaded, digest,
+                                             journal, pending, authorize)
+        if (not found or (token_hash and hashlib.sha256(found.encode()).hexdigest() != token_hash)
+                or not downloaded.is_file() or png_hash(downloaded) != digest):
+            raise WelcomeError("upload_unconfirmed")
+        self.check_current(record, source, authorize)
+        result = self.ledger.step("finish_upload", digest=digest, attachment=found, **args)
+        if path.exists():
+            if png_hash(path) != digest:
+                raise WelcomeError("artifact_conflict")
+            path.unlink()
+        journal.path.unlink(missing_ok=True)
+        return result["artifact"], digest, hashlib.sha256(found.encode()).hexdigest()
+
+    def complete_attachment(self, record, source, args, opened, path, downloaded, digest, journal, pending, authorize):
+        if not path.is_file() or opened["upload_status"] not in ("prepared", "uploading"):
+            raise WelcomeError("attachment_needs_review")
+        if pending is None:
+            # A pre-upgrade or response-lost upload may already exist in Drive.
+            if opened["upload_status"] != "prepared":
                 raise WelcomeError("attachment_needs_review")
             self.check_current(record, source, authorize)
             claim = self.ledger.step("begin_upload", digest=digest, **args)
@@ -202,23 +265,31 @@ class WelcomeCardService:
             except Exception:
                 self.ledger.step("cancel_unstarted_upload", attempt=claim["attempt"], **args)
                 raise
-            # A raised exception or a killed process can mean the append succeeded.
-            # Always attempt readback; never call append twice for the same intent.
             try:
-                self.provider.append(record, path, digest)
+                token = self.provider.upload_media(path, digest)
             except Exception:
-                pass
-            self.check_current(record, source, authorize)
-            found = self.provider.reconcile(record, digest, downloaded, token_hash)
-        if not found or not downloaded.is_file() or png_hash(downloaded) != digest:
-            raise WelcomeError("upload_unconfirmed")
+                raise WelcomeError("upload_unconfirmed") from None
+            journal.save(token, "ready")
+        else:
+            if opened["upload_status"] != "uploading" or pending["state"] != "ready":
+                raise WelcomeError("attachment_needs_review")
+            token = pending["token"]
+
         self.check_current(record, source, authorize)
-        result = self.ledger.step("finish_upload", digest=digest, attachment=found, **args)
-        if path.exists():
-            if png_hash(path) != digest:
-                raise WelcomeError("artifact_conflict")
-            path.unlink()
-        return result["artifact"], digest, hashlib.sha256(found.encode()).hexdigest()
+        journal.save(token, "submitted")
+        try:
+            self.provider.attach_media(record, token, path)
+        except WelcomeError as error:
+            if error.code == "attachment_permission_required":
+                journal.save(token, "ready")
+                raise
+        except Exception:
+            pass  # The field may already contain this material; verify it before returning.
+        self.check_current(record, source, authorize)
+        found = self.provider.reconcile(record, digest, downloaded, hashlib.sha256(token.encode()).hexdigest())
+        if found != token:
+            raise WelcomeError("upload_unconfirmed")
+        return found
 
     def deliver(self, args, source, artifact, target, downloaded, digest, token_hash, authorize):
         record = args["record"]

@@ -11,9 +11,9 @@ PKG = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PKG))
 from adapters import CARD_FIELDS, FeishuWelcomeStore, RegisteredWeComSender
 from service import WelcomeError
+from support import PNG
 
 
-PNG = b"\x89PNG\r\n\x1a\n" + b"simulated local artifact"
 HASH = hashlib.sha256(PNG).hexdigest()
 INTAKE = {"fields": {"name": "姓名", "nickname": "花名", "phone": "模拟电话", "consent": "模拟同意"},
           "consent_value": "同意"}
@@ -38,6 +38,15 @@ class AdapterTests(unittest.TestCase):
 
     def invoke(self, args, cwd=None):
         self.calls.append(list(args))
+        if args[:3] == ["api", "POST", "/open-apis/drive/v1/medias/upload_all"]:
+            self.assertEqual((Path(cwd) / args[args.index("--file") + 1]).read_bytes(), PNG)
+            self.assertEqual(json.loads(args[args.index("--data") + 1]),
+                             {"file_name": "local.png", "parent_type": "bitable_file", "parent_node": "BaseLocal", "size": str(len(PNG))})
+            return {"code": 0, "data": {"file_token": "tokenCard"}}
+        if args[:3] == ["api", "POST", "/open-apis/base/v3/bases/BaseLocal/tables/tblLocal/append_attachments"]:
+            self.assertEqual(json.loads(args[args.index("--data") + 1]), {"attachments": {"recTest": {
+                "fldCard": [{"file_token": "tokenCard", "image_width": 1, "image_height": 1}]}}})
+            return {"code": 0}
         if args[0] == "api":
             self.assertEqual(args[:3], ["api", "GET", "/open-apis/bitable/v1/apps/BaseLocal/tables/tblLocal/records/recTest"])
             return self.raw
@@ -54,10 +63,7 @@ class AdapterTests(unittest.TestCase):
             token = args[args.index("--file-token") + 1]
             (Path(cwd) / "download.bin").write_bytes(self.downloads[token])
             return {"ok": True}
-        self.assertEqual(args[1], "+record-upload-attachment")
-        self.assertEqual(args[args.index("--field-id") + 1], "fldCard")
-        self.assertEqual((Path(cwd) / args[args.index("--file") + 1]).read_bytes(), PNG)
-        return {"ok": True}
+        self.fail("unexpected provider call")
 
     def test_source_uses_one_observation_for_consent_material_and_intake_hash(self):
         with patch.object(self.store, "_lark", self.invoke):
@@ -167,13 +173,21 @@ class AdapterTests(unittest.TestCase):
         local, verified = self.directory / "local.png", self.directory / "verified.png"
         local.write_bytes(PNG)
         with patch.object(self.store, "_lark", self.invoke):
-            self.store.append("recTest", local, HASH)
+            uploaded = self.store.upload_media(local, HASH)
+            self.store.attach_media("recTest", uploaded, local)
             token = self.store.reconcile("recTest", HASH, verified)
         self.assertEqual(token, "tokenCard")
         self.assertEqual(verified.read_bytes(), PNG)
         self.assertEqual([a[1] for a in self.calls],
-                         ["+record-upload-attachment", "+record-get", "+record-download-attachment",
+                         ["POST", "POST", "+record-get", "+record-download-attachment",
                           "+record-download-attachment", "+record-get"])
+
+    def test_only_structured_scope_refusal_allows_link_retry(self):
+        for stderr, expected in ((b'{"error":{"code":99991672}}', "attachment_permission_required"),
+                                 (b'warning 99991672', "operation_unavailable")):
+            reply = subprocess.CompletedProcess([], 1, b"", stderr)
+            with patch("adapters.subprocess.run", return_value=reply), self.assertRaisesRegex(WelcomeError, expected):
+                self.store._lark(["api", "POST", self.store._append_endpoint()])
 
     def test_reconcile_selected_token_among_identical_attachments(self):
         destination = self.directory / "verified.png"
