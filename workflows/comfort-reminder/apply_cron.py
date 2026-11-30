@@ -82,8 +82,14 @@ def apply(profile, release, action):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         before = regular(jobs_file, private=True)
         document = json.loads(before)
-        jobs = document["jobs"]
-        if document.get("schema_version") != 1 or not isinstance(jobs, list):
+        if not isinstance(document, dict):
+            raise ValueError("unsupported Hermes job store")
+        jobs = document.get("jobs")
+        # Hermes writes {"jobs": [...], "updated_at": ...} without a version.
+        version = document.get("schema_version", 1)
+        if type(version) is not int or version != 1 or not isinstance(jobs, list):
+            raise ValueError("unsupported Hermes job store")
+        if not all(isinstance(job, dict) for job in jobs):
             raise ValueError("unsupported Hermes job store")
         matches = [
             j
@@ -99,7 +105,10 @@ def apply(profile, release, action):
         if (
             job
             and action in ("install", "enable")
-            and any(job.get(k) != v for k, v in frozen.items())
+            and (
+                any(job.get(k) != v for k, v in frozen.items())
+                or job.get("failure_deliver") not in (None, "local")
+            )
         ):
             raise ValueError("installed job differs from reviewed declaration")
         if job is None and action == "enable":
@@ -156,6 +165,8 @@ def apply(profile, release, action):
                 raise ValueError(
                     "jobs changed concurrently; retry after checking host state"
                 )
+            if "updated_at" in document or "schema_version" not in document:
+                document["updated_at"] = datetime.now().astimezone().isoformat()
             replace(
                 jobs_file,
                 (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode(),

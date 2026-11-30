@@ -77,6 +77,15 @@ systemctl start qintopia-sensor-history.service
 `systemctl list-timers qintopia-sensor-history.timer` 核对下一次触发。数据库内用
 `progress.next_ms` 和 `observations.reported_ms` 区分运行成功与有新上报。
 
+涂鸦可能在成功的首次请求中仅返回
+`{"hasMore": false}`，表示该云端窗口没有记录。11 月 30 日现场以包含已知上报的宽窗完整翻页，确认窄窗内为零条。采集器对此类空首页仅写覆盖和进度。带后续游标的缺表响应、有下一页却缺少日志，或与总数矛盾的响应，仍须保留失败断点。
+[涂鸦状态上报日志接口](https://developer.tuya.com/cn/docs/cloud/269c6a6b6b?id=Kduvi4xnjhav2)
+
+已发布的 `v0.3.13` 遇到上述空首页会记录
+`invalid_page`。可先只读复核失败窗口，再用同一已审采集器和原采集身份临时扩大
+`--overlap-minutes`，使查询包含该设备最近一次已知上报。重跑后核对旧点去重、设备断点和
+`sync_failures`。常规定时任务仍按原间隔运行。
+
 ### 原会话交付
 
 四老师的 Hermes 企微支持原生
