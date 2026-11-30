@@ -140,6 +140,8 @@ allowed_runtime_one_shot_targets = {
     "qiwe-webhook-ingress-apply",
     "qiwe-webhook-ingress-rollback",
     "space-automation-runtime-rollback",
+    "welcome-card-install",
+    "welcome-card-rollback",
     "xiaoman-daily-case-report-auto-publish-backfill",
     "xiaoman-daily-case-report-approval-repair",
     "xiaoman-daily-case-report-read-through-repair",
@@ -415,6 +417,8 @@ if "production-runtime-one-shot" in release_scope:
         "qiwe-webhook-ingress-apply": "approved-production-qiwe-webhook-ingress-apply",
         "qiwe-webhook-ingress-rollback": "approved-production-qiwe-webhook-ingress-rollback",
         "space-automation-runtime-rollback": "approved-production-space-automation-runtime-rollback",
+        "welcome-card-install": "approved-production-welcome-card-install",
+        "welcome-card-rollback": "approved-production-welcome-card-rollback",
         "xiaoman-daily-case-report-auto-publish-backfill": "approved-production-xiaoman-daily-case-report-auto-publish-backfill",
         "xiaoman-daily-case-report-approval-repair": "approved-production-xiaoman-daily-case-report-config-v1",
         "xiaoman-daily-case-report-read-through-repair": "approved-production-xiaoman-daily-case-report-config-v1",
@@ -425,6 +429,8 @@ if "production-runtime-one-shot" in release_scope:
     }
     if approval != expected_approvals[target]:
         fail("runtime_one_shot.approval does not match the fixed target approval")
+    if target in {"welcome-card-install", "welcome-card-rollback"} and set(runtime_one_shot) != {"targets", "approval"}:
+        fail("welcome card actions accept only the fixed target and approval")
     backfill_date = runtime_one_shot.get("backfill_date")
     if target == "xiaoman-daily-case-report-auto-publish-backfill":
         if not isinstance(backfill_date, str) or not re.fullmatch(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$", backfill_date):
@@ -1605,7 +1611,7 @@ validate_current_runtime_one_shot_release() {
     echo "current release is unavailable for production runtime one-shot" >&2
     return 1
   fi
-  python3 - "$request_file" "${current_release}/manifest.json" "$current_release" <<'PY'
+  python3 - "$request_file" "${current_release}/manifest.json" "$current_release" <<'PY' || return $?
 import json
 import os
 import sys
@@ -1918,6 +1924,12 @@ runtime_one_shot_success_detail() {
     qiwe-webhook-ingress-rollback)
       printf 'qiwe_webhook_ingress=restored'
       ;;
+    welcome-card-install)
+      printf 'welcome_card_install=completed'
+      ;;
+    welcome-card-rollback)
+      printf 'welcome_card_rollback=completed'
+      ;;
     space-automation-runtime-rollback)
       printf 'space_automation_runtime=disabled'
       ;;
@@ -2202,6 +2214,80 @@ observe_enabled_erhua_morning_brief_timer_for_one_shot() {
     "${script_dir}/erhua-morning-brief-timer-observation-smoke.sh" >/dev/null
 }
 
+run_welcome_card_lifecycle() {
+  env -i PATH="/usr/bin:/bin:/usr/sbin:/sbin" /usr/bin/python3 -I -B - \
+    "$RELEASE_ROOT" "$release_sha" "$deploy_bundle_sha" "$1" <<'PY'
+import hashlib
+import json
+import os
+import stat
+import sys
+from contextlib import ExitStack
+from pathlib import Path
+
+release_root = Path(sys.argv[1])
+release_sha, bundle_sha, mode = sys.argv[2:]
+helper = "deploy/runner/welcome-card-lifecycle.py"
+owner = os.geteuid()  # root in the production service, caller in the isolated fixture
+directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+def require(condition):
+    if not condition:
+        raise ValueError("untrusted release")
+
+def directory(stack, parent, name, *, managed=True):
+    fd = os.open(name, directory_flags, dir_fd=parent)
+    stack.callback(os.close, fd)
+    metadata = os.fstat(fd)
+    if managed:
+        require(metadata.st_uid == owner and not metadata.st_mode & 0o022)
+    return fd
+
+def contents(parent, name, modes, limit):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    with os.fdopen(fd, "rb") as source:
+        metadata = os.fstat(fd)
+        require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == owner and metadata.st_nlink == 1
+                and stat.S_IMODE(metadata.st_mode) in modes and metadata.st_size <= limit)
+        data = source.read(limit + 1)
+        require(len(data) == metadata.st_size)
+        return data
+
+try:
+    require(release_root.is_absolute() and ".." not in release_root.parts and mode in ("install", "rollback"))
+    if release_root == Path("/home/ubuntu/qintopia-agent-os-releases"):
+        require(owner == 0)
+    with ExitStack() as directories:
+        parent = directory(directories, None, "/", managed=False)
+        for part in release_root.parent.parts[1:]:
+            parent = directory(directories, parent, part, managed=False)
+        store = directory(directories, parent, release_root.name)
+        current = os.stat("current", dir_fd=store, follow_symlinks=False)
+        require(stat.S_ISLNK(current.st_mode) and current.st_uid == owner and
+                os.readlink("current", dir_fd=store) in (release_sha, str(release_root / release_sha)))
+        release = directory(directories, store, release_sha)
+        bundle = directory(directories, release, "deploy-bundle")
+        manifest = json.loads(contents(bundle, "artifact-manifest.json", {0o444}, 32 * 1024 * 1024))
+        require(manifest["schema_version"] == 1 and manifest["artifact_name"] == "qintopia-agent-os-deploy-bundle"
+                and manifest["commit_sha"] == bundle_sha)
+        checksums = [entry["sha256"] for entry in manifest["files"] if entry["path"] == "payload/" + helper]
+        require(len(checksums) == 1)
+        deploy = directory(directories, release, "deploy")
+        runner = directory(directories, deploy, "runner")
+        source = contents(runner, "welcome-card-lifecycle.py", {0o444, 0o644, 0o755}, 1024 * 1024)
+        require(hashlib.sha256(source).hexdigest() == checksums[0])
+except FileNotFoundError:
+    sys.exit("qintopia_runtime_one_shot_safe_failure=welcome card release files missing")
+except (OSError, KeyError, TypeError, ValueError):
+    sys.exit("qintopia_runtime_one_shot_safe_failure=welcome card release integrity check failed")
+
+# Give the helper its normal CLI and source location without loading it from disk again.
+filename = str(release_root / release_sha / helper)
+sys.argv[:] = [filename, mode, release_sha]
+exec(compile(source, filename, "exec"), {"__name__": "__main__", "__file__": filename})
+PY
+}
+
 run_runtime_one_shot_target() {
   local target="$1"
   local script_dir="${runtime_one_shot_release_dir}/deploy/sidecar/scripts"
@@ -2278,6 +2364,9 @@ run_runtime_one_shot_target() {
         QINTOPIA_QIWE_WEBHOOK_INGRESS_APPROVAL=approved-production-qiwe-webhook-ingress-rollback \
         QINTOPIA_QIWE_WEBHOOK_INGRESS_RELEASE_SHA="$release_sha" \
         "${script_dir}/qiwe-webhook-ingress-production.sh" --rollback >/dev/null || return $?
+      ;;
+    welcome-card-install|welcome-card-rollback)
+      run_welcome_card_lifecycle "${target#welcome-card-}" >/dev/null || return $?
       ;;
     space-automation-runtime-rollback)
       env -i PATH="/usr/bin:/bin:/usr/sbin:/sbin" \

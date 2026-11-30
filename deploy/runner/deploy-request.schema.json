@@ -325,6 +325,8 @@
               "qiwe-webhook-ingress-apply",
               "qiwe-webhook-ingress-rollback",
               "space-automation-runtime-rollback",
+              "welcome-card-install",
+              "welcome-card-rollback",
               "xiaoman-daily-case-report-auto-publish-backfill",
               "xiaoman-daily-case-report-approval-repair",
               "xiaoman-daily-case-report-read-through-repair",
@@ -351,6 +353,8 @@
             "approved-production-qiwe-webhook-ingress-apply",
             "approved-production-qiwe-webhook-ingress-rollback",
             "approved-production-space-automation-runtime-rollback",
+            "approved-production-welcome-card-install",
+            "approved-production-welcome-card-rollback",
             "approved-production-xiaoman-daily-case-report-auto-publish-backfill",
             "approved-production-xiaoman-daily-case-report-config-v1",
             "approved-production-xiaoman-creative-profile-candidates"
@@ -403,6 +407,42 @@
                 { "required": ["backfill_date"] },
                 { "required": ["payload_sha256"] }
               ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "targets": {
+                "type": "array",
+                "contains": { "const": "welcome-card-install" }
+              }
+            },
+            "required": ["targets"]
+          },
+          "then": {
+            "type": "object",
+            "maxProperties": 2,
+            "properties": {
+              "approval": { "const": "approved-production-welcome-card-install" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "targets": {
+                "type": "array",
+                "contains": { "const": "welcome-card-rollback" }
+              }
+            },
+            "required": ["targets"]
+          },
+          "then": {
+            "type": "object",
+            "maxProperties": 2,
+            "properties": {
+              "approval": { "const": "approved-production-welcome-card-rollback" }
             }
           }
         },

@@ -2909,6 +2909,24 @@
           }
         },
         {
+          "id": "resident-welcome/card-backend-installation",
+          "name": "欢迎卡片制作后台首装与撤下",
+          "aliases": [],
+          "executor": "unittest",
+          "target": {
+            "path": "tools/deploy/test_welcome_card_lifecycle.py",
+            "args": ["-v", "-k", "WelcomeCardLifecycleTest"],
+            "count_strategy": "unittest"
+          },
+          "requires": ["python"],
+          "timeout_seconds": 180,
+          "required": true,
+          "boundary": {
+            "real": ["后台安装与撤下程序、临时文件系统上的安装状态及恢复"],
+            "simulated": ["宿主账户、发布、私有配置与 systemd 服务管理器"]
+          }
+        },
+        {
           "id": "resident-welcome/shared-card-ledger",
           "name": "欢迎卡跨 Profile 共用 PostgreSQL 账本与独立消息回执",
           "aliases": [],
