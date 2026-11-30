@@ -99,6 +99,12 @@ QiWe 接口、启用认证的 webhook 和已获准的私聊联系人。在现有
 只填获准原群；私聊验收可留空。按 runner 的 Profile 重启步骤让两个网关加载新的 MCP 与 Skill。回读两个 Profile 的工具清单和
 `history` 查询，最后由提问者在两个实际会话打开图。
 
+QiWe 临时文件上传沿用已配置的 HTTPS
+`/qiwe/api/qw/doApi`。使用不含业务信息的小图预检时，以 multipart 发送
+`method=/cloud/cloudUpload`、设备标识和文件。核对返回成功码、实际 HTTPS 域名和该文件的字节。此步无需向任何会话投递。旧版
+`doFileApi`
+返回 404 时，使用带路径回归用例的修复版本。[QiWe 官方文件上传协议](https://doc.qiweapi.com/api-344613899)
+
 ### 按 Profile 加撤历史查询
 
 授权项为

@@ -229,7 +229,7 @@ class ChartReplies:
             upload.add_field("file", data, filename=filename, content_type="image/jpeg")
             temp = await post(
                 http,
-                u._replace(path="/qiwe/api/qw/doFileApi").geturl(),
+                q.api_url,
                 q.token,
                 data=upload,
             )

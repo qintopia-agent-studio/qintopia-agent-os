@@ -72,6 +72,7 @@ class ChartReplyTest(unittest.IsolatedAsyncioTestCase):
                     uploaded.append(value)
 
         async def post(_, url, token, **args):
+            self.assertEqual(url, "https://provider.example.test/qiwe/api/qw/doApi")
             if "data" in args:
                 stages.append("temp")
                 return {"cloudUrl": "https://media.example.test/image"}
