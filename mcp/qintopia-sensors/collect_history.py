@@ -48,9 +48,14 @@ def report_pages(get, device_id, codes, start, end):
         }
         query = urlencode(sorted(params.items()), quote_via=quote, safe=",")
         page = get(f"/v2.1/cloud/thing/{device_id}/report-logs?{query}")["result"]
+        if not isinstance(page, dict):
+            raise ValueError("invalid_page")
         if page.get("deviceId", page.get("device_id", device_id)) != device_id:
             raise ValueError("unexpected_device")
         more = page.get("hasMore", page.get("has_more"))
+        # Tuya can omit the array on an empty initial query, returning only this flag.
+        if not cursor and more is False and len(page) == 1:
+            return
         if type(more) is not bool or not isinstance(page.get("logs"), list):
             raise ValueError("invalid_page")
         for row in page["logs"]:
