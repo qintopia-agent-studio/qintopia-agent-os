@@ -113,6 +113,7 @@ rules:
       - "skills/qintopia-tools/variants/erhua/**"
       - "workflows/erhua-consultation/**"
       - "workflows/erhua-morning-brief/**"
+      - "workflows/comfort-reminder/**"
       - "skills/qintopia-weather/**"
       - "skills/qintopia-tuya-sensors/**"
       - "skills/erhua-csv/**"

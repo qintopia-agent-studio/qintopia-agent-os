@@ -135,6 +135,7 @@ def sha256(path: Path) -> str:
 EXCLUDED_DIR_NAMES = {"__pycache__", "output"}
 REVIEWED_PROFILE_SCRIPTS = {
     ("erhua", "qintopia_erhua_morning_brief.sh"),
+    ("erhua", "qintopia_erhua_comfort_reminder.sh"),
     ("xiaoman", "qintopia_xiaoman_daily_case_report.sh"),
     ("xiaoman", "qintopia_xiaoman_weekly_plan_confirmation.sh"),
     ("xiaoman", "qintopia_xiaoman_weekly_preview.sh"),

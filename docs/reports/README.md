@@ -1,5 +1,7 @@
 # Reports
 
+- [2026-11-30 舒适区域静默提醒执行报告](2026-11-30-comfort-reminder-shadow.md)
+
 - [2026-11-29 历史欢迎卡飞书附件回填](2026-11-29-resident-welcome-card-backfill.md)
 
 - [2026-11-29 温湿度历史、逐点对账与渠道验收](2026-11-29-sensor-history-acceptance.md)

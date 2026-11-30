@@ -77,6 +77,11 @@ class EnvironmentalQuery(unittest.TestCase):
         self.assertEqual(sensors.select_devices(devices, "三楼活动区"), [self.devices[1]])
         self.assertEqual(sensors.select_devices(devices, None), self.devices)
 
+    def test_sunroom_names_find_the_existing_area(self):
+        for name in ("三楼晴窗山房", "晴窗山房", "晴窗", "山房", "三楼阳光房", "三楼山景房", "三楼活动区"):
+            with self.subTest(name=name):
+                self.assertEqual(sensors.select_devices(self.devices, name), [self.devices[1]])
+
     def test_alarm_query_keeps_device_milliseconds_separate_from_query_time(self):
         self.cloud.get.return_value = self.response([("smoke_sensor_state", "normal", 900),
                                                     ("co_state", "alarm", 100)])

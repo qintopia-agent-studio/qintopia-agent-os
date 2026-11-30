@@ -304,6 +304,7 @@ const sourceDirs = [
   "skills/feishu-base/docs",
   "skills/feishu-base/tests",
   "workflows/erhua-morning-brief",
+  "workflows/comfort-reminder",
   "workflows/silaoshi-daily-ops",
   "runtime/hermes/cron",
   "runtime/hermes/scripts",
