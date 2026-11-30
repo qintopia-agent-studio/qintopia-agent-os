@@ -3,14 +3,59 @@
 import importlib.util
 import json
 import os
+import re
+import time
+import uuid
+from collections import OrderedDict
 from contextvars import copy_context
 from pathlib import Path
+from threading import Lock
 
 # Hermes may load standalone plugins under a generated module name.
 _spec = importlib.util.spec_from_file_location("qintopia_welcome_card_access", Path(__file__).with_name("profile_access.py"))
 access = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(access)
 TOOL = access.TOOL
+_inbound = OrderedDict()
+_inbound_lock = Lock()
+
+
+def observe_wecom(event, **_):
+    """Capture a single human text from the native transport, before model dispatch."""
+    source = event.source
+    if (getattr(source.platform, "value", source.platform) != "wecom" or event.internal
+            or source.is_bot or not event.allow_gateway_control or getattr(event, "_hermes_startup_restore_replay", False)):
+        return
+    raw = event.raw_message
+    body = raw.get("body") if isinstance(raw, dict) else None
+    if not isinstance(body, dict) or body.get("msgtype") != "text":
+        return
+    sender = body.get("from")
+    content = body.get("text")
+    if not isinstance(sender, dict) or not isinstance(content, dict):
+        return
+    sender = sender.get("userid")
+    chat = body.get("chatid") or sender
+    kind = "group" if body.get("chattype") == "group" else "direct"
+    headers = raw.get("headers")
+    mid = body.get("msgid") or (headers.get("req_id") if isinstance(headers, dict) else None)
+    text = content.get("content")
+    if kind == "group" and isinstance(text, str):
+        text = re.sub(r"^@\S+\s*", "", text).strip()
+    observed = int(event.timestamp.timestamp())
+    if (not all(isinstance(x, str) and x for x in (sender, chat, mid, text)) or sender != source.user_id
+            or chat != source.chat_id or mid != event.message_id or kind != ("direct" if source.chat_type == "dm" else source.chat_type)
+            or text.strip() != event.text.strip() or not any(access.manual_request(text, r) for r in ("operations", "requested_media"))):
+        return
+    key = (source.profile or None, kind, chat, sender, mid)
+    with _inbound_lock:
+        previous = _inbound.get(key)
+        if previous and previous["text"] == text.strip():
+            return
+        _inbound[key] = {"text": text.strip(), "observed": observed, "id": str(uuid.uuid4())}
+        _inbound.move_to_end(key)
+        if len(_inbound) > 128:
+            _inbound.popitem(last=False)
 
 
 def enabled():
@@ -46,6 +91,12 @@ def current_turn():
     })
     if turn["platform"] == "workflow":
         raise PermissionError("trusted_context_required")
+    if platform == "wecom":
+        with _inbound_lock:
+            origin = tuple(turn[k] for k in ("chat_type", "chat_id", "sender_id", "message_id"))
+            observed = _inbound.get((profile, *origin)) or _inbound.get((None, *origin))
+            if observed and 0 <= time.time() - observed["observed"] < 1800:
+                turn["native_message"] = dict(observed)
     return profile, turn
 
 
@@ -76,6 +127,8 @@ def handle(arguments, **_):
 def register(ctx):
     if not enabled():
         return
+    if hasattr(ctx, "register_hook"):
+        ctx.register_hook("pre_gateway_dispatch", observe_wecom)
     card_only = os.environ.get("QINTOPIA_WELCOME_CARD_DELIVERY") == "card_only"
     description = "从受权的入住申请制作欢迎卡并保存到申请附件。"
     fields = {"application_ref": {"type": "string", "description": "固定入住申请表中的记录 ID"}}

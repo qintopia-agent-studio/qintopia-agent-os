@@ -15,9 +15,22 @@ class MemoryProvider:
         self.uploads = 0
         self.appends = 0
         self.sends = []
+        self.sent_items = []
+        self.consent = True
 
     def read(self, ref):
-        return {"consent": True, "revision": "1" * 64, "intake_field_hash": "2" * 64, "resource_sha256": "3" * 64}
+        return {"consent": self.consent, "revision": "1" * 64, "intake_field_hash": "2" * 64, "resource_sha256": "3" * 64}
+
+    def matches_subject(self, subject, record):
+        return subject == record
+
+    def application_notice(self, record):
+        return {"notice": "模拟申请通知", "welcome": "模拟原欢迎语", "consent": self.consent, "field_hash": "2" * 64}
+
+    def source_photo(self, record, source, directory):
+        out = directory / "photo.png"
+        out.write_bytes(b"original simulated photo")
+        return out
 
     def historical(self, ref, revision, template_version, destination, known_attachments=()):
         return None
@@ -44,8 +57,12 @@ class MemoryProvider:
     def target_binding(self, target, profile):
         return ("simulated", "approved-group")
 
+    def manual_route(self, target):
+        return None
+
     def __call__(self, target, part, content, attempt):
         self.sends.append(part)
+        self.sent_items.append(content if isinstance(content, str) else content.read_bytes())
         return "receipt-" + attempt
 
 
@@ -56,12 +73,24 @@ class MemoryLedger:
         self.digest = None
         self.status = "prepared"
         self.deliveries = {}
+        self.message = None
         self.after_begin_send = lambda: None
         self.assignments = {("anan", "recExampleABC"), ("silaoshi", "recExampleABC")}
 
     def step(self, operation, **args):
-        if operation == "profile_assignment":
+        if operation in ("profile_assignment", "notice_assignment"):
             return {"assigned": (args["profile"], args["record"]) in self.assignments}
+        if operation == "manual_context":
+            text = self.message or args["manual"].get("native_message", {}).get("text")
+            if text is None:
+                raise PermissionError
+            return {"text": text, "evidence": str(uuid.UUID(int=1)), "evidence_hash": hashlib.sha256(text.encode()).hexdigest(), "governed": False}
+        if operation == "begin_manual":
+            state = self.deliveries.get(args["part"], "started")
+            return {"status": state, "attempt": str(uuid.uuid4()), "delivery_work": str(uuid.uuid4())}
+        if operation == "finish_manual":
+            self.deliveries[args["part"]] = args["outcome"]
+            return {}
         if operation == "open":
             return {"work": self.work, "digest": self.digest, "upload_status": self.status}
         if operation == "register":

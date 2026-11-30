@@ -843,6 +843,101 @@ async fn foundation_welcome_approval_replay_recovers_preparation_without_resendi
     Ok(())
 }
 
+async fn assert_manual_receipts(
+    f: &Fixture,
+    binding: Uuid,
+    record: &str,
+    staff: &Value,
+    digest: &Value,
+) -> Result<()> {
+    let pool = &f.welcome.pool;
+    let source = f.seed["source"].as_str().unwrap();
+    let call = |r: Value| super::shared::fixture_step(pool, &f.tenant, binding, r);
+    let manual_target = format!("manual-{binding}");
+    sqlx::query("INSERT INTO qintopia_agent_os.welcome_targets(source_instance,property_id,kind,display_name,namespace,conversation_ref,enabled) VALUES($1,'fixture-property','internal','模拟单条目标',$2,$3,true)")
+        .bind(source).bind(format!("{source}/qiwe")).bind(&manual_target).execute(pool).await?;
+    let mut single = staff.clone();
+    let message = Uuid::new_v4().to_string();
+    single["conversation"] = json!(manual_target);
+    single["operation"] = json!("manual_context");
+    single["manual"] = json!({"rule":"operations","platform":"wecom","chat_type":"direct","chat_id":"simulated-operator-chat","sender_id":"simulated-operator","message_id":message});
+    let raw:Uuid=sqlx::query_scalar("INSERT INTO qintopia_messages.raw_events(event_id,source,subject,received_at,payload,ingress_auth_verified) VALUES($1,'wecom','qintopia.wecom.raw.authenticated',clock_timestamp(),'{}',false) RETURNING id")
+        .bind(&message).fetch_one(pool).await?;
+    sqlx::query("INSERT INTO qintopia_messages.messages(tenant_id,platform,message_id,event_id,chat_id,chat_type,sender_id,message_kind,text,sent_at,received_at,raw_event_id,raw) VALUES($1,'wecom',$2,$2,'simulated-operator-chat','direct','simulated-operator','text',$3,clock_timestamp(),clock_timestamp(),$4,'{}')")
+        .bind(&f.tenant).bind(&message).bind(format!("制作欢迎卡 {record}")).bind(raw).execute(pool).await?;
+    assert_eq!(
+        call(single.clone()).await.unwrap_err().to_string(),
+        "permission_denied"
+    );
+    sqlx::query("UPDATE qintopia_messages.raw_events SET ingress_auth_verified=true WHERE id=$1")
+        .bind(raw)
+        .execute(pool)
+        .await?;
+    let ctx = call(single.clone()).await?;
+    let mut native = single.clone();
+    native["manual"]["message_id"] = json!(Uuid::new_v4().to_string());
+    assert_eq!(
+        call(native.clone()).await.unwrap_err().to_string(),
+        "permission_denied"
+    );
+    native["manual"]["native_message"] = json!({"id":Uuid::new_v4(),"text":format!("制作欢迎卡 {record}"),"observed":Utc::now().timestamp()});
+    assert_eq!(call(native.clone()).await?["text"], ctx["text"]);
+    native["manual"]["platform"] = json!("qiwe");
+    assert_eq!(
+        call(native.clone()).await.unwrap_err().to_string(),
+        "permission_denied"
+    );
+    native["manual"]["platform"] = json!("wecom");
+    native["manual"]["native_message"]["observed"] = json!(1);
+    assert_eq!(
+        call(native).await.unwrap_err().to_string(),
+        "permission_denied"
+    );
+    assert_eq!(ctx["governed"], false);
+    assert_eq!(ctx["text"], json!(format!("制作欢迎卡 {record}")));
+    single["evidence"] = ctx["evidence"].clone();
+    single["evidence_hash"] = ctx["evidence_hash"].clone();
+    single["operation"] = json!("begin_manual");
+    single["content_hash"] = digest.clone();
+    assert_eq!(
+        call(single.clone()).await?["status"],
+        "needs_review",
+        "image requires notice receipt"
+    );
+    single["part"] = json!("notice");
+    single["content_hash"] = json!(super::digest(b"simulated notice"));
+    let notice = call(single.clone()).await?;
+    assert_eq!(notice["status"], "started");
+    assert_eq!(call(single.clone()).await?["status"], "unknown");
+    let mut finish = single.clone();
+    finish["operation"] = json!("finish_manual");
+    finish["attempt"] = notice["attempt"].clone();
+    finish["delivery_work"] = notice["delivery_work"].clone();
+    finish["outcome"] = json!("sent");
+    finish["receipt"] = json!(super::digest(b"simulated transport receipt"));
+    call(finish.clone()).await?;
+    call(finish).await?;
+    assert_eq!(call(single.clone()).await?["status"], "sent");
+    single["part"] = json!("image");
+    single["content_hash"] = digest.clone();
+    let image = call(single.clone()).await?;
+    assert_eq!(image["status"], "started");
+    single["part"] = json!("text");
+    assert_eq!(
+        call(single.clone()).await?["status"],
+        "needs_review",
+        "unknown image stops the third message"
+    );
+    let mut old = staff.clone();
+    old["conversation"] = json!(manual_target);
+    assert_eq!(
+        call(old).await?["status"],
+        "unknown",
+        "another route cannot repeat a submitted image"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "explicit isolated database required"]
 async fn shared_profile_ledger_reuses_card_and_fences_parts_after_unknown() -> Result<()> {
@@ -854,6 +949,13 @@ async fn shared_profile_ledger_reuses_card_and_fences_parts_after_unknown() -> R
     let binding: Uuid = sqlx::query_scalar("INSERT INTO qintopia_agent_os.business_property_bindings(tenant_key,scope_id,source_instance,property_id) VALUES($1,$2,$3,'fixture-property') RETURNING id")
         .bind(&f.tenant).bind(scope(&f,0)).bind(source).fetch_one(pool).await?;
     let record = "recSharedFixture";
+    let optout = "recOptOutFixture";
+    let read = f
+        .people
+        .application_read_open(binding, "resident-application", optout)
+        .await?;
+    let optout_state = f.people.application_read_save(binding, "resident-application", optout, id(&read["read_token"]),
+        &serde_json::from_value(json!({"field_hash":super::digest(b"optout"),"identity_hash":super::digest(b"optout person"),"valid":true,"consent_active":false,"source_version":null}))?).await?;
     let field_hash = super::digest(b"fixture material projection");
     let intake = f
         .people
@@ -891,6 +993,15 @@ async fn shared_profile_ledger_reuses_card_and_fences_parts_after_unknown() -> R
     // The fixture uses the real ingestion path in its isolated tenant. Model the
     // same two active assignments at the live-mode boundary without network I/O.
     let work_ids: Vec<Uuid> = serde_json::from_value(saved["work_items"].clone())?;
+    let optout_work: Vec<Uuid> = serde_json::from_value(optout_state["work_items"].clone())?;
+    sqlx::query("UPDATE qintopia_agent_os.work_items SET purpose='application_review',metadata=metadata||'{\"local_only\":false}'::jsonb WHERE id=ANY($1)")
+        .bind(&optout_work).execute(pool).await?;
+    for who in ["silaoshi", "anan"] {
+        let scope_for =
+            |operation: &str| call(json!({"operation":operation,"profile":who,"record":optout}));
+        assert_eq!(scope_for("notice_assignment").await?["assigned"], true);
+        assert_eq!(scope_for("profile_assignment").await?["assigned"], false);
+    }
     sqlx::query("UPDATE qintopia_agent_os.work_items SET purpose='application_review', metadata=metadata || '{\"local_only\":false}'::jsonb WHERE id=ANY($1)")
         .bind(&work_ids).execute(pool).await?;
     let assignment = |who: &str, rec: &str| {
@@ -986,6 +1097,7 @@ async fn shared_profile_ledger_reuses_card_and_fences_parts_after_unknown() -> R
     staff["target"] = json!("staff");
     staff["profile"] = json!("silaoshi");
     staff["authorization"] = json!({"scope":"assigned_work","owner":"silaoshi"});
+    assert_manual_receipts(&f, binding, record, &staff, &r["digest"]).await?;
     assert_eq!(call(staff.clone()).await?["status"], "awaiting_approval");
     for action in ["review", "publish"] {
         sqlx::query("INSERT INTO qintopia_agent_os.welcome_grants(person_id,source_instance,property_id,target_id,action,expires_at,appointed_by) VALUES($1,$2,'fixture-property',$3,$4,now()+interval '1 hour',$1)")

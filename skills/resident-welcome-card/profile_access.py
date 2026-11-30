@@ -87,13 +87,42 @@ def arguments(value):
     return {"application_ref": ref, "mode": mode, "target": target}
 
 
+def manual_request(text, rule):
+    """Match a single directive in the authenticated incoming message, before resolving its subject."""
+    if not isinstance(text, str) or len(text) > 1000:
+        return None
+    text = re.sub(r"^(?:@(?:四老师|岸岸)\s*)?(?:麻烦|请)?(?:帮我)?\s*", "", text.strip()).rstrip("。！!")
+    subject = r"([^\s，。？！；,;「」]{1,300}?)"
+    card = r"(?:入住)?(?:欢迎卡片|欢迎卡|成员卡片|卡片)"
+    if rule == "operations":
+        forms = [(rf"(?:给|为)\s*{subject}\s*(?:制作|做|制)(?:一张|个|张)?{card}", "image"),
+                 (rf"(?:制作|做|制)(?:一张|个|张)?\s*{subject}\s*的{card}", "image"),
+                 (rf"(?:制作|做){card}\s+{subject}", "image")]
+    else:
+        forms = [(rf"(?:给我|发我|发一下|发|看一下|看看|要)\s*{subject}\s*的{item}", part)
+                 for item, part in ((card, "image"), ("(?:原)?照片", "photo"))]
+    for pattern, part in forms:
+        match = re.fullmatch(pattern, text)
+        if match:
+            return part, match[1]
+    return None
+
+
 def validate_turn(context):
     keys = {"platform", "chat_type", "chat_id", "sender_id", "message_id"}
-    if (not isinstance(context, dict) or set(context) != keys or not all(map(identifier, context.values()))
+    if (not isinstance(context, dict) or set(context) - {"native_message"} != keys
+            or not all(identifier(context[key]) for key in keys)
             or context["platform"] not in ("wecom", "qiwe", "workflow")
             or context["chat_type"] not in ("direct", "group", "task")
             or (context["platform"] == "workflow") != (context["chat_type"] == "task")):
         raise PermissionError("trusted_context_required")
+    if "native_message" in context:
+        native = context["native_message"]
+        if (context["platform"] != "wecom" or not isinstance(native, dict) or set(native) != {"text", "observed", "id"}
+                or not isinstance(native["text"], str) or not 0 < len(native["text"]) <= 1000
+                or type(native["observed"]) is not int or not isinstance(native["id"], str)
+                or not re.fullmatch(r"[0-9a-f-]{36}", native["id"])):
+            raise PermissionError("trusted_context_required")
     return context
 
 
@@ -111,6 +140,7 @@ class ProfileGrant:
         self.context = validate_turn(context)
         self.assignment = assignment
         self.authorization = None
+        self.manual_delivery = None
 
     def __call__(self, application_ref, target=None):
         try:
@@ -144,8 +174,15 @@ class ProfileGrant:
                     continue
                 if target is not None and (delivery != "conditional" or target not in targets):
                     continue
+                manual = rule.get("manual_delivery")
+                if manual is not None and (manual not in ("operations", "requested_media")
+                        or self.context["platform"] not in ("wecom", "qiwe")
+                        or (manual == "requested_media" and self.context["chat_type"] != "group")):
+                    raise PermissionError("invalid_manual_rule")
                 if scope == "assigned_work":
-                    if self.assignment(owner, application_ref) is not True:
+                    assigned = (self.assignment(owner, application_ref, notice=True) if manual == "operations"
+                                else self.assignment(owner, application_ref))
+                    if assigned is not True:
                         raise PermissionError("application_not_assigned")
                     authorization = {"scope": scope, "owner": owner}
                 else:
@@ -154,7 +191,8 @@ class ProfileGrant:
                 # another owner's assignment or a different kind of grant mid-action.
                 if self.authorization is None:
                     self.authorization = authorization
-                elif self.authorization != authorization:
+                    self.manual_delivery = manual
+                elif self.authorization != authorization or self.manual_delivery != manual:
                     raise PermissionError("application_scope_changed")
                 return self.profile, authorization
         except PermissionError:

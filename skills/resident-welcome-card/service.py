@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 from uuid import UUID
 
-from profile_access import private_file, unique_json
+from profile_access import manual_request, private_file, unique_json
 
 
 MAX_CARD_BYTES = 10 * 1024 * 1024
@@ -152,13 +152,9 @@ class WelcomeCardService:
             fcntl.flock(lock, fcntl.LOCK_EX)
             authorize(application_ref)
             source = self.provider.read(application_ref)
-            self.check_source(source)
             authorize(application_ref)
             args = {"record": application_ref, "profile": profile, "authorization": authorization, "material": source["revision"],
                     "field_hash": source["intake_field_hash"], "resource": source["resource_sha256"], "template": self.template}
-            opened = self.ledger.step("open", **args)
-            args["work"] = opened["work"]
-            path = self.spool / (str(UUID(opened["work"])) + ".png")
             scratch = self.spool / ("scratch-" + lock_key)
             if scratch.exists():
                 shutil.rmtree(scratch)
@@ -166,7 +162,14 @@ class WelcomeCardService:
             try:
                 downloaded = scratch / "verified.png"
                 authorize(application_ref)
-                artifact, digest, token_hash = self.archive(application_ref, source, args, opened, path, downloaded, authorize)
+                rule = getattr(authorize, "manual_delivery", None)
+                if mode == "send_if_allowed" and rule is not None:
+                    return self.manual_delivery(args, source, target, rule, downloaded, authorize)
+                if rule == "requested_media":
+                    raise WelcomeError("permission_denied")
+                if mode == "send_if_allowed" and self.sender and self.sender.manual_route(target) in ("operations", "requested_media"):
+                    raise WelcomeError("permission_denied")
+                artifact, digest, token_hash = self.card(args, source, downloaded, authorize)
                 authorize(application_ref)
                 result = {"card_status": "stored", "artifact_ref": artifact, "delivery_status": "not_requested"}
                 if mode == "send_if_allowed":
@@ -175,6 +178,87 @@ class WelcomeCardService:
                 return result
             finally:
                 shutil.rmtree(scratch)
+
+    def card(self, args, source, downloaded, authorize):
+        self.check_source(source)
+        opened = self.ledger.step("open", **args)
+        args["work"] = opened["work"]
+        path = self.spool / (str(UUID(opened["work"])) + ".png")
+        return self.archive(args["record"], source, args, opened, path, downloaded, authorize)
+
+    def manual_delivery(self, args, source, target, rule, downloaded, authorize):
+        record = args["record"]
+        authorize(record, target)
+        binding = self.sender.target_binding(target, args["profile"]) if self.sender else None
+        if (not binding or self.sender.manual_route(target) != rule
+                or (rule == "requested_media" and binding[1] != authorize.context["chat_id"])):
+            raise WelcomeError("permission_denied")
+        delivery = {**args, "target": target, "namespace": binding[0], "conversation": binding[1],
+                    "manual": {**authorize.context, "rule": rule}}
+        context = self.ledger.step("manual_context", **delivery)
+        instruction = manual_request(context["text"], rule)
+        if instruction is None:
+            raise WelcomeError("approval_required")
+        requested, subject = instruction
+        if not self.provider.matches_subject(subject, record):
+            raise WelcomeError("approval_required")
+        delivery["evidence"] = context["evidence"]
+        delivery["evidence_hash"] = context["evidence_hash"]
+        notice = None
+        result = {"card_status": "not_requested", "delivery_status": "not_requested"}
+        if rule == "operations":
+            notice = self.provider.application_notice(record)
+            if notice["field_hash"] != source["intake_field_hash"] or notice["consent"] != source["consent"]:
+                raise WelcomeError("source_changed")
+            parts = ("notice", "image", "text") if source["consent"] else ("notice",)
+        else:
+            self.check_source(source)
+            parts = (requested,)
+        if "image" in parts:
+            artifact, digest, token_hash = self.card(args, source, downloaded, authorize)
+            delivery.update(work=args["work"], artifact=artifact)
+            result.update(card_status="stored", artifact_ref=artifact)
+
+        def check():
+            authorize(record, target)
+            if (self.provider.read(record) != source or not self.provider.matches_subject(subject, record)
+                    or (notice and self.provider.application_notice(record) != notice)):
+                raise WelcomeError("source_changed")
+            latest = self.ledger.step("manual_context", **delivery)
+            if (latest["evidence"] != context["evidence"] or latest["evidence_hash"] != context["evidence_hash"]
+                    or latest["governed"] != context["governed"]):
+                raise WelcomeError("source_changed")
+            authorize(record, target)
+
+        for part in parts:
+            check()
+            if part == "image":
+                found = self.provider.reconcile(record, digest, downloaded, token_hash)
+                if not found or hashlib.sha256(found.encode()).hexdigest() != token_hash or png_hash(downloaded) != digest:
+                    raise WelcomeError("attachment_needs_review")
+                content, content_hash = downloaded, digest
+            elif part == "photo":
+                content = self.provider.source_photo(record, source, downloaded.parent)
+                content_hash = hashlib.sha256(content.read_bytes()).hexdigest()
+            else:
+                content = notice["notice" if part == "notice" else "welcome"]
+                content_hash = hashlib.sha256(content.encode()).hexdigest()
+            if context["governed"] and part in ("image", "text"):
+                common = {k: v for k, v in delivery.items() if k not in ("manual", "evidence", "evidence_hash")}
+                status = self.deliver_part({**common, "part": part}, downloaded, lambda *_: check(),
+                                           expected_text=content if part == "text" else None)
+            else:
+                action = {**delivery, "part": part, "content_hash": content_hash}
+                started = self.ledger.step("begin_manual", **action)
+                status = started["status"]
+                if status == "started":
+                    action["delivery_work"] = started["delivery_work"]
+                    status = self.send_claimed(action, content, started["attempt"], check, "finish_manual")
+            result["delivery_status"] = status
+            if status != "sent":
+                break
+        authorize(record, target)
+        return result
 
     @staticmethod
     def check_source(source):
@@ -334,25 +418,32 @@ class WelcomeCardService:
             return "not_authorized"
         return "failed" if "failed" in statuses else "awaiting_approval"
 
-    def deliver_part(self, delivery, downloaded, authorize):
+    def deliver_part(self, delivery, downloaded, authorize, expected_text=None):
         # The transaction refreshes case, target, rule and approvals after the source read.
         started = self.ledger.step("begin_send", **delivery)
         if started["status"] != "started":
             return started["status"]
         content = downloaded if delivery["part"] == "image" else started["text"]
         attempt = started["attempt"]
-        try:
-            authorize(delivery["record"], delivery["target"])
-        except Exception:
+        if expected_text is not None and expected_text != content:
             self.ledger.step("finish_send", attempt=attempt, outcome="not_sent", **delivery)
+            return "awaiting_approval"
+        return self.send_claimed(delivery, content, attempt, lambda: authorize(delivery["record"], delivery["target"]), "finish_send")
+
+    def send_claimed(self, delivery, content, attempt, check, operation):
+        try:
+            check()
+        except Exception:
+            self.ledger.step(operation, attempt=attempt, outcome="not_sent", **delivery)
             raise
         try:
-            receipt = self.sender(delivery["target"], delivery["part"], content, attempt)
+            transport = "text" if delivery["part"] == "notice" else delivery["part"]
+            receipt = self.sender(delivery["target"], transport, content, attempt)
             if not isinstance(receipt, str) or not receipt:
                 raise ValueError("missing_receipt")
             receipt_hash = hashlib.sha256(receipt.encode()).hexdigest()
         except Exception:
-            self.ledger.step("finish_send", attempt=attempt, outcome="unknown", **delivery)
+            self.ledger.step(operation, attempt=attempt, outcome="unknown", **delivery)
             return "unknown"
-        self.ledger.step("finish_send", attempt=attempt, outcome="sent", receipt=receipt_hash, **delivery)
+        self.ledger.step(operation, attempt=attempt, outcome="sent", receipt=receipt_hash, **delivery)
         return "sent"

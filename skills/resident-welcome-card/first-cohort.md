@@ -17,6 +17,9 @@
   `send_targets` 均从原有运营群和这位办理人的权限登记；渠道的 `allowed_profiles`
   显式列出两位。两份凭据使用不同摘要。各网关私有挂载和模型工具隔离须由实际运行端核对。
 
+大羽的内部办理和小客服的原群索图各登记一条单条规则，办理人和渠道目标使用相同的
+`manual_delivery`。有手机号等申请详情的文字只允许内部办理。逐项核对见[单条投递](profile-setup.md#单条投递)。
+
 每个 Profile 的私有 `subjects.json` 仅包含 `peer_uid`、`server_uid`、`token_sha256` 和
 `operators`。操作者格式见[授权示例](profile-setup.md)。管理员核对实际业务身份后从固定发布执行以下预检；省略输出目录只验证输入。加上输出目录时，渲染器原子生成该 Profile 的
 `grant.json` 和 `gateway.conf`。已有目录将被保留。

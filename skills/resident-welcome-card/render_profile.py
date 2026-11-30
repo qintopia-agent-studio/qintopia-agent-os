@@ -27,13 +27,19 @@ def render(profile, subjects, credential):
     if not isinstance(operators, list) or not operators:
         raise ValueError("reviewed_operators_required")
     for rule in operators:
-        if not isinstance(rule, dict) or set(rule) != {"platform", "chat_type", "chat_id", "sender_id", "applications", "send_targets"}:
+        if (not isinstance(rule, dict)
+                or set(rule) - {"manual_delivery"} != {"platform", "chat_type", "chat_id", "sender_id", "applications", "send_targets"}):
             raise ValueError("invalid_operator")
         if (rule["platform"] not in ("wecom", "qiwe") or rule["chat_type"] not in ("direct", "group")
                 or not all(identifier(rule[key]) for key in ("sender_id", "chat_id"))):
             raise ValueError("invalid_operator")
         refs = rule["applications"]
         targets = rule["send_targets"]
+        if targets and "manual_delivery" not in rule:
+            raise ValueError("manual_delivery_required_for_cohort")
+        if "manual_delivery" in rule and (rule["manual_delivery"] not in ("operations", "requested_media")
+                or len(targets) != 1 or (rule["manual_delivery"] == "requested_media" and rule["chat_type"] != "group")):
+            raise ValueError("invalid_manual_delivery")
         if (not isinstance(refs, list) or not refs or
                 not all(isinstance(ref, str) and (ref == "*" or APPLICATION.fullmatch(ref)) for ref in refs)):
             raise ValueError("invalid_application_limit")

@@ -20,8 +20,9 @@ class WelcomeHost:
         self.grants_file = grants_file
         self.service = service
 
-    def assigned(self, profile, application_ref):
-        result = self.service.ledger.step("profile_assignment", record=application_ref, profile=profile)
+    def assigned(self, profile, application_ref, notice=False):
+        operation = "notice_assignment" if notice else "profile_assignment"
+        result = self.service.ledger.step(operation, record=application_ref, profile=profile)
         return isinstance(result, dict) and result.get("assigned") is True
 
     def invoke(self, request, uid):
@@ -42,7 +43,7 @@ class WelcomeHost:
             return reply_error("invalid_arguments")
         if not isinstance(result, dict) or not {"card_status", "delivery_status"} <= result.keys():
             return reply_error("host_result_unconfirmed")
-        if result["card_status"] != "stored" or result["delivery_status"] not in (
+        if result["card_status"] not in ("stored", "not_requested") or result["delivery_status"] not in (
                 "not_requested", "not_authorized", "awaiting_approval", "unknown", "sent", "partially_sent",
                 "partially_sent_awaiting_approval", "failed", "needs_review"):
             return reply_error("host_result_unconfirmed")

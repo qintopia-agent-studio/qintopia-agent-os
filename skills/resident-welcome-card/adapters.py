@@ -11,6 +11,8 @@ import struct
 import subprocess
 import tempfile
 import warnings
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlsplit
 
 from profile_access import private_file, unique_json
 from service import MAX_CARD_BYTES, WelcomeError, png_hash
@@ -133,7 +135,7 @@ class FeishuWelcomeStore:
         return ["base", operation, "--base-token", self.base, "--table-id", self.table,
                 "--record-id", checked_record(record)]
 
-    def read(self, record):
+    def _read_row(self, record):
         # The intake service hashes the official GET record representation, not the
         # normalized cells returned by +record-get. Use that exact form and projection.
         path = f"/open-apis/bitable/v1/apps/{self.base}/tables/{self.table}/records/{checked_record(record)}"
@@ -146,7 +148,10 @@ class FeishuWelcomeStore:
             observed = self.intake.projection(raw, record, self.intake_config)
         except (ValueError, TypeError, AttributeError, KeyError):
             raise WelcomeError("source_changed") from None
-        fields = raw["data"]["record"]["fields"]
+        return raw["data"]["record"]["fields"], observed
+
+    def read(self, record):
+        fields, observed = self._read_row(record)
         consent = observed["valid"] and observed["consent_active"]
         material = {key: material_text(fields.get(key)) for key in CARD_FIELDS} if consent else {}
         photos = attachment_cells(fields.get(self.photo_field)) if consent else []
@@ -158,6 +163,77 @@ class FeishuWelcomeStore:
         revision = self.intake.fingerprint({"consent": consent, "material": material, "photo_token": photo})
         return {"consent": consent, "revision": revision, "material": material, "photo_token": photo,
                 "intake_field_hash": observed["field_hash"], "resource_sha256": self.resource_sha256}
+
+    def application_notice(self, record):
+        fields, observed = self._read_row(record)
+        require(observed["valid"], "case_not_ready")
+        def scalar(key):
+            value = fields.get(key)
+            return str(value) if type(value) in (int, float) else material_text(value)
+        date = scalar("预计入住时间")
+        if re.fullmatch(r"\d+(?:\.0+)?", date):
+            number = int(float(date))
+            seconds = number / 1000 if number > 10000000000 else number
+            try:
+                date = datetime.fromtimestamp(seconds, timezone(timedelta(hours=8))).strftime("%Y/%m/%d")
+            except (OverflowError, OSError, ValueError):
+                raise WelcomeError("source_changed") from None
+        else:
+            match = re.match(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", date)
+            if match:
+                year, month, day = map(int, match.groups())
+                date = f"{year:04d}/{month:02d}/{day:02d}"
+        name = scalar("姓名")
+        label = scalar("花名") or name
+        link = f"https://qintopia.feishu.cn/base/{self.base}?table={self.table}&record={checked_record(record)}"
+        suffix = ("✅ 申请人已同意展示！！老板们，我马上制作卡片，请您稍等 👇" if observed["consent_active"]
+                  else "⚠️ 申请人未同意展示成员卡片")
+        notice = (f"收到新入驻申请，待处理确认：\n👤 申请人：{name}\n📱 手机：{scalar('手机号码')}\n"
+                  f"📅 预计入住：{date}\n🏠 房型：{scalar('入住房型')}\n⏱ 计划天数：{scalar('计划入住天数')}\n"
+                  f"🔗 {link}\n{suffix}")
+        return {"notice": notice, "welcome": f"让我们一起欢迎秦托邦新居民：{label}✨",
+                "consent": observed["consent_active"], "field_hash": observed["field_hash"]}
+
+    def matches_subject(self, subject, record):
+        if subject == record:
+            return True
+        if subject.startswith("https://"):
+            url = urlsplit(subject)
+            query = parse_qs(url.query)
+            return (url.netloc == "qintopia.feishu.cn" and url.path == "/base/" + self.base
+                    and query.get("table") == [self.table] and query.get("record") == [record])
+        if subject.startswith("rec") or not 0 < len(subject) <= 80:
+            return False
+        conditions = [{"field_name": field, "operator": "is", "value": [subject]} for field in ("姓名", "花名")]
+        query = {"field_names": ["姓名", "花名"], "filter": {"conjunction": "or", "conditions": conditions}}
+        path = f"/open-apis/bitable/v1/apps/{self.base}/tables/{self.table}/records/search"
+        reply = self._lark(["api", "POST", path, "--params", '{"page_size":2}', "--data", json.dumps(query)])
+        data = reply.get("data", {})
+        if data.get("code") == 0:
+            data = data["data"]
+        items = data.get("items", [])
+        return (data.get("has_more") is False and isinstance(items, list) and len(items) == 1
+                and items[0].get("record_id") == record and subject in
+                (material_text(items[0].get("fields", {}).get(key)) for key in ("姓名", "花名")))
+
+    def source_photo(self, record, source, directory):
+        from PIL import Image
+
+        photos = self._field_files(record, self.photo_field_id)
+        require(source["consent"] and photos and photos[0][0] == source["photo_token"]
+                and photos[0][1] <= MAX_PHOTO_BYTES, "attachment_needs_review")
+        photo = self._download(record, photos[0][0], directory)
+        require(photo.stat().st_size == photos[0][1], "attachment_needs_review")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(photo) as image:
+                require(image.format in ("PNG", "JPEG", "WEBP", "GIF"), "attachment_needs_review")
+                suffix = image.format.lower()
+                image.verify()
+        require(self._field_files(record, self.photo_field_id)[:1] == photos[:1], "source_changed")
+        ready = directory / ("photo." + suffix)
+        os.replace(photo, ready)
+        return ready
 
     def _field_files(self, record, field):
         data = self._lark([*self._record_args("+record-get", record), "--field-id", field]).get("data")
@@ -294,6 +370,7 @@ class RegisteredWeComSender:
     """Resolve only immutable, reviewed per-target bindings from private host config."""
     def __init__(self, config):
         self.routes = {}
+        self.manual_routes = {}
         if not config:
             return
         self.python = checked_binary(config["python"])
@@ -315,6 +392,16 @@ class RegisteredWeComSender:
                         and valid_id(spec["sha256"], r"[0-9a-f]{64}"))
                 programs[part] = (script, spec["sha256"])
             self.routes[logical_name] = (namespace, chat_id, frozenset(profiles), programs)
+            manual = route.get("manual_delivery")
+            require(manual in (None, "operations", "requested_media"))
+            if manual:
+                self.manual_routes[logical_name] = manual
+        for target in self.manual_routes:
+            destination = self.routes[target][:2]
+            require(all(name in self.manual_routes for name, route in self.routes.items() if route[:2] == destination))
+
+    def manual_route(self, target):
+        return self.manual_routes.get(target)
 
     def target_binding(self, logical_name, profile):
         route = self.routes.get(logical_name)
@@ -323,17 +410,21 @@ class RegisteredWeComSender:
         return route[0], route[1]
 
     def __call__(self, target, part, content, attempt_id):
-        require(target in self.routes and part in ("image", "text"), "permission_denied")
+        require(target in self.routes and part in ("image", "text", "photo"), "permission_denied")
         _, chat_id, _, programs = self.routes[target]
-        script, approved = programs[part]
+        script, approved = programs["image" if part == "photo" else part]
         require(not script.is_symlink() and hashlib.sha256(script.read_bytes()).hexdigest() == approved,
                 "incomplete_configuration")
         command = [self.python, str(script), "--chat-id", chat_id]
         # Preserve the independently approved parts. The image has no caption; the
         # text program receives the exact approved body through its private file input.
-        if part == "image":
+        if part in ("image", "photo"):
             require(isinstance(content, Path) and content.is_absolute() and not content.is_symlink(), "artifact_conflict")
-            png_hash(content)
+            if part == "photo":
+                require(self.manual_route(target) == "requested_media" and 0 < content.stat().st_size <= MAX_PHOTO_BYTES,
+                        "permission_denied")
+            else:
+                png_hash(content)
             command.extend(["--caption", "", str(content)])
             result = self._execute(command)
         else:
@@ -346,7 +437,7 @@ class RegisteredWeComSender:
                 result = self._execute(command, text_receipt=True)
         diagnostics = result.stderr or b""
         require(result.returncode == 0 and len(result.stdout) + len(diagnostics) <= 65536, "operation_unavailable")
-        if part == "image":
+        if part in ("image", "photo"):
             receipt = json.loads(result.stdout)
             require(isinstance(receipt, dict) and receipt.get("ok") is True and receipt.get("chat_id") == chat_id,
                     "operation_unavailable")

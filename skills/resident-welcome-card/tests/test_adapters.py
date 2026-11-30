@@ -95,6 +95,29 @@ class AdapterTests(unittest.TestCase):
                 with patch.object(self.store, "_lark", wrapped):
                     self.assertEqual(self.store.read("recTest"), expected)
 
+    def test_internal_notice_and_standalone_welcome_keep_original_wording(self):
+        fields = self.raw["data"]["record"]["fields"]
+        fields.update({"花名": "模拟小林", "手机号码": "模拟号码", "预计入住时间": "2026-11-30",
+                       "入住房型": "模拟房型", "计划入住天数": 3})
+        with patch.object(self.store, "_lark", self.invoke):
+            notice = self.store.application_notice("recTest")
+            self.assertEqual(notice["welcome"], "让我们一起欢迎秦托邦新居民：模拟小林✨")
+            self.assertIn("📱 手机：模拟号码\n📅 预计入住：2026/11/30", notice["notice"])
+            self.assertIn("table=tblLocal&record=recTest", notice["notice"])
+            fields["模拟同意"] = "不同意"
+            self.assertTrue(self.store.application_notice("recTest")["notice"].endswith("申请人未同意展示成员卡片"))
+
+    def test_subject_requires_original_record_link_or_exact_unique_name(self):
+        url = "https://qintopia.feishu.cn/base/BaseLocal?table=tblLocal&record=recTest"
+        self.assertTrue(self.store.matches_subject(url, "recTest"))
+        self.assertFalse(self.store.matches_subject(url.replace("BaseLocal", "Other"), "recTest"))
+        row = {"record_id": "recTest", "fields": {"花名": "模拟小林"}}
+        reply = {"data": {"has_more": False, "items": [row]}}
+        with patch.object(self.store, "_lark", return_value=reply):
+            self.assertTrue(self.store.matches_subject("模拟小林", "recTest"))
+            reply["data"]["items"].append({**row, "record_id": "recOther"})
+            self.assertFalse(self.store.matches_subject("模拟小林", "recTest"))
+
     def test_unreadable_photo_cannot_be_treated_as_an_empty_field(self):
         del self.raw["data"]["record"]["fields"]["照片"]
         with patch.object(self.store, "_lark", self.invoke):
