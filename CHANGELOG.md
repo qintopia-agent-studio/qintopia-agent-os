@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 repository uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) when packages
 become versioned.
 
+## [0.3.13](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.12...v0.3.13) (2026-11-30)
+
+
+### Features
+
+* **deploy:** 欢迎卡片制作后台定向首装与回退 ([#762](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/762)) ([baa58cd](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/baa58cd1a868391019886ecbf4536ef1fd4b5640))
+* **sensors:** 按区域回看温湿度历史 ([#758](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/758)) ([4ea0759](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/4ea07597dcd9b6e2e542c914df48e550e6cd1cbc))
+* 二花按区域静默判断舒适提醒 ([#761](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/761)) ([fb5eb5d](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/fb5eb5dd09a1609a9af5fa496e7c179db49446c5))
+* 四老师与岸岸独立授权共用入住欢迎卡 ([#760](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/760)) ([a12f68e](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/a12f68ee4769484cba97a265fede0770fb80e291))
+* 纳入共享环境传感器 Skill 和壁炉区报警工作流 ([#756](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/756)) ([6293f1a](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/6293f1a140599fd8d8fdf9f46354e637a34c9f22))
+
+
+### Documentation
+
+* archive cross-project coordination history ([#750](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/750)) ([c5060c1](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/c5060c10e9fbdbcfc953281988658f6c1d65f262))
+* **qiwe:** record Erhua v0.3.12 deployment and forwarding recovery ([#755](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/755)) ([1220e7e](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/1220e7ea1f80bc3db0bce52d1ce56fb9aaf439b4))
+* 开发交付模组清单与温湿度单项授权验收 ([#759](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/759)) ([a7e48eb](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/a7e48eb19c95c0371f7ea82c2886fa74ce0687ca))
+
 ## [0.3.12](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.11...v0.3.12) (2026-11-06)
 
 
