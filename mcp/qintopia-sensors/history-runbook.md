@@ -94,9 +94,11 @@ systemctl start qintopia-sensor-history.service
 
 二花使用现有 HTTPS
 QiWe 接口、启用认证的 webhook 和已获准的私聊联系人。在现有受保护的 Profile 环境按发布范围设置
-`QIWE_SENSOR_HISTORY_REPLIES=1` 和
+`QIWE_SENSOR_HISTORY_REPLIES=private` 和
 `QIWE_SENSOR_HISTORY_MEDIA_HOSTS`（已审临时存储域名的精确清单）。需在群内应答时，`QIWE_SENSOR_HISTORY_REPLY_GROUPS`
-只填获准原群；私聊验收可留空。按 runner 的 Profile 重启步骤让两个网关加载新的 MCP 与 Skill。回读两个 Profile 的工具清单和
+只填获准原群，同时使用已有的 `QIWE_SENSOR_HISTORY_REPLIES=1` 模式。仅原私聊验收使用
+`private` 并留空群名单；该模式即便残留群名单也拒绝群回图，旧版 `v0.3.13`
+将此值视为关闭。按 runner 的 Profile 重启步骤让两个网关加载新的 MCP 与 Skill。回读两个 Profile 的工具清单和
 `history` 查询，最后由提问者在两个实际会话打开图。
 
 QiWe 临时文件上传沿用已配置的 HTTPS
@@ -115,6 +117,17 @@ QiWe 临时文件上传沿用已配置的 HTTPS
 指向该 Profile 的凭据。使用 systemd 的服务也可通过本服务的
 `LoadCredential=sensor-history-token:…`
 注入，确保 MCP 子进程得到该凭据文件路径。若两个网关使用同一个 Unix 用户，验收时还要核对每个进程只能读取分配给自己的凭据。二花的网关使用同一绑定领取附件。
+
+在共用 Unix 账号且凭据目录无法隔离的 Linux 主机上，可以为两位各设一个系统组。各自的凭据由 root 和专属组以 0440 持有，共用账号不加入这两个组。
+
+通过 Hermes 的 MCP 配置，让该服务的子进程以原有非 root 用户和本角色的组执行，显式设置本 Profile 的
+`HERMES_HOME` 和凭据文件路径。用 `setpriv --no-new-privs`
+约束子进程。预检需包含另一个角色和普通进程均不能读取该文件。
+
+二花若采用这种配置，在现有 Profile 设置
+`QIWE_SENSOR_HISTORY_GROUP_READER=1`。领取附件时只运行固定的本机传感器 `chart`
+命令，使用调用进程原有的非 root UID、`qt-history-erhua` 组及
+`/etc/qintopia-tuya-sensors/history-profile-credentials/erhua.token`。需要主机已经允许该用户执行这次非交互组切换；组切换失败时终止发图。普通的服务私有凭据配置沿用原来直接调用客户端的方式。
 
 管理员在 `/etc/qintopia-tuya-sensors/history-tool-grants.json`
 中保存 Profile 名到其凭据文本 SHA-256 的 JSON 对象。计算摘要时去掉首尾换行。该文件由管理员写、查询服务读，凭据原文只交付给对应的调用进程。隔离环境可在查询服务设置
