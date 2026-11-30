@@ -285,6 +285,7 @@ const sourceDirs = [
   "skills/pms-operations",
   "skills/person-foundation",
   "skills/resident-welcome-card",
+  "skills/resident-arrival",
   "agents/xiaoman/profile-bundle",
   "fixtures/qiwe/event-mappings",
   "fixtures/qiwe/system",

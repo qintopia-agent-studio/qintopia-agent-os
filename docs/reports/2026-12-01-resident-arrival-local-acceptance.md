@@ -15,7 +15,7 @@
 | 复用：`resident-welcome-card/adapters.py`                          | 仅增加公开资料读取；原卡校验与发送适配器复用                 | 原有 48 项制卡测试通过；新读取不下载照片、不泄露内部列，不改变制卡／上传／归档授权                                          |
 | 工程测试：`tools/testing/catalog.json`                             | 按现有契约登记 5 组业务场景，不修改共享运行器                | 12 项 Python 测试及 4 项 PostgreSQL 场景全部实际执行，无跳过                                                                |
 
-## 已完成验证
+## 前一轮业务实现验证
 
 - `pnpm test:harness`：8 项通过。
 - `RUSTUP_TOOLCHAIN=1.96.0 pnpm test:business -- --feature resident-arrival`：5 组全部通过，实际执行 16 项，0 跳过。证据目录
@@ -47,21 +47,59 @@
    `test-plan-hermes-core-release.mjs` 返回
    `candidate_staging_failed`，与预期错误不符。具体环境原因尚未确认；未改该夹具或生产部署程序。独立
    `agents:profile-bundles:check` 通过。
-3. 使用现有发布影响解析器只读预览，发现新包 9 个非 Markdown 文件没有归属。打包器的固定
-   `sourceDirs` 也尚未包含
-   `skills/resident-arrival`。这些不是业务条件或发送代码能合法绕过的问题；本次开工授权不包含修改发布／CI 规则。
+3. 初次只读预览发现新包 9 个非 Markdown 文件没有归属，打包器的固定 `sourceDirs` 未包含
+   `skills/resident-arrival`。这是发布规则和产物输入的缺口，不能通过业务代码绕过。负责人随后于本轮明确批准下述修正；前两项既有阻塞不在本次修复范围。
 
-建议的最小后续调整为四个现有发布／检查文件，须负责人明确同意后实施，并同步更新验收记录。
+## 发布归属与打包修正：2026-12-01 批准范围
+
+负责人批准修改四个现有工程文件并同步本记录与草稿 PR
+[#768](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/768)，不授权合并、发布、部署或真实外发。先记录范围，再实施并填写验证结果。
 
 新增 job、步骤、依赖和通用机制均为 0；复用 2 条既有目标规则，各加 3 个路径；非部署列表加 3 个路径模式；打包输入增加 1 个目录；扩展 2 份既有测试。
 
-- `deploy/restart-target-rules.yaml`：工具入口、插件声明和访问控制归属二花网关；宿主、业务服务和访问控制归属共享服务。测试、示例及元数据不触发部署。
-- `tools/deploy/test-resolve-restart-targets.mjs`：沿用现有表驱动测试，核验上述归属和未登记文件仍被拒绝。
-- `tools/deploy/build-deploy-bundle.mjs`：仅把新能力目录加入既有打包输入。
-- `tools/deploy/test-deploy-bundle-runtime-dependencies.mjs`：核验实际包内入口和依赖齐备。
+| 工程模组                                                   | 本次批准变化                                                                                                                                                                                       | 核验办法                                                               |
+| ---------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `deploy/restart-target-rules.yaml`                         | `__init__.py`、`plugin.yaml`、`arrival_access.py` 归二花；`arrival_host.py`、`arrival_service.py`、`arrival_access.py` 归共享服务；`manifest.yaml`、`profile.template.json`、`tests/**` 不触发重启 | 逐文件验证目标；文档继续复用现有无重启规则；未知运行文件仍拒绝         |
+| `tools/deploy/test-resolve-restart-targets.mjs`            | 扩展现有表驱动断言，不改变解析器或失败策略                                                                                                                                                         | 新能力所有现有文件和未知文件负例，与既有制卡归属一起回归               |
+| `tools/deploy/build-deploy-bundle.mjs`                     | 仅把 `skills/resident-arrival` 加入现有 `sourceDirs`                                                                                                                                               | 实际构建本地包，不上传、不执行安装                                     |
+| `tools/deploy/test-deploy-bundle-runtime-dependencies.mjs` | 校验包内入口及复用依赖，隔离导入包内 Python 模组                                                                                                                                                   | 从临时工作目录读取真实 payload；不回退到源码树，不连接真实来源或发送器 |
 
-不新增 CI
-job、流程步骤、依赖或通用机制，不删除／降低门禁，不挂载真实 Profile、不安装定时器、不发消息。修正归属后的未来包改动能继续使用同一解析规则，而不是为本次测试设置放行特例。
+归属修正解决未来发布选择目标和产物缺文件的问题；它不启用服务、工具、宿主授权或后台轮次。现有制卡包、Profile 和其他运行行为不改。沿用现有打包排除规则，不新增机制或单项业务门禁放行特例。
+
+### 本轮实际验证
+
+四个工程文件已按批准范围修改，另更新本验收记录；未改 CI
+workflow、共享测试框架或业务运行代码。
+
+- `pnpm deploy:restart-targets:test`：通过。逐一覆盖新包 11 个现有文件、组合去重及未知运行文件拒绝；既有制卡归属断言全部保留并通过。
+- `node tools/deploy/resolve-restart-targets.mjs --base-ref ab504ac38b3226f2750ffc9a548fcf4d30979df9 --head-ref HEAD`：业务变更范围预览通过，仅返回
+  `hermes-erhua,qintopia-system-services`，原有未匹配文件阻塞已消除；这是目标预览，不是执行重启。
+- `node tools/deploy/test-deploy-bundle-runtime-dependencies.mjs`：通过。
+  - 实际构建部署包，校验清单唯一性、文件大小和摘要。
+  - 校验预告入口、宿主、共享访问控制、原制卡适配器、PMS 读取依赖和迁移文件存在。
+  - 从临时工作目录以隔离 Python 导入真实 payload，确认模组路径都在包内。
+  - 确认工具调用和示例后台轮次默认关闭；不执行迁移、业务轮次或外发。
+- `python3 -B -m unittest discover -s skills/resident-arrival/tests -v`：12 项通过、0 跳过，含同一 Profile 挂载／撤下／再挂载和其他 Profile 授权隔离。
+- `.local-testing/venv/bin/python -B -m unittest discover -s skills/resident-welcome-card/tests -v`：48 项通过、0 跳过。
+  - 首次使用系统 Python 时缺少 Pillow 导致 1 项跳过；随后复用已有测试虚拟环境完整重跑，不把跳过记为通过。
+- `node tools/deploy/check-deploy-contracts.mjs`：通过。
+- `pnpm deploy:release-model:check`：通过。
+- `node tools/ci/check-ci-contracts.mjs`：通过。
+- `pnpm secrets:check`：通过。
+- 全仓格式与 Markdown 检查通过；本轮文档链接的换行 lint 问题已修正并重跑。Rust 1.96.0
+  `cargo fmt --check --manifest-path runtime/sidecar/Cargo.toml` 和 `git diff --check`
+  通过。当前沙盒缺少 RTK，使用原生命令；为提交钩子恢复同版最小 Rust 工具链及 rustfmt，未改仓库依赖。
+- `pnpm check:pr:auto`：仍未通过。重新运行后停在同一个既有 canary 的
+  `Huabaosi production canary release boundary is invalid`，工作区根仍为
+  `0700`。未改变权限或放宽门禁；后续 heavy
+  Rust／PostgreSQL 阶段未执行。本轮未重跑全量业务测试或此前失败的
+  `agents:check`，前一轮状态继续保留。
+
+产物证据：`dist/deploy-bundles/qintopia-agent-os-deploy-bundle/artifact-manifest.json`
+和同目录
+`payload/skills/resident-arrival/`，均为本地未发布输出。生产部署与真实入口验收仍未进行，草稿 PR 暂不可发布。负责人下一步需单独安排既有仓库检查阻塞的处理与上线前验收，不由本次打包通过代替。
+
+若后续撤回本轮工程改动，仅回退这四个文件的对应差异，不清除业务账本或改变默认关闭状态。
 
 ## 上线前仍须核验
 

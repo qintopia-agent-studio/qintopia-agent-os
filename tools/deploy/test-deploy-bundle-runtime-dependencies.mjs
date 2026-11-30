@@ -124,6 +124,19 @@ try {
     "deploy/runner/welcome-card-lifecycle.py",
     "skills/resident-welcome-card/systemd/qintopia-welcome-card.service",
     "skills/resident-welcome-card/welcome_host.py",
+    "skills/resident-welcome-card/adapters.py",
+    "skills/resident-welcome-card/profile_access.py",
+    "skills/resident-welcome-card/service.py",
+    "skills/resident-arrival/README.md",
+    "skills/resident-arrival/SKILL.md",
+    "skills/resident-arrival/__init__.py",
+    "skills/resident-arrival/arrival_access.py",
+    "skills/resident-arrival/arrival_host.py",
+    "skills/resident-arrival/arrival_service.py",
+    "skills/resident-arrival/manifest.yaml",
+    "skills/resident-arrival/plugin.yaml",
+    "skills/resident-arrival/profile.template.json",
+    "runtime/postgres/migrations/202612010001_resident_arrival.sql",
     "skills/pms-operations/application_intake.py",
     "skills/pms-operations/production.py",
     "runtime/hermes/cron/reviewed-cron-jobs.json",
@@ -178,6 +191,41 @@ print('packaged_qiwe_import_graph=passed')
     { cwd: tmpRoot, encoding: "utf8", env: isolatedEnvironment }
   );
   assert.equal(pythonImports.status, 0, pythonImports.stderr);
+  const arrivalImports = spawnSync(
+    "python3",
+    [
+      "-I",
+      "-B",
+      "-c",
+      `
+import importlib.util, json, pathlib, sys
+root = pathlib.Path(sys.argv[1]).resolve()
+package = root / 'skills/resident-arrival'
+sys.path.insert(0, str(package))
+import arrival_access, arrival_service, arrival_host
+spec = importlib.util.spec_from_file_location('_packaged_resident_arrival', package / '__init__.py')
+plugin = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(plugin)
+assert not plugin.enabled(), 'packaged tool must remain disabled by default'
+assert json.loads(plugin.handle({})) == {'ok': False, 'error': 'tool_disabled'}
+grants = json.loads((package / 'profile.template.json').read_text())['profiles']
+assert grants['erhua']['enabled'] is False
+assert grants['erhua']['worker_enabled'] is False
+sys.path.insert(0, str(root / 'skills/resident-welcome-card'))
+import adapters, profile_access, service
+intake = adapters.load_intake()
+for module in (arrival_access, arrival_service, arrival_host, plugin, plugin.access,
+               adapters, profile_access, service, intake):
+    assert pathlib.Path(module.__file__).resolve().is_relative_to(root), module.__name__
+assert callable(adapters.FeishuWelcomeStore.arrival_material)
+assert callable(adapters.RegisteredWeComSender)
+print('packaged_resident_arrival_imports=passed')
+`,
+      payloadRoot,
+    ],
+    { cwd: tmpRoot, encoding: "utf8", env: isolatedEnvironment }
+  );
+  assert.equal(arrivalImports.status, 0, arrivalImports.stderr);
   const registry = runPayloadTool(
     "tools/deploy/hermes-profile-registry.mjs",
     ["--services"],
