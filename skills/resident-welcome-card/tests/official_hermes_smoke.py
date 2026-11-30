@@ -53,7 +53,7 @@ def check(core, release, profile):
                     "QINTOPIA_WELCOME_CARD_CREDENTIAL_FILE": str(credential)}
         with patch.dict(os.environ, settings, clear=True), Server(sock, WelcomeHost(policy, service)) as server:
             from gateway import session_context
-            from hermes_cli.plugins import discover_plugins
+            from hermes_cli.plugins import discover_plugins, unload_plugins
             from tools.registry import registry
 
             tool = "qintopia_welcome_card"
@@ -76,11 +76,22 @@ def check(core, release, profile):
                 result = json.loads(registry.dispatch(tool, command))
                 assert result["ok"] and result["result"]["card_status"] == "stored", result
                 assert result["result"]["delivery_status"] == "not_requested" and provider.appends == 1
+                other_tools = set(registry.get_all_tool_names()) - {tool}
+                os.environ.pop("QINTOPIA_WELCOME_CARD_TOOL_ENABLE")
+                assert unload_plugins("resident-welcome-card"), "could not unload the Profile plugin"
+                assert registry.get_entry(tool) is None
+                assert json.loads(entry.handler(command))["error"] == "tool_disabled"
+                assert set(registry.get_all_tool_names()) == other_tools
+
+                os.environ["QINTOPIA_WELCOME_CARD_TOOL_ENABLE"] = "1"
+                discover_plugins(force=True)
+                restored = json.loads(registry.dispatch(tool, command))
+                assert restored == result and provider.appends == 1 and not provider.sends
             finally:
                 session_context.clear_session_vars(tokens)
                 server.shutdown()
                 thread.join()
-            print(f"Hermes discovered the release plugin for {profile}, enforced its scope and stored one simulated card.")
+            print(f"Hermes loaded, unloaded and restored {profile}'s welcome tool; one simulated card was stored.")
 
 
 if __name__ == "__main__":

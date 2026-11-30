@@ -104,14 +104,15 @@ class ProfileAccessTests(unittest.TestCase):
         first = self.call("silaoshi")["result"]
         self.assertEqual(self.call("anan")["result"], first)
         self.assertEqual(self.provider.appends, 1)
-        saved = self.grants.pop("anan")
-        self.write_grants()
-        self.assertEqual(self.call("anan")["error"], "not_authorized")
-        self.assertEqual(self.registry["existing_independent_tool"]({}), "still available")
-        self.assertEqual(self.call("silaoshi")["result"], first)
-        self.grants["anan"] = saved
-        self.write_grants()
-        self.assertEqual(self.call("anan")["result"], first)
+        for disabled, active in (("anan", "silaoshi"), ("silaoshi", "anan")):
+            saved = self.grants.pop(disabled)
+            self.write_grants()
+            self.assertEqual(self.call(disabled)["error"], "not_authorized")
+            self.assertEqual(self.call(active)["result"], first)
+            self.assertEqual(self.registry["existing_independent_tool"]({}), "still available")
+            self.grants[disabled] = saved
+            self.write_grants()
+            self.assertEqual(self.call(disabled)["result"], first)
         self.assertEqual(self.provider.appends, 1)
         self.assertEqual(self.provider.sends, [])
 
@@ -144,11 +145,12 @@ class ProfileAccessTests(unittest.TestCase):
         self.assertTrue(self.call("silaoshi")["ok"])
 
     def test_first_cohort_rendered_caps_and_profile_schema(self):
-        for who, delivery in (("anan", "card_only"), ("silaoshi", "conditional")):
+        for who in ("anan", "silaoshi"):
             source = self.root / (who + "-subjects.json")
             subs = {key: self.grants[who][key] for key in ("peer_uid", "token_sha256", "operators")}
             subs["server_uid"] = os.geteuid() or 10001
             subs["peer_uid"] = os.geteuid() or 10002
+            subs["operators"] = [dict(rule, send_targets=[self.target]) for rule in subs["operators"]]
             source.write_text(json.dumps(subs))
             source.chmod(0o600)
             dest = self.root / who
@@ -156,20 +158,32 @@ class ProfileAccessTests(unittest.TestCase):
                    "--subjects", str(source), "--output-dir", str(dest)]
             self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
             grant = json.loads((dest / "grant.json").read_text())["profiles"][who]
-            self.assertEqual((grant["application_scope"], grant["delivery"]), ("assigned_work", delivery))
+            self.assertEqual((grant["application_scope"], grant["delivery"]), ("assigned_work", "conditional"))
+            self.assertEqual(grant["operators"][0]["send_targets"], [self.target])
+            context = {"platform": "wecom", "chat_type": "direct", "chat_id": "private",
+                       "sender_id": "operator", "message_id": "simulated-single-request"}
+            authorize = self.plugin.access.ProfileGrant(
+                dest / "grant.json", subs["peer_uid"], who, self.credentials[who].read_text(), context,
+                lambda owner, record: (owner, record) in self.ledger.assignments,
+            )
+            self.assertEqual(authorize(self.ref, self.target), (who, {"scope": "assigned_work", "owner": who}))
+            with self.assertRaises(PermissionError):
+                authorize(self.ref, "unregistered-group")
             self.assertIn("/profiles/" + who + "/credential", (dest / "gateway.conf").read_text())
             self.assertEqual((dest / "grant.json").stat().st_mode & 0o777, 0o600)
-            with patch.dict(os.environ, {"QINTOPIA_WELCOME_CARD_TOOL_ENABLE": "1", "QINTOPIA_WELCOME_CARD_DELIVERY": delivery}):
+            with patch.dict(os.environ, {"QINTOPIA_WELCOME_CARD_TOOL_ENABLE": "1", "QINTOPIA_WELCOME_CARD_DELIVERY": grant["delivery"]}):
                 tools = []
                 self.plugin.register(types.SimpleNamespace(register_tool=lambda **kwargs: tools.append(kwargs)))
                 fields = set(tools[0]["schema"]["parameters"]["properties"])
-                self.assertEqual(fields, {"application_ref"} if who == "anan" else {"application_ref", "mode", "target"})
-                if who == "anan":
-                    self.assertEqual(json.loads(self.plugin.handle({"application_ref": self.ref, "mode": "send_if_allowed",
-                                                                    "target": self.target}))["error"], "not_authorized")
-                    subs["operators"][0]["send_targets"] = [self.target]
-                    source.write_text(json.dumps(subs))
-                    self.assertNotEqual(subprocess.run(cmd[:-2], capture_output=True).returncode, 0)
+                self.assertEqual(fields, {"application_ref", "mode", "target"})
+
+    def test_existing_card_only_gateway_keeps_its_narrower_scope(self):
+        with patch.dict(os.environ, {"QINTOPIA_WELCOME_CARD_TOOL_ENABLE": "1", "QINTOPIA_WELCOME_CARD_DELIVERY": "card_only"}):
+            tools = []
+            self.plugin.register(types.SimpleNamespace(register_tool=lambda **kwargs: tools.append(kwargs)))
+            self.assertEqual(set(tools[0]["schema"]["parameters"]["properties"]), {"application_ref"})
+            result = json.loads(self.plugin.handle({"application_ref": self.ref, "mode": "send_if_allowed", "target": self.target}))
+            self.assertEqual(result["error"], "not_authorized")
 
     def test_wrong_operator_scope_credential_or_untrusted_arguments(self):
         self.assertFalse(self.call("anan", use_credential="silaoshi")["ok"])
