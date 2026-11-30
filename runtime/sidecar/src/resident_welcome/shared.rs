@@ -16,6 +16,8 @@ use sqlx::{
 use std::io::{self, Read as _};
 use uuid::Uuid;
 
+mod manual;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -42,6 +44,11 @@ struct Request {
     attempt: Option<Uuid>,
     outcome: Option<String>,
     receipt: Option<String>,
+    manual: Option<manual::Turn>,
+    evidence: Option<Uuid>,
+    evidence_hash: Option<String>,
+    content_hash: Option<String>,
+    delivery_work: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -135,6 +142,7 @@ async fn assigned_application(
     scope: &Scope,
     record: &str,
     owner: &str,
+    require_consent: bool,
 ) -> Result<bool> {
     // The source intake stores two distinct work references. A record allowlist by
     // itself cannot give a Profile somebody else's active application assignment.
@@ -151,7 +159,7 @@ async fn assigned_application(
         JOIN qintopia_agent_os.welcome_applications a ON a.id=i.application_id AND a.resource_ref=i.resource_alias AND a.record_ref=i.record_ref AND a.source_instance=i.source_instance
         JOIN qintopia_agent_os.work_items w ON w.id=CASE WHEN $5='anan' THEN i.anan_work_id ELSE i.silaoshi_work_id END
         WHERE b.tenant_key=$1 AND b.id=$2 AND b.active AND i.resource_alias=$3 AND i.record_ref=$4
-          AND i.completed_token IS NOT NULL AND a.valid AND a.consent_active AND w.target_agent=$5
+          AND i.completed_token IS NOT NULL AND a.valid AND (NOT $8 OR a.consent_active) AND w.target_agent=$5
           AND w.work_item_type=$6 AND w.capability_key=$7 AND w.source_type='application_readback'
           AND w.purpose='application_review' AND w.metadata->'local_only'='false'::jsonb
           AND w.status IN ('queued','processing','awaiting_review','awaiting_publish')
@@ -159,7 +167,7 @@ async fn assigned_application(
           AND w.payload @> jsonb_build_object('tenant_key',b.tenant_key,'binding',b.id,'application_ref',a.id,'application_revision',a.revision,'application_hash',a.field_hash,'valid',true)
         FOR SHARE OF b,sc,i,a,w")
         .bind(&scope.tenant).bind(scope.binding).bind(&scope.alias).bind(record).bind(owner)
-        .bind(rule.0).bind(rule.1).fetch_optional(&mut **tx).await?;
+        .bind(rule.0).bind(rule.1).bind(require_consent).fetch_optional(&mut **tx).await?;
     let Some(row) = row else {
         return Ok(false);
     };
@@ -171,6 +179,26 @@ async fn assigned_application(
     )
     .await?;
     Ok(basis.is_some())
+}
+
+async fn authorized_application(
+    tx: &mut Transaction<'_, Postgres>,
+    scope: &Scope,
+    req: &Request,
+    require_consent: bool,
+) -> Result<bool> {
+    let personal_assignment = matches!(req.profile.as_str(), "anan" | "silaoshi");
+    Ok(match &req.authorization {
+        Some(ApplicationAuthorization::AssignedWork { owner })
+            if !personal_assignment || owner == &req.profile =>
+        {
+            assigned_application(tx, scope, &req.record, owner, require_consent).await?
+        }
+        Some(ApplicationAuthorization::RegisteredApplications { record }) => {
+            !personal_assignment && record == &req.record
+        }
+        _ => false,
+    })
 }
 
 async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
@@ -187,8 +215,18 @@ async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
         "invalid_request"
     );
     let mut tx = pool.begin().await?;
-    if req.operation == "profile_assignment" {
-        let assigned = assigned_application(&mut tx, scope, &req.record, &req.profile).await?;
+    if matches!(
+        req.operation.as_str(),
+        "profile_assignment" | "notice_assignment"
+    ) {
+        let assigned = assigned_application(
+            &mut tx,
+            scope,
+            &req.record,
+            &req.profile,
+            req.operation == "profile_assignment",
+        )
+        .await?;
         tx.commit().await?;
         return Ok(json!({"assigned":assigned}));
     }
@@ -204,6 +242,11 @@ async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
     // provider was handling the already-authorized attempt. It cannot initiate an effect.
     if req.operation == "finish_send" {
         let output = finish_send(&mut tx, scope, req).await?;
+        tx.commit().await?;
+        return Ok(output);
+    }
+    if req.operation == "finish_manual" {
+        let output = manual::finish(&mut tx, scope, req).await?;
         tx.commit().await?;
         return Ok(output);
     }
@@ -224,21 +267,17 @@ async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
     let live_tenant = sqlx::query("SELECT 1 FROM qintopia_agent_os.collaboration_tenants WHERE tenant_key=$1 AND initialized AND mode='live' FOR UPDATE")
         .bind(&scope.tenant).fetch_optional(&mut *tx).await?;
     ensure!(live_tenant.is_some(), "scope_unavailable");
+    if matches!(req.operation.as_str(), "manual_context" | "begin_manual") {
+        let output = manual::start(&mut tx, scope, req).await?;
+        tx.commit().await?;
+        return Ok(output);
+    }
     // Read the represented owner's assignment under the same locks as the write.
     // The actual caller remains the principal for audit, claims and recovery.
-    let personal_assignment = matches!(req.profile.as_str(), "anan" | "silaoshi");
-    let authorized = match &req.authorization {
-        Some(ApplicationAuthorization::AssignedWork { owner })
-            if !personal_assignment || owner == &req.profile =>
-        {
-            assigned_application(&mut tx, scope, &req.record, owner).await?
-        }
-        Some(ApplicationAuthorization::RegisteredApplications { record }) => {
-            !personal_assignment && record == &req.record
-        }
-        _ => false,
-    };
-    ensure!(authorized, "permission_denied");
+    ensure!(
+        authorized_application(&mut tx, scope, req, true).await?,
+        "permission_denied"
+    );
     let rows=sqlx::query("SELECT c.id AS case_id,c.version,a.id AS application_id,a.revision,a.consent_version,s.execution_epoch,c.source_instance,c.property_id,b.scope_id
         FROM qintopia_agent_os.business_property_bindings b
         JOIN qintopia_agent_os.collaboration_scopes sc ON sc.tenant_key=b.tenant_key AND sc.id=b.scope_id AND sc.status='active'
@@ -452,6 +491,14 @@ async fn begin_send(
         .bind(b.get::<&str,_>("source_instance")).bind(b.get::<&str,_>("property_id")).bind(r.namespace.as_deref()).bind(r.conversation.as_deref())
         .fetch_optional(&mut **tx).await?.ok_or_else(||anyhow!("approval_required"))?;
     let target: Uuid = target_row.get("id");
+    if let Some(status) =
+        manual::existing(tx, scope.binding, b.get("application_id"), target, part).await?
+    {
+        // A manual receipt belongs to the same original destination even after reconfiguration.
+        return Ok(
+            json!({"status":if status == "sending" || status == "unknown" {"unknown"} else {"needs_review"}}),
+        );
+    }
     let tenant: Option<String> = target_row.get("tenant_key");
     ensure!(
         tenant.as_ref().is_none_or(|t| t == &scope.tenant),

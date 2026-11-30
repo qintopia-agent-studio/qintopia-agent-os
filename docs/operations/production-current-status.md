@@ -1,6 +1,6 @@
 # Production Current Status
 
-Status snapshot: 2026-11-16. Erhua incident follow-up: 2026-11-27.
+Release snapshot: 2026-11-30. Erhua incident follow-up: 2026-11-27.
 
 This page is a sanitized operator-facing status index. It is not production evidence and
 must not contain live `jobs.json` content, group ids, prompts, env values, database
@@ -28,6 +28,19 @@ URLs, tokens, raw logs, or raw script output.
   [incident report](../reports/2026-11-16-erhua-qiwe-ingress-unavailable.md).
 
 ## Release State
+
+- On November 30 at 10:38:28 Asia/Shanghai the production Runner promoted `v0.3.13`
+  (`b9b60c7ddae4983c48083b85d5d5453fb6917486`). The previous release is `v0.3.12`
+  (`9c77a51da30211c7183243e37a7225b86bddd122`).
+- Nine system services restarted. Erhua, Silaoshi and Anan each reported a fresh running
+  heartbeat from their new process. Xiaoman and Huabaosi retained their original gateway
+  processes. PostgreSQL recorded all 49 release migrations.
+- Welcome card backend installation, individual grants and intake cutover are pending.
+  The
+  [deployment record](../reports/2026-11-30-welcome-card-runner-validation.md#v0313-生产切换)
+  links the signed deployment run and records the scope and rollback inputs.
+
+### Previous release
 
 - Production release verified in the November 16 snapshot:
   [v0.3.12](https://github.com/qintopia-agent-studio/qintopia-agent-os/releases/tag/v0.3.12),

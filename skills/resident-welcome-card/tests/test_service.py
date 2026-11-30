@@ -1,5 +1,6 @@
 import concurrent.futures
 import hashlib
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -37,14 +38,62 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.provider.sends, [])
 
     def test_lost_append_reply_resolves_from_bytes_at_original_field(self):
-        append = self.provider.append
+        append = self.provider.attach_media
         def lost_reply(*args):
             append(*args)
             raise TimeoutError()
-        self.provider.append = lost_reply
+        self.provider.attach_media = lost_reply
         self.assertEqual(self.run_card()["card_status"], "stored")
         self.assertEqual(self.provider.appends, 1)
         self.assertFalse(list(self.spool.glob("*.png")))
+
+    def test_permission_denied_after_upload_resumes_same_material_after_restart(self):
+        attach = self.provider.attach_media
+        self.provider.attach_media = Mock(side_effect=WelcomeError("attachment_permission_required"))
+        with self.assertRaisesRegex(WelcomeError, "attachment_permission_required"):
+            self.run_card()
+        receipt, = self.spool.glob("*.media.json")
+        self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(receipt.read_bytes())["state"], "ready")
+        self.service = WelcomeCardService(self.ledger, self.provider, self.render, self.provider, self.spool, "fixture-v1")
+        self.provider.attach_media = attach
+        self.assertEqual(self.run_card("anan")["card_status"], "stored")
+        self.assertEqual((self.provider.uploads, self.provider.appends), (1, 1))
+        self.assertFalse(receipt.exists())
+        self.assertFalse(list(self.spool.glob("*.png")))
+
+    def test_lost_media_reply_and_legacy_upload_never_reupload(self):
+        upload = self.provider.upload_media
+        def lost(*args):
+            upload(*args)
+            raise TimeoutError
+        self.provider.upload_media = lost
+        with self.assertRaisesRegex(WelcomeError, "upload_unconfirmed"):
+            self.run_card()
+        with self.assertRaisesRegex(WelcomeError, "attachment_needs_review"):
+            self.run_card("anan")
+        self.assertEqual((self.provider.uploads, self.provider.appends), (1, 0))
+        self.assertFalse(list(self.spool.glob("*.media.json")))
+
+    def test_revocation_between_upload_and_attach_and_mismatched_receipt(self):
+        upload = self.provider.upload_media
+        def revoke(*args):
+            token = upload(*args)
+            self.provider.read = Mock(return_value={"consent": False})
+            return token
+        read = self.provider.read
+        self.provider.upload_media = revoke
+        with self.assertRaisesRegex(WelcomeError, "consent_required"):
+            self.run_card()
+        self.assertEqual((self.provider.uploads, self.provider.appends), (1, 0))
+        self.provider.read = read
+        receipt, = self.spool.glob("*.media.json")
+        original = json.loads(receipt.read_bytes())
+        original["scope"]["record"] = "recOther"
+        receipt.write_text(json.dumps(original))
+        with self.assertRaisesRegex(WelcomeError, "attachment_needs_review"):
+            self.run_card("anan")
+        self.assertEqual((self.provider.uploads, self.provider.appends), (1, 0))
 
     def test_uncertain_append_and_bad_remote_bytes_retain_file_for_recovery(self):
         reconcile = self.provider.reconcile
@@ -127,7 +176,7 @@ class ServiceTests(unittest.TestCase):
     def test_attachment_removed_between_archiving_and_send_is_not_dispatched(self):
         original = self.provider.reconcile
         def reconcile(record, digest, output, token_hash):
-            if token_hash:
+            if self.ledger.status == "registered":
                 self.provider.images.clear()
             return original(record, digest, output, token_hash)
         self.provider.reconcile = reconcile
