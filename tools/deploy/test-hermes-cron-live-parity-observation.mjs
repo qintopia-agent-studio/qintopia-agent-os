@@ -211,6 +211,63 @@ try {
     throw new Error(`unexpected legacy envelope success output\n${result.stdout}`);
   }
 
+  const registry = JSON.parse(fs.readFileSync(registryFile, "utf8"));
+  const local = JSON.parse(
+    fs.readFileSync(
+      path.join(repoRoot, "runtime/hermes/cron/erhua/comfort-reminder.job.json"),
+      "utf8"
+    )
+  );
+  const localEntry = JSON.parse(
+    fs.readFileSync(
+      path.join(repoRoot, "runtime/hermes/cron/reviewed-cron-jobs.json"),
+      "utf8"
+    )
+  ).reviewed_jobs.find((entry) => entry.script === local.script);
+  registry.reviewed_jobs.push(localEntry);
+  writeJson(registryFile, registry);
+  const verifyJobs = (jobs, expected) => {
+    writeJson(erhuaCronFile, { schema_version: 1, jobs });
+    const run = spawnSync("bash", [scriptPath], {
+      cwd: repoRoot,
+      env: { ...process.env, QINTOPIA_HERMES_CRON_LIVE_PARITY_OBSERVATION_ENABLE: "1" },
+      encoding: "utf8",
+    });
+    const success = expected === "success";
+    const marker = success
+      ? "hermes_cron_live_parity_result=success"
+      : "hermes_cron_live_parity_observation_error=" + expected;
+    if ((run.status === 0) !== success || !run.stdout.includes(marker)) {
+      throw new Error(
+        "unexpected parity during optional-local lifecycle: " + run.stdout
+      );
+    }
+  };
+  verifyJobs(erhuaJobs, "success");
+  verifyJobs([...erhuaJobs, local], "success");
+  verifyJobs([...erhuaJobs, { ...local, enabled: true }], "success");
+  verifyJobs([...erhuaJobs, local, local], "missing_or_duplicate_reviewed_job");
+  verifyJobs([...erhuaJobs, { ...local, deliver: "origin" }], "reviewed_job_drift");
+  verifyJobs([...erhuaJobs, { ...local, origin: {} }], "route_drift");
+  verifyJobs(
+    [...erhuaJobs, { ...local, origin: { chat_id: "unexpected" } }],
+    "route_drift"
+  );
+  verifyJobs([...erhuaJobs, { ...local, no_agent: false }], "reviewed_job_drift");
+  verifyJobs(erhuaJobs.slice(1), "missing_or_duplicate_reviewed_job");
+  verifyJobs(
+    [
+      { ...erhuaJobs[0], origin: { ...erhuaJobs[0].origin, chat_id: "wrong" } },
+      ...erhuaJobs.slice(1),
+    ],
+    "reviewed_job_drift"
+  );
+  registry.reviewed_jobs[0].installation = "optional";
+  writeJson(registryFile, registry);
+  verifyJobs(erhuaJobs, "registry_invalid");
+  delete registry.reviewed_jobs[0].installation;
+  writeJson(registryFile, registry);
+
   writeJson(erhuaCronFile, { schema_version: 2, jobs: erhuaJobs });
   result = spawnSync("bash", [scriptPath], {
     cwd: repoRoot,

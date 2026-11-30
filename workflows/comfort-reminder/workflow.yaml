@@ -1,0 +1,27 @@
+id: workflows/comfort-reminder
+type: workflow
+name: 二花舒适区域静默提醒
+owner: PatrickLiveCool
+status: draft
+risk_level: medium
+description:
+  Read archived environmental reports, detect warming and ask Erhua to review a local
+  draft with contemporaneous evidence.
+source:
+  path: workflows/comfort-reminder/shadow.py
+  reference: area environment history and owner-reviewed November 28 and 29 replays
+  disposition: adopt
+production_boundary:
+  external_sends: false
+  database_writes: true # local workflow ledger only
+  runtime_profile: true
+  secrets: true
+validation:
+  commands:
+    - python3 -B -m unittest discover -s workflows/comfort-reminder/tests -v
+dependencies:
+  - agents/erhua
+  - mcp/qintopia-sensors
+  - skills/qintopia-tuya-sensors
+next_actions:
+  - Confirm quiet hours and verify fresh shadow evidence after the manual release.

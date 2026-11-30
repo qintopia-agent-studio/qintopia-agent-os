@@ -135,7 +135,8 @@ expected = [
 if not expected:
     fail("registry_invalid")
 
-chat_ids = {profile: resolve_chat_id(path) for profile, path in env_files.items()}
+routed_profiles = {entry["profile"] for entry in expected if entry.get("deliver") != "local"}
+chat_ids = {profile: resolve_chat_id(env_files[profile]) for profile in routed_profiles}
 live_jobs: dict[str, list[dict]] = {}
 live_count = 0
 enabled_count = 0
@@ -154,18 +155,35 @@ for profile, cron_file in cron_files.items():
 for entry in expected:
     profile = str(entry.get("profile"))
     matches = [job for job in live_jobs[profile] if job.get("name") == entry.get("name")]
+    local = entry.get("deliver") == "local"
+    installation = entry.get("installation", "required")
+    if installation not in ("required", "optional") or (
+        installation == "optional" and not local
+    ):
+        fail("registry_invalid")
+    if local and (entry.get("no_agent") is not True or "origin_platform" not in entry
+                  or entry["origin_platform"] is not None):
+        fail("registry_invalid")
+    if not matches and installation == "optional":
+        continue
     if len(matches) != 1:
         fail("missing_or_duplicate_reviewed_job")
     job = matches[0]
     origin = job.get("origin")
-    if not isinstance(origin, dict):
-        fail("route_drift")
     if (
         schedule_expr(job) != entry.get("schedule_expr")
         or job.get("script") != entry.get("script")
         or bool(job.get("no_agent")) != bool(entry.get("no_agent"))
         or job.get("deliver") != entry.get("deliver")
-        or origin.get("platform") != entry.get("origin_platform")
+    ):
+        fail("reviewed_job_drift")
+    if local:
+        if "origin" not in job or origin is not None or job.get("no_agent") is not True:
+            fail("route_drift")
+    elif not isinstance(origin, dict):
+        fail("route_drift")
+    elif (
+        origin.get("platform") != entry.get("origin_platform")
         or origin.get("chat_id") != chat_ids[profile]
         or origin.get("chat_name") is not None
         or origin.get("thread_id") is not None

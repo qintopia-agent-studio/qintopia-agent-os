@@ -81,7 +81,10 @@ def lookup_key(label):
     floor, separator, room = label.partition("楼")
     digits = "零一二三四五六七八九"
     if separator and len(floor) == 1 and floor in digits:
-        return f"{digits.index(floor)}楼{room}"
+        label = f"{digits.index(floor)}楼{room}"
+    if label in {"3楼晴窗山房", "晴窗山房", "晴窗", "山房", "3楼阳光房", "3楼山景房",
+                 "3楼阳光望山厅", "阳光望山厅"}:
+        return "3楼活动区"
     return label
 
 

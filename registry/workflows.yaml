@@ -1,6 +1,11 @@
 registry_version: 1
 domain: workflows
 entries:
+  - id: workflows/comfort-reminder
+    path: workflows/comfort-reminder
+    manifest: workflows/comfort-reminder/workflow.yaml
+    status: draft
+    notes: Erhua reviews fresh warming candidates and records local drafts only.
   - id: workflows/fireplace-alarm
     path: workflows/fireplace-alarm
     manifest: workflows/fireplace-alarm/workflow.yaml

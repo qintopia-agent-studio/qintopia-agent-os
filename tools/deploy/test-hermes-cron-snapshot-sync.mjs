@@ -84,6 +84,17 @@ try {
     "#!/usr/bin/env bash\nexit 0\n",
     "utf8"
   );
+  const comfortWrapper = path.join(
+    "profiles",
+    "erhua",
+    "scripts",
+    "qintopia_erhua_comfort_reminder.sh"
+  );
+  fs.writeFileSync(
+    path.join(hermesHome, comfortWrapper),
+    "#!/bin/bash\nexit 0\n",
+    "utf8"
+  );
   const secretSource = path.join(tmpRoot, "message-sidecar.env");
   fs.writeFileSync(secretSource, "QIWE_TOKEN=must-not-enter-snapshot\n", "utf8");
   fs.symlinkSync(
@@ -194,7 +205,7 @@ exit 66
     throw new Error(`snapshot sync failed\n${result.stdout}\n${result.stderr}`);
   }
   if (
-    !result.stdout.includes("snapshot_files_copied=3 snapshot_files_removed=0") ||
+    !result.stdout.includes("snapshot_files_copied=4 snapshot_files_removed=0") ||
     !result.stdout.includes("snapshot_commit=created")
   ) {
     throw new Error(`snapshot sync evidence incomplete\n${result.stdout}`);
@@ -214,6 +225,7 @@ exit 66
   }
   if (
     modeOf(snapshotRoot) !== 0o700 ||
+    modeOf(path.join(snapshotRoot, comfortWrapper)) !== 0o600 ||
     modeOf(path.join(snapshotRoot, ".git")) !== 0o700 ||
     modeOf(path.join(snapshotRoot, "profiles")) !== 0o700 ||
     modeOf(path.join(snapshotRoot, "profiles", "erhua", "cron", "jobs.json")) !==
