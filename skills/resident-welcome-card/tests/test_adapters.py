@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -10,10 +11,10 @@ from unittest.mock import patch
 PKG = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PKG))
 from adapters import CARD_FIELDS, FeishuWelcomeStore, RegisteredWeComSender
-from service import WelcomeError
+from service import PhotoTooLarge, WelcomeError
+from support import PNG
 
 
-PNG = b"\x89PNG\r\n\x1a\n" + b"simulated local artifact"
 HASH = hashlib.sha256(PNG).hexdigest()
 INTAKE = {"fields": {"name": "姓名", "nickname": "花名", "phone": "模拟电话", "consent": "模拟同意"},
           "consent_value": "同意"}
@@ -38,6 +39,15 @@ class AdapterTests(unittest.TestCase):
 
     def invoke(self, args, cwd=None):
         self.calls.append(list(args))
+        if args[:3] == ["api", "POST", "/open-apis/drive/v1/medias/upload_all"]:
+            self.assertEqual((Path(cwd) / args[args.index("--file") + 1]).read_bytes(), PNG)
+            self.assertEqual(json.loads(args[args.index("--data") + 1]),
+                             {"file_name": "local.png", "parent_type": "bitable_file", "parent_node": "BaseLocal", "size": str(len(PNG))})
+            return {"code": 0, "data": {"file_token": "tokenCard"}}
+        if args[:3] == ["api", "POST", "/open-apis/base/v3/bases/BaseLocal/tables/tblLocal/append_attachments"]:
+            self.assertEqual(json.loads(args[args.index("--data") + 1]), {"attachments": {"recTest": {
+                "fldCard": [{"file_token": "tokenCard", "image_width": 1, "image_height": 1}]}}})
+            return {"code": 0}
         if args[0] == "api":
             self.assertEqual(args[:3], ["api", "GET", "/open-apis/bitable/v1/apps/BaseLocal/tables/tblLocal/records/recTest"])
             return self.raw
@@ -54,10 +64,7 @@ class AdapterTests(unittest.TestCase):
             token = args[args.index("--file-token") + 1]
             (Path(cwd) / "download.bin").write_bytes(self.downloads[token])
             return {"ok": True}
-        self.assertEqual(args[1], "+record-upload-attachment")
-        self.assertEqual(args[args.index("--field-id") + 1], "fldCard")
-        self.assertEqual((Path(cwd) / args[args.index("--file") + 1]).read_bytes(), PNG)
-        return {"ok": True}
+        self.fail("unexpected provider call")
 
     def test_source_uses_one_observation_for_consent_material_and_intake_hash(self):
         with patch.object(self.store, "_lark", self.invoke):
@@ -88,6 +95,29 @@ class AdapterTests(unittest.TestCase):
                     return {"ok": True, "data": data} if args[0] == "api" else self.invoke(args, cwd)
                 with patch.object(self.store, "_lark", wrapped):
                     self.assertEqual(self.store.read("recTest"), expected)
+
+    def test_internal_notice_and_standalone_welcome_keep_original_wording(self):
+        fields = self.raw["data"]["record"]["fields"]
+        fields.update({"花名": "模拟小林", "手机号码": "模拟号码", "预计入住时间": "2026-11-30",
+                       "入住房型": "模拟房型", "计划入住天数": 3})
+        with patch.object(self.store, "_lark", self.invoke):
+            notice = self.store.application_notice("recTest")
+            self.assertEqual(notice["welcome"], "让我们一起欢迎秦托邦新居民：模拟小林✨")
+            self.assertIn("📱 手机：模拟号码\n📅 预计入住：2026/11/30", notice["notice"])
+            self.assertIn("table=tblLocal&record=recTest", notice["notice"])
+            fields["模拟同意"] = "不同意"
+            self.assertTrue(self.store.application_notice("recTest")["notice"].endswith("申请人未同意展示成员卡片"))
+
+    def test_subject_requires_original_record_link_or_exact_unique_name(self):
+        url = "https://qintopia.feishu.cn/base/BaseLocal?table=tblLocal&record=recTest"
+        self.assertTrue(self.store.matches_subject(url, "recTest"))
+        self.assertFalse(self.store.matches_subject(url.replace("BaseLocal", "Other"), "recTest"))
+        row = {"record_id": "recTest", "fields": {"花名": "模拟小林"}}
+        reply = {"data": {"has_more": False, "items": [row]}}
+        with patch.object(self.store, "_lark", return_value=reply):
+            self.assertTrue(self.store.matches_subject("模拟小林", "recTest"))
+            reply["data"]["items"].append({**row, "record_id": "recOther"})
+            self.assertFalse(self.store.matches_subject("模拟小林", "recTest"))
 
     def test_unreadable_photo_cannot_be_treated_as_an_empty_field(self):
         del self.raw["data"]["record"]["fields"]["照片"]
@@ -167,13 +197,21 @@ class AdapterTests(unittest.TestCase):
         local, verified = self.directory / "local.png", self.directory / "verified.png"
         local.write_bytes(PNG)
         with patch.object(self.store, "_lark", self.invoke):
-            self.store.append("recTest", local, HASH)
+            uploaded = self.store.upload_media(local, HASH)
+            self.store.attach_media("recTest", uploaded, local)
             token = self.store.reconcile("recTest", HASH, verified)
         self.assertEqual(token, "tokenCard")
         self.assertEqual(verified.read_bytes(), PNG)
         self.assertEqual([a[1] for a in self.calls],
-                         ["+record-upload-attachment", "+record-get", "+record-download-attachment",
+                         ["POST", "POST", "+record-get", "+record-download-attachment",
                           "+record-download-attachment", "+record-get"])
+
+    def test_only_structured_scope_refusal_allows_link_retry(self):
+        for stderr, expected in ((b'{"error":{"code":99991672}}', "attachment_permission_required"),
+                                 (b'warning 99991672', "operation_unavailable")):
+            reply = subprocess.CompletedProcess([], 1, b"", stderr)
+            with patch("adapters.subprocess.run", return_value=reply), self.assertRaisesRegex(WelcomeError, expected):
+                self.store._lark(["api", "POST", self.store._append_endpoint()])
 
     def test_reconcile_selected_token_among_identical_attachments(self):
         destination = self.directory / "verified.png"
@@ -200,6 +238,65 @@ class AdapterTests(unittest.TestCase):
         with patch.object(self.store, "_lark", changed), self.assertRaises(WelcomeError):
             self.store.reconcile("recTest", HASH, destination)
         self.assertFalse(destination.exists())
+
+    def test_original_photo_formats_keep_source_bytes_and_extension(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("original photo decoding requires the production Pillow dependency")
+        source = {"consent": True, "photo_token": "photoToken"}
+        attachment = self.raw["data"]["record"]["fields"]["照片"][0]
+        for fmt in ("JPEG", "WEBP", "GIF", "PNG"):
+            with self.subTest(format=fmt), patch.object(self.store, "_lark", self.invoke):
+                image = Image.new("RGB", (12, 8), "navy")
+                output = io.BytesIO()
+                frames = dict(save_all=True, append_images=[Image.new("RGB", image.size, "red")],
+                              duration=100, loop=0) if fmt in ("GIF", "WEBP") else {}
+                image.save(output, format=fmt, **frames)
+                original = output.getvalue()
+                attachment["size"] = len(original)
+                self.downloads["photoToken"] = original
+                ready = self.store.source_photo("recTest", source, self.directory)
+                self.assertEqual(ready.suffix, "." + fmt.lower())
+                self.assertEqual(ready.read_bytes(), original)
+
+    def test_oversize_original_photo_stops_on_reported_or_actual_bytes(self):
+        limit = 10 * 1024 * 1024
+        source = {"consent": True, "photo_token": "photoToken"}
+        attachment = self.raw["data"]["record"]["fields"]["照片"][0]
+        attachment["size"] = limit + 1
+        with patch.object(self.store, "_lark", self.invoke), patch.object(self.store, "_download") as download:
+            with self.assertRaises(PhotoTooLarge):
+                self.store.source_photo("recTest", source, self.directory)
+            download.assert_not_called()
+            attachment["size"] = limit
+            local = self.directory / "download.bin"
+            with local.open("wb") as stream:
+                stream.truncate(limit + 1)
+            download.return_value = local
+            with self.assertRaises(PhotoTooLarge):
+                self.store.source_photo("recTest", source, self.directory)
+            download.assert_called_once()
+
+    def test_channel_allows_exact_photo_limit_and_never_launches_for_one_byte_over(self):
+        program = self.directory / "sender.py"
+        program.write_text("# isolated test fixture\n")
+        spec = {"script": str(program), "sha256": hashlib.sha256(program.read_bytes()).hexdigest()}
+        sender = RegisteredWeComSender({"python": sys.executable, "targets": {"photos": {
+            "namespace": "simulation", "conversation_ref": "test-group", "allowed_profiles": ["anan"],
+            "manual_delivery": "requested_media", "text": spec, "image": spec}}})
+        image = self.directory.resolve() / "photo.png"
+        with image.open("wb") as stream:
+            stream.write(PNG)
+            stream.truncate(10 * 1024 * 1024)
+        response = b'{"ok":true,"chat_id":"test-group","message_id":"sim-photo"}'
+        with patch.object(sender, "_execute", return_value=subprocess.CompletedProcess([], 0, response)) as run:
+            self.assertEqual(sender("photos", "photo", image, "attempt"), "sim-photo")
+            with image.open("ab") as stream:
+                stream.write(b"x")
+            with self.assertRaises(PhotoTooLarge):
+                sender("photos", "photo", image, "attempt")
+            run.assert_called_once()
 
     def test_private_text_and_image_receipts_are_target_bound(self):
         program = self.directory / "sender.py"

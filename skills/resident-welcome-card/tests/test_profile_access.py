@@ -1,4 +1,5 @@
 import contextvars
+from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import json
@@ -15,10 +16,11 @@ from unittest.mock import Mock, patch
 
 PACKAGE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE))
-from service import WelcomeCardService
+from service import PhotoTooLarge, WelcomeCardService
 from welcome_host import Server, WelcomeHost
 from workflow_client import submit
 from support import MemoryLedger, MemoryProvider
+from support import PNG
 
 
 def plugin():
@@ -104,16 +106,123 @@ class ProfileAccessTests(unittest.TestCase):
         first = self.call("silaoshi")["result"]
         self.assertEqual(self.call("anan")["result"], first)
         self.assertEqual(self.provider.appends, 1)
-        saved = self.grants.pop("anan")
+        for disabled, active in (("anan", "silaoshi"), ("silaoshi", "anan")):
+            saved = self.grants.pop(disabled)
+            self.write_grants()
+            self.assertEqual(self.call(disabled)["error"], "not_authorized")
+            self.assertEqual(self.call(active)["result"], first)
+            self.assertEqual(self.registry["existing_independent_tool"]({}), "still available")
+            self.grants[disabled] = saved
+            self.write_grants()
+            self.assertEqual(self.call(disabled)["result"], first)
+        self.assertEqual(self.provider.appends, 1)
+        self.assertEqual(self.provider.sends, [])
+
+    def manual_operators(self, rule):
+        for binding in self.grants.values():
+            binding["delivery"] = "conditional"
+            origin = binding["operators"][0]
+            origin.update(manual_delivery=rule, send_targets=[self.target])
+            if rule == "requested_media":
+                origin.update(chat_type="group", chat_id="approved-group")
         self.write_grants()
-        self.assertEqual(self.call("anan")["error"], "not_authorized")
-        self.assertEqual(self.registry["existing_independent_tool"]({}), "still available")
-        self.assertEqual(self.call("silaoshi")["result"], first)
-        self.grants["anan"] = saved
-        self.write_grants()
+        self.provider.manual_route = lambda target: rule if target == self.target else None
+        return {"application_ref": self.ref, "mode": "send_if_allowed", "target": self.target}
+
+    def test_manual_bundle_uses_source_message_three_separate_receipts_and_shared_reuse(self):
+        send = self.manual_operators("operations")
+        for unrelated in (None, "暂时不要做欢迎卡", "请给recDifferent做欢迎卡"):
+            self.ledger.message = unrelated
+            self.assertFalse(self.call("silaoshi", data=send)["ok"])
+        self.assertFalse(self.provider.sends)
+        self.ledger.message = "请给recExampleABC做一张欢迎卡"
+        first = self.call("silaoshi", data=send)["result"]
+        self.assertEqual(first["delivery_status"], "sent")
+        self.assertEqual(self.call("anan", data=send)["result"], first)
+        self.assertEqual(self.provider.sent_items, ["模拟申请通知", PNG, "模拟原欢迎语"])
+        self.assertEqual(self.provider.uploads, 1)
+
+    def test_manual_archive_requires_the_current_subject_and_honors_no_send(self):
+        send = self.manual_operators("operations")
+        for unrelated in (None, "会议结束了", "请归档recDifferent的欢迎卡"):
+            self.ledger.message = unrelated
+            self.assertFalse(self.call("silaoshi")["ok"])
+        self.assertEqual(self.provider.uploads, 0)
+        self.ledger.message = "请给recExampleABC做一张欢迎卡，不要发群"
+        first = self.call("silaoshi", data=send)["result"]
+        self.assertEqual(first["delivery_status"], "not_requested")
+        for instruction in ("请只制作recExampleABC的欢迎卡", "请归档recExampleABC的欢迎卡"):
+            self.ledger.message = instruction
+            self.assertEqual(self.call("anan", data=send)["result"], first)
+        self.ledger.message = "请给recExampleABC做一张欢迎卡"
         self.assertEqual(self.call("anan")["result"], first)
         self.assertEqual(self.provider.appends, 1)
         self.assertEqual(self.provider.sends, [])
+
+    def test_native_wecom_requires_own_text_from_the_same_current_message(self):
+        send = self.manual_operators("operations")
+        source = types.SimpleNamespace(platform="wecom", chat_type="dm", chat_id="private",
+                                       user_id="operator", is_bot=False, profile="silaoshi")
+        text = "请给recExampleABC做一张欢迎卡"
+        body = {"msgtype": "text", "from": {"userid": "operator"}, "text": {"content": text}, "msgid": "incoming-message",
+                "chatid": "private"}
+        event = types.SimpleNamespace(source=source, text=text, raw_message={"body": body}, message_id="incoming-message",
+                                      timestamp=datetime.now(timezone.utc), internal=False, allow_gateway_control=True)
+        body["text"]["content"] = "收到"
+        self.plugin.observe_wecom(event)
+        self.assertFalse(self.call("silaoshi", data=send)["ok"])
+        body["text"]["content"] = text
+        self.plugin.observe_wecom(event)
+        self.assertFalse(self.call("anan", data=send)["ok"])
+        self.assertFalse(self.call("silaoshi", data=send, turn={"MESSAGE_ID":"different"})["ok"])
+        self.assertEqual(self.call("silaoshi", data=send)["result"]["delivery_status"], "sent")
+        self.assertEqual(self.provider.sent_items, ["模拟申请通知", PNG, "模拟原欢迎语"])
+
+    def test_manual_no_consent_only_internal_notice_and_unknown_first_receipt_stops(self):
+        send = self.manual_operators("operations")
+        self.ledger.message = "制作欢迎卡 recExampleABC"
+        self.ledger.deliveries["notice"] = "unknown"
+        self.assertEqual(self.call("silaoshi", data=send)["result"]["delivery_status"], "unknown")
+        self.assertEqual(self.provider.sends, [])
+        self.provider.consent = False
+        self.ledger.deliveries.clear()
+        previous = self.provider.uploads
+        result = self.call("anan", data=send)["result"]
+        self.assertEqual(result, {"card_status": "not_requested", "delivery_status": "sent"})
+        self.assertEqual(self.provider.sent_items, ["模拟申请通知"])
+        self.assertEqual(self.provider.uploads, previous)
+
+    def test_oversize_photo_returns_private_tool_feedback_without_group_delivery(self):
+        request = self.manual_operators("requested_media")
+        group = {"CHAT_TYPE": "group", "CHAT_ID": "approved-group"}
+        self.ledger.message = "请发我recExampleABC的照片"
+        expected = {"ok": False, "error": "photo_too_large", "message": "原照片超过 10 MiB，本次已停止发送。"}
+        with patch.object(self.provider, "source_photo", side_effect=PhotoTooLarge()):
+            for profile in ("silaoshi", "anan"):
+                self.assertEqual(self.call(profile, data=request, turn=group), expected)
+        self.assertEqual(self.ledger.deliveries, {})
+        # A size change at the last pre-send check is also a confirmed non-delivery.
+        with patch.object(type(self.provider), "__call__", side_effect=PhotoTooLarge()):
+            self.assertEqual(self.call("silaoshi", data=request, turn=group), expected)
+        self.assertEqual(self.ledger.deliveries, {"photo": "not_sent"})
+        self.assertEqual(self.provider.sends, [])
+        self.assertEqual(self.provider.uploads, 0)
+
+    def test_requesting_original_photo_or_card_stays_in_origin_group(self):
+        send = self.manual_operators("requested_media")
+        group = {"CHAT_TYPE": "group", "CHAT_ID": "approved-group"}
+        self.ledger.message = "请发我recExampleABC的照片"
+        self.assertFalse(self.call("anan", data=send, turn={"CHAT_TYPE": "group", "CHAT_ID": "other"})["ok"])
+        self.assertEqual(self.call("anan", data=send, turn=group)["result"], {"card_status":"not_requested","delivery_status":"sent"})
+        self.assertEqual(self.provider.uploads, 0)
+        self.assertEqual(self.provider.sent_items, [b"original simulated photo"])
+        self.ledger.message = "请发我recExampleABC的卡片"
+        self.assertEqual(self.call("silaoshi", data=send, turn=group)["result"]["delivery_status"], "sent")
+        self.assertEqual(self.provider.sent_items, [b"original simulated photo", PNG])
+        self.provider.consent = False
+        self.assertFalse(self.call("silaoshi", data=send, turn=group)["ok"])
+        self.assertEqual(self.provider.appends, 1)
+        self.assertEqual(self.provider.sends, ["photo", "image"])
 
     def test_send_target_can_be_revoked_during_a_call_without_removing_render(self):
         command = {"application_ref": self.ref, "mode": "send_if_allowed", "target": self.target}
@@ -144,11 +253,12 @@ class ProfileAccessTests(unittest.TestCase):
         self.assertTrue(self.call("silaoshi")["ok"])
 
     def test_first_cohort_rendered_caps_and_profile_schema(self):
-        for who, delivery in (("anan", "card_only"), ("silaoshi", "conditional")):
+        for who in ("anan", "silaoshi"):
             source = self.root / (who + "-subjects.json")
             subs = {key: self.grants[who][key] for key in ("peer_uid", "token_sha256", "operators")}
             subs["server_uid"] = os.geteuid() or 10001
             subs["peer_uid"] = os.geteuid() or 10002
+            subs["operators"] = [dict(rule, send_targets=[self.target], manual_delivery="operations") for rule in subs["operators"]]
             source.write_text(json.dumps(subs))
             source.chmod(0o600)
             dest = self.root / who
@@ -156,20 +266,32 @@ class ProfileAccessTests(unittest.TestCase):
                    "--subjects", str(source), "--output-dir", str(dest)]
             self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
             grant = json.loads((dest / "grant.json").read_text())["profiles"][who]
-            self.assertEqual((grant["application_scope"], grant["delivery"]), ("assigned_work", delivery))
+            self.assertEqual((grant["application_scope"], grant["delivery"]), ("assigned_work", "conditional"))
+            self.assertEqual(grant["operators"][0]["send_targets"], [self.target])
+            context = {"platform": "wecom", "chat_type": "direct", "chat_id": "private",
+                       "sender_id": "operator", "message_id": "simulated-single-request"}
+            authorize = self.plugin.access.ProfileGrant(
+                dest / "grant.json", subs["peer_uid"], who, self.credentials[who].read_text(), context,
+                lambda owner, record, **_: (owner, record) in self.ledger.assignments,
+            )
+            self.assertEqual(authorize(self.ref, self.target), (who, {"scope": "assigned_work", "owner": who}))
+            with self.assertRaises(PermissionError):
+                authorize(self.ref, "unregistered-group")
             self.assertIn("/profiles/" + who + "/credential", (dest / "gateway.conf").read_text())
             self.assertEqual((dest / "grant.json").stat().st_mode & 0o777, 0o600)
-            with patch.dict(os.environ, {"QINTOPIA_WELCOME_CARD_TOOL_ENABLE": "1", "QINTOPIA_WELCOME_CARD_DELIVERY": delivery}):
+            with patch.dict(os.environ, {"QINTOPIA_WELCOME_CARD_TOOL_ENABLE": "1", "QINTOPIA_WELCOME_CARD_DELIVERY": grant["delivery"]}):
                 tools = []
                 self.plugin.register(types.SimpleNamespace(register_tool=lambda **kwargs: tools.append(kwargs)))
                 fields = set(tools[0]["schema"]["parameters"]["properties"])
-                self.assertEqual(fields, {"application_ref"} if who == "anan" else {"application_ref", "mode", "target"})
-                if who == "anan":
-                    self.assertEqual(json.loads(self.plugin.handle({"application_ref": self.ref, "mode": "send_if_allowed",
-                                                                    "target": self.target}))["error"], "not_authorized")
-                    subs["operators"][0]["send_targets"] = [self.target]
-                    source.write_text(json.dumps(subs))
-                    self.assertNotEqual(subprocess.run(cmd[:-2], capture_output=True).returncode, 0)
+                self.assertEqual(fields, {"application_ref", "mode", "target"})
+
+    def test_existing_card_only_gateway_keeps_its_narrower_scope(self):
+        with patch.dict(os.environ, {"QINTOPIA_WELCOME_CARD_TOOL_ENABLE": "1", "QINTOPIA_WELCOME_CARD_DELIVERY": "card_only"}):
+            tools = []
+            self.plugin.register(types.SimpleNamespace(register_tool=lambda **kwargs: tools.append(kwargs)))
+            self.assertEqual(set(tools[0]["schema"]["parameters"]["properties"]), {"application_ref"})
+            result = json.loads(self.plugin.handle({"application_ref": self.ref, "mode": "send_if_allowed", "target": self.target}))
+            self.assertEqual(result["error"], "not_authorized")
 
     def test_wrong_operator_scope_credential_or_untrusted_arguments(self):
         self.assertFalse(self.call("anan", use_credential="silaoshi")["ok"])
