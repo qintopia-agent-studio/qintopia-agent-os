@@ -88,6 +88,13 @@ payload_sha256=
 approval=approved-production-qiwe-webhook-ingress-apply
 ```
 
+For a live legacy receiver, stage the adapter settings while it is receiving on the old
+route. Coordinate its restart with completion of the workflow's runner-contract check.
+Include the signed request upload and the server's polling interval in the maintenance
+window. Confirm the adapter's 401 and authenticated 2xx before waiting for the receipt.
+If the window expires before provider registration, restore the old adapter settings and
+verify its route before arranging another window.
+
 The runner validates the signed request and current manifest, then the script:
 
 1. validates fixed file ownership, modes, bounds, include line, and token shapes;
@@ -104,6 +111,12 @@ The runner validates the signed request and current manifest, then the script:
 
 Deployment results retain only `qiwe_webhook_ingress=enabled` or a bounded safe failure
 class. They do not retain script output, URLs, tokens, request bodies, or nginx output.
+
+The config test reads the actual candidate and all normal includes in a short-lived
+systemd service. Its filesystem is read-only. The PID file is backed by a private
+scratch file and the nginx log directory by a private temporary filesystem. This lets
+nginx open its test outputs without writing the live service PID or logs. After reload,
+bounded read-only probes allow the new nginx workers to start.
 
 ## Provider Callback Configuration
 
