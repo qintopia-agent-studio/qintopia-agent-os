@@ -127,6 +127,11 @@ ACL 用例处被调用方的 20 秒等待上限截断，先保留总门禁失败
 缺失，核对收集脚本的 CLI 入口是否错误比较 URL 编码路径；不要通过跳过该断言或更改用户工作目录宣称总检查通过。记录总检查失败，继续运行受影响模块的原生验证。详见
 [2026-09-18 本地检查记录](../reports/2026-09-18-workbench-password-login.md)。
 
+若回退测试在 `before-current`
+缺少预期指针，检查模拟脚本首行使用的 Python 解释器路径。路径含空格时，可在本机临时目录为同一虚拟环境建立无空格别名，将其
+`bin` 放到 `PATH`
+首位，再运行原用例与完整门禁。[11 月 30 日验收记录](../reports/2026-11-30-comfort-reminder-shadow.md)
+
 复用演示库不能代替一次性全仓 PostgreSQL 环境。若 Space 配置测试报告
 `administrator set exceeds the supported ceiling`，先只读核对 `person_memberships` 中
 `qintopia` 的活跃 `owner/admin`
