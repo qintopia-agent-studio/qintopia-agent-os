@@ -203,7 +203,7 @@ class ChartReplyTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result, await channel.reply({"chart_id": self.digest}))
             for event_id, expected in (
                 ("lost-ack", "unconfirmed"),
-                ("explicit-rejection", "not_sent"),
+                ("zero-send-receipt", "unconfirmed"),
             ):
                 receiver.remember(event_id, "friend", "direct")
                 with patch.object(

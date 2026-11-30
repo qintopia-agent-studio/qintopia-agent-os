@@ -523,8 +523,6 @@ class ChartReplies:
             )
             marker.write_text("sending\n")
             delivered = await post(http, q.api_url, q.token, json=body)
-            if type(delivered.get("isSendSuccess")) is int and delivered["isSendSuccess"] == 0:
-                marker.write_text("not_sent\n")
             if (
                 type(delivered.get("isSendSuccess")) is not int
                 or delivered["isSendSuccess"] != 1
