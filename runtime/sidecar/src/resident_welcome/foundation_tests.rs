@@ -1,4 +1,6 @@
 #![cfg(feature = "postgres-integration-tests")]
+#[path = "arrival/tests.rs"]
+mod arrival_tests;
 use super::{
     foundation::{CardMaterial, SyntheticOutcome},
     review::ReviewRequest,

@@ -1,0 +1,20 @@
+name: resident-arrival
+label: 排房入住预告
+kind: standalone
+version: 0.1.0
+description: 排房后转发原欢迎卡和含日期的公开介绍；无卡先文字，后补卡一次。
+provides_tools:
+  - qintopia_resident_arrival
+optional_env:
+  - name: QINTOPIA_RESIDENT_ARRIVAL_TOOL_ENABLE
+    description: 默认关闭。设为 1 后在本 Profile 注册预告工具，不授予制卡权。
+    password: false
+  - name: QINTOPIA_RESIDENT_ARRIVAL_SOCKET
+    description: 独立预告宿主的绝对 Unix socket 路径。
+    password: false
+  - name: QINTOPIA_RESIDENT_ARRIVAL_SERVER_UID
+    description: 受信预告宿主的 Unix UID。
+    password: false
+  - name: QINTOPIA_RESIDENT_ARRIVAL_CREDENTIAL_FILE
+    description: 此 Profile 独占的受保护凭据文件路径，不复用制卡凭据。
+    password: false

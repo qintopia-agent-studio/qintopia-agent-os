@@ -1,5 +1,7 @@
 # Reports
 
+- [2026-12-01 排房预告与自动补卡本地验收](2026-12-01-resident-arrival-local-acceptance.md)
+
 - [2026-11-30 温湿度原私聊回图预检与修复](2026-11-30-sensor-private-chart-delivery.md)
 
 - [2026-11-30 二花舒适区域采集与静默试判生产验收](2026-11-30-comfort-reminder-production.md)

@@ -596,5 +596,6 @@ pub fn normalize(v: &Value) -> Result<Snapshot> {
             .collect::<Result<_>>()?,
         observed_at: DateTime::parse_from_rfc3339(text(v, "observed_at")?)?.with_timezone(&Utc),
         business_date: date(context, "business_date")?,
+        arrival_date: Some(date(arrangement, "arrival_date")?),
     })
 }

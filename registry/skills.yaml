@@ -1,6 +1,11 @@
 registry_version: 1
 domain: skills
 entries:
+  - id: skills/resident-arrival
+    path: skills/resident-arrival
+    manifest: skills/resident-arrival/manifest.yaml
+    status: draft
+    notes: Independent disabled arrival forwarding and late-card delivery capability.
   - id: skills/resident-welcome-card
     path: skills/resident-welcome-card
     manifest: skills/resident-welcome-card/manifest.yaml

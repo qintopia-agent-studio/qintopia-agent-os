@@ -1,0 +1,33 @@
+id: skills/resident-arrival
+type: skill
+name: Resident Arrival Announcement
+owner: PatrickLiveCool
+status: draft
+risk_level: high
+description:
+  Independent per-Profile forwarding of allocated-stay announcements and late archived
+  welcome cards, with building routes and durable per-part receipts.
+source:
+  path: skills/resident-arrival
+  reference: current-monorepo
+  disposition: adopt
+production_boundary:
+  external_sends: true
+  database_writes: true
+  runtime_profile: true
+  secrets: true
+validation:
+  commands:
+    - python3 -B -m unittest discover -s skills/resident-arrival/tests -v
+    - pnpm test:business -- --feature resident-arrival
+    - pnpm registry:check
+dependencies:
+  - skills/resident-welcome-card
+  - workflows/resident-welcome
+  - runtime/sidecar
+tags:
+  - skill
+  - resident-welcome
+next_actions:
+  - Review release ownership separately before installing this default-disabled package.
+  - Verify live PMS ingestion, original application references and two building routes.

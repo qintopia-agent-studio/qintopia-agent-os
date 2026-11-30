@@ -1,0 +1,309 @@
+import base64
+from collections import deque
+from contextvars import ContextVar
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import types
+import unittest
+from unittest.mock import patch
+from uuid import UUID
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from arrival_access import ArrivalError, Grant, arguments, request_host
+from arrival_host import ArrivalHost, Server
+from arrival_service import ArrivalService, compose
+
+CASE = str(UUID(int=1))
+TARGET = str(UUID(int=2))
+ARTIFACT = str(UUID(int=3))
+ATTEMPT = str(UUID(int=4))
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+BhcAAAAAASUVORK5CYII=")
+TOKEN = "simulated-attachment"
+TURN = {"platform": "qiwe", "chat_type": "group", "chat_id": "simulated-group-1", "sender_id": "simulated-steward", "message_id": "simulated-message"}
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def context(parts=None, card=False):
+    return {"case_ref": CASE, "profile": "erhua", "record": "recArrivalA", "building": "一栋", "target": TARGET,
+            "namespace": "simulated-qiwe", "conversation": TURN["chat_id"], "arrival_date": "2026-12-03",
+            "field_hash": "1" * 64, "resource_sha256": "2" * 64, "basis_hash": "3" * 64,
+            "parts": parts or {}, "card": {"artifact": ARTIFACT, "digest": digest(PNG), "token_hash": digest(TOKEN.encode())} if card else None}
+
+
+class ScriptedLedger:
+    def __init__(self, responses):
+        self.responses = deque(responses)
+        self.calls = []
+
+    def step(self, operation, **data):
+        expected, reply = self.responses.popleft()
+        if operation != expected:
+            raise AssertionError((operation, expected))
+        self.calls.append((operation, data))
+        return reply
+
+
+class Source:
+    def __init__(self):
+        self.material = {"花名": "小禾", "自我介绍": "喜欢散步，希望认识新朋友。", "兴趣爱好是": "阅读"}
+        self.consent = True
+        self.png = PNG
+
+    def arrival_material(self, record):
+        assert record == "recArrivalA"
+        return {"consent": self.consent, "field_hash": "1" * 64, "resource_sha256": "2" * 64, "material": dict(self.material)}
+
+    def reconcile(self, record, expected, output, token_hash):
+        assert record == "recArrivalA" and expected == digest(PNG) and token_hash == digest(TOKEN.encode())
+        output.write_bytes(self.png)
+        return TOKEN
+
+    def render(self, *_):
+        raise AssertionError("arrival must never render")
+
+    def source_photo(self, *_):
+        raise AssertionError("arrival must never send original photos")
+
+
+class Sender:
+    def __init__(self):
+        self.calls = []
+        self.after = lambda: None
+        self.fail = False
+
+    def target_binding(self, target, profile):
+        return ("simulated-qiwe", TURN["chat_id"]) if target == TARGET and profile == "erhua" else None
+
+    def manual_route(self, _):
+        return None
+
+    def __call__(self, target, part, content, attempt):
+        self.calls.append((target, part, content if isinstance(content, str) else content.read_bytes(), attempt))
+        self.after()
+        if self.fail:
+            raise TimeoutError("simulated acknowledgement loss")
+        return "simulated-receipt-" + attempt
+
+
+class ServiceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.provider, self.sender = Source(), Sender()
+
+    def service(self, responses):
+        ledger = ScriptedLedger(responses)
+        return ArrivalService(ledger, self.provider, self.sender, self.temp.name), ledger
+
+    @staticmethod
+    def grant(building=None, target=None):
+        if building is not None:
+            assert building == "一栋" and target == TARGET
+        return "erhua"
+
+    def test_no_card_sends_only_date_and_public_text(self):
+        c = context()
+        service, ledger = self.service([("context", c), ("context", c), ("context", c),
+            ("begin", {"status": "started", "attempt": ATTEMPT}),
+            ("context", context({"text": "sending"})), ("finish", {"status": "sent"}),
+            ("context", context({"text": "sent"}))])
+        result = service.process(CASE, self.grant)
+        self.assertEqual(result["status"], "awaiting_card")
+        self.assertEqual([call[1] for call in self.sender.calls], ["text"])
+        self.assertIn("预计于2026年12月3日入住", self.sender.calls[0][2])
+        self.assertNotIn("已入住", self.sender.calls[0][2])
+        self.assertFalse(ledger.responses)
+
+    def test_card_first_then_text(self):
+        c = context(card=True)
+        service, ledger = self.service([("context", c), ("context", c),
+            ("begin", {"status": "started", "attempt": ATTEMPT}), ("context", context({"image": "sending"}, True)),
+            ("finish", {"status": "sent"}), ("context", context({"image": "sent"}, True)),
+            ("begin", {"status": "started", "attempt": ATTEMPT}), ("context", context({"image": "sent", "text": "sending"}, True)),
+            ("finish", {"status": "sent"}), ("context", context({"image": "sent", "text": "sent"}, True))])
+        self.assertEqual(service.process(CASE, self.grant)["status"], "complete")
+        self.assertEqual([x[1] for x in self.sender.calls], ["image", "text"])
+        self.assertEqual(self.sender.calls[0][2], PNG)
+        self.assertFalse(ledger.responses)
+
+    def test_late_card_sends_no_duplicate_text(self):
+        c = context({"text": "sent"}, True)
+        service, ledger = self.service([("context", c), ("context", c),
+            ("begin", {"status": "started", "attempt": ATTEMPT}),
+            ("context", context({"text": "sent", "image": "sending"}, True)), ("finish", {"status": "sent"}),
+            ("context", context({"text": "sent", "image": "sent"}, True)),
+            ("context", context({"text": "sent", "image": "sent"}, True))])
+        self.assertEqual(service.process(CASE, self.grant)["status"], "complete")
+        self.assertEqual([x[1] for x in self.sender.calls], ["image"])
+        self.assertFalse(ledger.responses)
+
+    def test_completed_or_unknown_never_calls_provider_again(self):
+        for parts, expected in (({"text": "sent", "image": "sent"}, "complete"), ({"text": "sending"}, "unknown"), ({"image": "unknown"}, "unknown")):
+            with self.subTest(parts=parts):
+                service, ledger = self.service([("context", context(parts, True))])
+                with patch.object(self.provider, "arrival_material", side_effect=AssertionError("unnecessary read")):
+                    self.assertEqual(service.process(CASE, self.grant)["status"], expected)
+                self.assertFalse(ledger.responses)
+        self.assertFalse(self.sender.calls)
+
+    def test_uncertain_image_stops_before_text(self):
+        c = context(card=True)
+        self.sender.fail = True
+        service, ledger = self.service([("context", c), ("context", c),
+            ("begin", {"status": "started", "attempt": ATTEMPT}), ("context", context({"image": "sending"}, True)),
+            ("finish", {"status": "unknown"})])
+        self.assertEqual(service.process(CASE, self.grant)["status"], "unknown")
+        self.assertEqual(len(self.sender.calls), 1)
+        self.assertEqual(ledger.calls[-1][1]["outcome"], "unknown")
+
+    def test_changed_card_bytes_do_not_send(self):
+        self.provider.png = PNG + b"changed"
+        c = context(card=True)
+        service, ledger = self.service([("context", c), ("context", c)])
+        with self.assertRaisesRegex(ArrivalError, "card_readback_required"):
+            service.process(CASE, self.grant)
+        self.assertFalse(self.sender.calls)
+        self.assertFalse(ledger.responses)
+
+    def test_revoked_consent_does_not_degrade_to_public_text(self):
+        self.provider.consent = False
+        service, ledger = self.service([("context", context())])
+        with self.assertRaisesRegex(ArrivalError, "source_changed"):
+            service.process(CASE, self.grant)
+        self.assertFalse(self.sender.calls)
+        self.assertFalse(ledger.responses)
+
+    def test_pre_send_revalidation_releases_only_unstarted_attempt(self):
+        c = context(card=True)
+        changed = context({"image": "sending"}, True)
+        changed["basis_hash"] = "4" * 64
+        service, ledger = self.service([("context", c), ("context", c),
+            ("begin", {"status": "started", "attempt": ATTEMPT}), ("context", changed), ("finish", {"status": "prepared"})])
+        with self.assertRaisesRegex(ArrivalError, "source_changed"):
+            service.process(CASE, self.grant)
+        self.assertFalse(self.sender.calls)
+        self.assertEqual(ledger.calls[-1][1]["outcome"], "not_sent")
+
+    def test_private_fields_and_contact_details_are_omitted(self):
+        text = compose({"花名": "小禾", "手机号码": "13800138000", "内部备注": "secret",
+                        "自我介绍": "联系我13800138000", "专业|职业": "证件123456789",
+                        "兴趣爱好是": "阅读", "你的家乡": "https://private.invalid", "申请日期": "1999-01-01"}, "2026-12-03")
+        self.assertIn("小禾预计于2026年12月3日入住", text)
+        self.assertIn("兴趣爱好：阅读", text)
+        for secret in ("secret", "13800138000", "123456789", "private.invalid", "1999"):
+            self.assertNotIn(secret, text)
+        self.assertIn("一位新伙伴", compose({}, "2026-12-03"))
+        with self.assertRaises(ValueError):
+            compose({}, "2026-02-31")
+
+
+class ProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.grants_path = self.root / "grants.json"
+        self.token = "a" * 64
+        self.other_token = "b" * 64
+        self.credential = self.root / "erhua-token"
+        self.credential.write_text(self.token)
+        self.credential.chmod(0o600)
+        self.config = {"profiles": {p: {"capability": "resident_arrival.forward", "enabled": True, "worker_enabled": True,
+            "peer_uid": os.geteuid(), "token_sha256": digest(t.encode()), "operators": [TURN], "routes": {"一栋": TARGET}}
+            for p, t in (("erhua", self.token), ("silaoshi", self.other_token))}}
+        self.save()
+
+    def save(self):
+        self.grants_path.write_text(json.dumps(self.config))
+        self.grants_path.chmod(0o600)
+
+    def test_scoped_profile_revocation_and_other_profile_survives(self):
+        grant = Grant(self.grants_path, "erhua", os.geteuid(), self.token, TURN)
+        other = Grant(self.grants_path, "silaoshi", os.geteuid(), self.other_token, TURN)
+        worker = Grant(self.grants_path, "erhua", worker=True)
+        self.assertEqual(grant("一栋", TARGET), "erhua")
+        with self.assertRaises(PermissionError):
+            grant("二栋", TARGET)
+        self.config["profiles"]["erhua"]["enabled"] = False
+        self.save()
+        for callback in (grant, worker):
+            with self.assertRaises(PermissionError):
+                callback()
+        self.assertEqual(other(), "silaoshi")
+        self.config["profiles"]["erhua"]["enabled"] = True
+        self.save()
+        self.assertEqual(grant(), "erhua")
+        self.assertEqual(worker(), "erhua")
+
+    def test_forged_profile_token_and_model_destinations_rejected(self):
+        with self.assertRaises(PermissionError):
+            Grant(self.grants_path, "silaoshi", os.geteuid(), self.token, TURN)()
+        for extra in ("profile", "target", "text", "artifact", "path", "url"):
+            with self.assertRaises(ValueError):
+                arguments({"case_ref": CASE, extra: "caller-selected"})
+
+    def test_same_profile_mount_unmount_remount_through_socket(self):
+        spec = importlib.util.spec_from_file_location("arrival_plugin_test", ROOT / "__init__.py")
+        plugin = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(plugin)
+        c = context({"text": "sent", "image": "sent"}, True)
+        ledger = ScriptedLedger([("context", c), ("context", c)])
+        service = ArrivalService(ledger, Source(), Sender(), self.root)
+        host = ArrivalHost(self.grants_path, service)
+        socket_path = self.root / "arrival.sock"
+        server = Server(socket_path, host)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close(), thread.join()))
+        variables = {"HERMES_SESSION_" + key: ContextVar(key) for key in ("PROFILE", "PLATFORM", "CHAT_TYPE", "CHAT_ID", "USER_ID", "MESSAGE_ID")}
+        for key, value in {"PROFILE": "erhua", "PLATFORM": "qiwe", "CHAT_TYPE": "group", "CHAT_ID": TURN["chat_id"],
+                           "USER_ID": TURN["sender_id"], "MESSAGE_ID": TURN["message_id"]}.items():
+            variables["HERMES_SESSION_" + key].set(value)
+        gateway = types.ModuleType("gateway")
+        gateway.session_context = types.SimpleNamespace(_VAR_MAP=variables)
+        class Registry:
+            def __init__(self):
+                self.tools = {"unrelated_tool": lambda: "still available"}
+            def register_tool(self, **kwargs):
+                self.tools[kwargs["name"]] = kwargs["handler"]
+        env = {"QINTOPIA_RESIDENT_ARRIVAL_TOOL_ENABLE": "1", "QINTOPIA_RESIDENT_ARRIVAL_SOCKET": str(socket_path),
+               "QINTOPIA_RESIDENT_ARRIVAL_SERVER_UID": str(os.geteuid()), "QINTOPIA_RESIDENT_ARRIVAL_CREDENTIAL_FILE": str(self.credential)}
+        with patch.dict(os.environ, env), patch.dict(sys.modules, {"gateway": gateway}):
+            first = Registry()
+            plugin.register(first)
+            self.assertIn("qintopia_resident_arrival", first.tools)
+            first_result = json.loads(first.tools["qintopia_resident_arrival"]({"case_ref": CASE}))
+            self.assertTrue(first_result.get("ok"), first_result)
+            self.assertEqual(first_result["result"]["status"], "complete")
+            os.environ["QINTOPIA_RESIDENT_ARRIVAL_TOOL_ENABLE"] = "0"
+            self.config["profiles"]["erhua"]["enabled"] = False
+            self.save()
+            second = Registry()
+            plugin.register(second)
+            self.assertNotIn("qintopia_resident_arrival", second.tools)
+            self.assertEqual(second.tools["unrelated_tool"](), "still available")
+            self.assertEqual(json.loads(plugin.handle({"case_ref": CASE}))["error"], "tool_disabled")
+            bypass = request_host({"case_ref": CASE}, "erhua", TURN, socket_path=str(socket_path), server_uid=os.geteuid(), credential_file=self.credential)
+            self.assertEqual(bypass["error"], "not_authorized")
+            self.config["profiles"]["erhua"]["enabled"] = True
+            self.save()
+            os.environ["QINTOPIA_RESIDENT_ARRIVAL_TOOL_ENABLE"] = "1"
+            third = Registry()
+            plugin.register(third)
+            self.assertEqual(json.loads(third.tools["qintopia_resident_arrival"]({"case_ref": CASE}))["result"]["status"], "complete")
+        self.assertFalse(service.sender.calls)
+        self.assertFalse(ledger.responses)
+
+
+if __name__ == "__main__":
+    unittest.main()

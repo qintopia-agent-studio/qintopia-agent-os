@@ -170,6 +170,19 @@ class FeishuWelcomeStore:
         return {"consent": consent, "revision": revision, "material": material, "photo_token": photo,
                 "intake_field_hash": observed["field_hash"], "resource_sha256": self.resource_sha256}
 
+    def arrival_material(self, record):
+        fields, observed = self._read_row(record)
+        consent = observed["valid"] and observed["consent_active"]
+        material = {}
+        if consent:
+            for key in (*CARD_FIELDS, "自我介绍"):
+                try:
+                    material[key] = material_text(fields.get(key))
+                except WelcomeError:
+                    material[key] = ""
+        return {"consent": consent, "material": material, "field_hash": observed["field_hash"],
+                "resource_sha256": self.resource_sha256}
+
     def application_notice(self, record):
         fields, observed = self._read_row(record)
         require(observed["valid"], "case_not_ready")

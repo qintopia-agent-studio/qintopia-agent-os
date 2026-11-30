@@ -2,6 +2,115 @@
   "schema_version": 1,
   "businesses": [
     {
+      "id": "resident-arrival",
+      "name": "排房入住预告与自动补卡",
+      "aliases": ["二花预告", "无卡文字", "多楼栋补卡"],
+      "scenarios": [
+        {
+          "id": "resident-arrival/profile-and-service",
+          "name": "独立Profile挂卸、公开文案与原卡转发",
+          "aliases": [],
+          "executor": "unittest",
+          "target": {
+            "path": "skills/resident-arrival/tests",
+            "args": ["-v"],
+            "count_strategy": "unittest"
+          },
+          "requires": ["python"],
+          "timeout_seconds": 120,
+          "required": true,
+          "boundary": {
+            "real": ["插件注册、Unix socket鉴权、资料过滤与逐部分服务"],
+            "simulated": ["网关会话、飞书资料、脚本化账本响应及发送器"]
+          }
+        },
+        {
+          "id": "resident-arrival/receipts-and-races",
+          "name": "图片优先、并发去重与未知回执不重发",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/resident_welcome/arrival/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": ["postgres-integration-tests"],
+            "filter": "resident_welcome::foundation_tests::arrival_tests::resident_arrival_postgres_receipts_and_races",
+            "args": ["--", "--ignored", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["docker", "postgres", "rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": ["PMS Inbox、PostgreSQL事务锁、身份授权与分项回执"],
+            "simulated": ["排房事件、原卡归档与渠道回执"]
+          }
+        },
+        {
+          "id": "resident-arrival/admission-and-revocation",
+          "name": "排房准入、历史不补发、换栋和撤回展示停止",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/resident_welcome/arrival/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": ["postgres-integration-tests"],
+            "filter": "resident_welcome::foundation_tests::arrival_tests::resident_arrival_postgres_admission_and_revocation",
+            "args": ["--", "--ignored", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["docker", "postgres", "rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": ["来源验证、启用边界、楼栋冻结与撤权后回执收尾"],
+            "simulated": ["PMS数据和住客展示变更"]
+          }
+        },
+        {
+          "id": "resident-arrival/current-guards",
+          "name": "权威日期、过期准备、取消和现行发布授权",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/resident_welcome/arrival/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": ["postgres-integration-tests"],
+            "filter": "resident_welcome::foundation_tests::arrival_tests::resident_arrival_postgres_current_guards",
+            "args": ["--", "--ignored", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["docker", "postgres", "rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": ["当前日期来源、共同职责授权、原子尝试围栏"],
+            "simulated": ["缺日期、取消、人员授权变更"]
+          }
+        },
+        {
+          "id": "resident-arrival/profile-postgres-journey",
+          "name": "同一Profile挂载办理、卸载失效、重挂只补卡",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/resident_welcome/arrival/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": ["postgres-integration-tests"],
+            "filter": "resident_welcome::foundation_tests::arrival_tests::resident_arrival_postgres_profile_journey",
+            "args": ["--", "--ignored", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["docker", "postgres", "rust", "python"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": ["注册工具、Unix鉴权、后台轮次、两栋路由及PostgreSQL账本"],
+            "simulated": ["可信网关上下文、飞书附件和渠道发送；不调用真实模型"]
+          }
+        }
+      ]
+    },
+    {
       "id": "comfort-reminder",
       "name": "舒适区域静默提醒",
       "aliases": ["壁炉升温", "晴窗山房"],
