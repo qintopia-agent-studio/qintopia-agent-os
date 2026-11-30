@@ -163,10 +163,12 @@ class WelcomeCardService:
                 downloaded = scratch / "verified.png"
                 authorize(application_ref)
                 rule = getattr(authorize, "manual_delivery", None)
-                if mode == "send_if_allowed" and rule is not None:
-                    return self.manual_delivery(args, source, target, rule, downloaded, authorize)
-                if rule == "requested_media":
-                    raise WelcomeError("permission_denied")
+                if rule is not None:
+                    archive_only = mode == "card_only"
+                    if archive_only and rule == "requested_media":
+                        raise WelcomeError("permission_denied")
+                    return self.manual_delivery(args, source, target or authorize.manual_target, rule,
+                                                downloaded, authorize, archive_only=archive_only)
                 if mode == "send_if_allowed" and self.sender and self.sender.manual_route(target) in ("operations", "requested_media"):
                     raise WelcomeError("permission_denied")
                 artifact, digest, token_hash = self.card(args, source, downloaded, authorize)
@@ -186,7 +188,7 @@ class WelcomeCardService:
         path = self.spool / (str(UUID(opened["work"])) + ".png")
         return self.archive(args["record"], source, args, opened, path, downloaded, authorize)
 
-    def manual_delivery(self, args, source, target, rule, downloaded, authorize):
+    def manual_delivery(self, args, source, target, rule, downloaded, authorize, *, archive_only):
         record = args["record"]
         authorize(record, target)
         binding = self.sender.target_binding(target, args["profile"]) if self.sender else None
@@ -202,6 +204,10 @@ class WelcomeCardService:
         requested, subject = instruction
         if not self.provider.matches_subject(subject, record):
             raise WelcomeError("approval_required")
+        if archive_only or requested == "archive":
+            artifact, _, _ = self.card(args, source, downloaded, authorize)
+            authorize(record, target)
+            return {"card_status": "stored", "artifact_ref": artifact, "delivery_status": "not_requested"}
         delivery["evidence"] = context["evidence"]
         delivery["evidence_hash"] = context["evidence_hash"]
         notice = None

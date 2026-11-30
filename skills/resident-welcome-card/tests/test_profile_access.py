@@ -142,6 +142,23 @@ class ProfileAccessTests(unittest.TestCase):
         self.assertEqual(self.provider.sent_items, ["模拟申请通知", PNG, "模拟原欢迎语"])
         self.assertEqual(self.provider.uploads, 1)
 
+    def test_manual_archive_requires_the_current_subject_and_honors_no_send(self):
+        send = self.manual_operators("operations")
+        for unrelated in (None, "会议结束了", "请归档recDifferent的欢迎卡"):
+            self.ledger.message = unrelated
+            self.assertFalse(self.call("silaoshi")["ok"])
+        self.assertEqual(self.provider.uploads, 0)
+        self.ledger.message = "请给recExampleABC做一张欢迎卡，不要发群"
+        first = self.call("silaoshi", data=send)["result"]
+        self.assertEqual(first["delivery_status"], "not_requested")
+        for instruction in ("请只制作recExampleABC的欢迎卡", "请归档recExampleABC的欢迎卡"):
+            self.ledger.message = instruction
+            self.assertEqual(self.call("anan", data=send)["result"], first)
+        self.ledger.message = "请给recExampleABC做一张欢迎卡"
+        self.assertEqual(self.call("anan")["result"], first)
+        self.assertEqual(self.provider.appends, 1)
+        self.assertEqual(self.provider.sends, [])
+
     def test_native_wecom_requires_own_text_from_the_same_current_message(self):
         send = self.manual_operators("operations")
         source = types.SimpleNamespace(platform="wecom", chat_type="dm", chat_id="private",

@@ -95,9 +95,13 @@ def manual_request(text, rule):
     subject = r"([^\s，。？！；,;「」]{1,300}?)"
     card = r"(?:入住)?(?:欢迎卡片|欢迎卡|成员卡片|卡片)"
     if rule == "operations":
-        forms = [(rf"(?:给|为)\s*{subject}\s*(?:制作|做|制)(?:一张|个|张)?{card}", "image"),
-                 (rf"(?:制作|做|制)(?:一张|个|张)?\s*{subject}\s*的{card}", "image"),
-                 (rf"(?:制作|做){card}\s+{subject}", "image")]
+        text, no_send = re.subn(r"\s*[，,]?\s*(?:不要|不用|别|不)(?:发送|发群)\s*$", "", text)
+        text, only = re.subn(r"^(?:只|仅)(?=给|为|制作|做|归档|保存)", "", text)
+        action = "archive" if no_send or only else "image"
+        forms = [(rf"(?:给|为)\s*{subject}\s*(?:制作|做|制)(?:一张|个|张)?{card}", action),
+                 (rf"(?:制作|做|制)(?:一张|个|张)?\s*{subject}\s*的{card}", action),
+                 (rf"(?:制作|做){card}\s+{subject}", action),
+                 (rf"(?:归档|保存)\s*{subject}\s*的{card}", "archive")]
     else:
         forms = [(rf"(?:给我|发我|发一下|发|看一下|看看|要)\s*{subject}\s*的{item}", part)
                  for item, part in ((card, "image"), ("(?:原)?照片", "photo"))]
@@ -141,6 +145,7 @@ class ProfileGrant:
         self.assignment = assignment
         self.authorization = None
         self.manual_delivery = None
+        self.manual_target = None
 
     def __call__(self, application_ref, target=None):
         try:
@@ -176,9 +181,11 @@ class ProfileGrant:
                     continue
                 manual = rule.get("manual_delivery")
                 if manual is not None and (manual not in ("operations", "requested_media")
+                        or len(targets) != 1 or not identifier(targets[0]) or len(targets[0]) > 80
                         or self.context["platform"] not in ("wecom", "qiwe")
                         or (manual == "requested_media" and self.context["chat_type"] != "group")):
                     raise PermissionError("invalid_manual_rule")
+                manual_target = targets[0] if manual else None
                 if scope == "assigned_work":
                     assigned = (self.assignment(owner, application_ref, notice=True) if manual == "operations"
                                 else self.assignment(owner, application_ref))
@@ -192,7 +199,9 @@ class ProfileGrant:
                 if self.authorization is None:
                     self.authorization = authorization
                     self.manual_delivery = manual
-                elif self.authorization != authorization or self.manual_delivery != manual:
+                    self.manual_target = manual_target
+                elif (self.authorization != authorization or self.manual_delivery != manual
+                        or self.manual_target != manual_target):
                     raise PermissionError("application_scope_changed")
                 return self.profile, authorization
         except PermissionError:
