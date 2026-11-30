@@ -228,6 +228,7 @@ def read_history(areas, date, devices, profiles, at=None, database=None):
                 )
                 summary = {
                     "area": labels[0],
+                    "display_area": sensors.display_area(labels[0]),
                     "device": by_id.get(did, {}).get("name", f"历史设备 {n}"),
                     "sync_through": stamp(progress[0]) if progress else None,
                     "coverage": [
@@ -263,6 +264,7 @@ def read_history(areas, date, devices, profiles, at=None, database=None):
                     (
                         {
                             "area": labels[0],
+                            "display_area": sensors.display_area(labels[0]),
                             "device": "该日无已登记设备",
                             "coverage": [],
                             "metrics": {},

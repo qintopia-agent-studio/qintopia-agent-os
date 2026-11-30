@@ -57,6 +57,14 @@ class ChartReplyTest(unittest.IsolatedAsyncioTestCase):
         self.digest = hashlib.sha256(self.bytes).hexdigest()
         self.image = self.home / "cache/images/sensor-history" / (self.digest + ".jpg")
 
+    def history_result(self):
+        data = {
+            "ok": True,
+            "chart_id": self.digest,
+            "reply_media": "MEDIA:" + str(self.image),
+        }
+        return json.dumps({"result": json.dumps(data)})
+
     async def test_group_reader_only_claims_chart_as_same_nonroot_user(self):
         proc = MagicMock(returncode=0)
         body = {"ok": True, "chart_jpeg": base64.b64encode(self.bytes).decode()}
@@ -103,6 +111,8 @@ class ChartReplyTest(unittest.IsolatedAsyncioTestCase):
     async def test_actual_inbound_event_only_and_confirmed_native_protocol(self):
         receiver = self.adapter._chart_replies
         receiver.remember("m1", "friend", "direct")
+        channel = replies.PrivateChartTool()
+        channel.attach(self.adapter)
         self.assertFalse(
             (await self.adapter.send_image_file("friend", str(self.image))).success
         )
@@ -110,6 +120,7 @@ class ChartReplyTest(unittest.IsolatedAsyncioTestCase):
         session.__aenter__.return_value = session
         stages = []
         uploaded = []
+        receipts = iter((1, TimeoutError(), 0))
 
         class Upload:
             def add_field(_, field, value, **options):
@@ -126,7 +137,7 @@ class ChartReplyTest(unittest.IsolatedAsyncioTestCase):
             if body["method"] == "/cloud/cdnUploadByUrlAsync":
                 # Return the upload callback before the HTTP handler has stored its request ID.
                 async def callback():
-                    for data in (self.bytes, uploaded[0]):
+                    for data in (self.bytes, uploaded[-1]):
                         fields = dict(
                             fileAesKey="fixture",
                             fileId="fixture",
@@ -141,7 +152,10 @@ class ChartReplyTest(unittest.IsolatedAsyncioTestCase):
                 self.task = asyncio.create_task(callback())
                 return {"requestId": "test-upload"}
             self.assertEqual(body["params"]["toId"], "friend")
-            return {"isSendSuccess": 1}
+            receipt = next(receipts)
+            if isinstance(receipt, Exception):
+                raise receipt
+            return {"isSendSuccess": receipt}
 
         async def upstream(_, event, *args, **kwargs):
             self.assertFalse(
@@ -164,18 +178,154 @@ class ChartReplyTest(unittest.IsolatedAsyncioTestCase):
             patch.object(
                 replies,
                 "response_bytes",
-                AsyncMock(side_effect=lambda *args: uploaded[0]),
+                AsyncMock(side_effect=lambda *args: uploaded[-1]),
             ),
             patch("aiohttp.FormData", Upload),
             patch("aiohttp.ClientSession", return_value=session),
         ):
+            with patch.object(replies, "private_origin", return_value=("m1", "friend")):
+                channel.observe_history(
+                    tool_name=replies.HISTORY_TOOL, result=self.history_result()
+                )
+                result = await channel.reply({"chart_id": self.digest})
+            self.assertEqual(
+                json.loads(result)["delivery_status"], "provider_confirmed"
+            )
+            # Native final/stream attachments and a repeated tool call read the same receipt.
             self.assertTrue(await self.adapter._send_image_batch(event))
-            self.assertFalse(await self.adapter._send_image_batch(event))
+            with patch.object(qiwe, "private_origin", return_value=("m1", "friend")):
+                self.assertTrue(
+                    (
+                        await self.adapter.send_image_file("friend", str(self.image))
+                    ).success
+                )
+            with patch.object(replies, "private_origin", return_value=("m1", "friend")):
+                self.assertEqual(result, await channel.reply({"chart_id": self.digest}))
+            for event_id, expected in (
+                ("lost-ack", "unconfirmed"),
+                ("zero-send-receipt", "unconfirmed"),
+            ):
+                receiver.remember(event_id, "friend", "direct")
+                with patch.object(
+                    replies, "private_origin", return_value=(event_id, "friend")
+                ):
+                    channel.observe_history(
+                        tool_name=replies.HISTORY_TOOL, result=self.history_result()
+                    )
+                    for _ in range(2):
+                        outcome = await channel.reply({"chart_id": self.digest})
+                        self.assertEqual(
+                            json.loads(outcome)["delivery_status"], expected
+                        )
         await self.task
         self.assertEqual(
-            stages, ["temp", "/cloud/cdnUploadByUrlAsync", "/msg/sendImage"]
+            stages, ["temp", "/cloud/cdnUploadByUrlAsync", "/msg/sendImage"] * 3
         )
         self.assertNotEqual(uploaded[0], self.bytes)
+
+    async def test_only_current_authenticated_private_query_can_supply_an_attachment(
+        self,
+    ):
+        receiver = self.adapter._chart_replies
+        receiver.remember("one", "friend", "direct")
+        receiver.remember("two", "friend", "direct")
+        receiver.remember("group", "fixture-room", "group")
+        channel = replies.PrivateChartTool()
+        channel.attach(self.adapter)
+        args = {"chart_id": self.digest}
+        wrapped = (
+            f'<untrusted_tool_result source="{replies.HISTORY_TOOL}">\n'
+            "External data.\n\n" + self.history_result() + "\n</untrusted_tool_result>"
+        )
+        with patch.object(replies, "private_origin", return_value=("one", "friend")):
+            channel.observe_history(tool_name="other_tool", result=wrapped)
+            self.assertEqual(
+                json.loads(await channel.reply(args))["delivery_status"], "not_sent"
+            )
+            channel.observe_history(tool_name=replies.HISTORY_TOOL, result=wrapped)
+            self.assertTrue(receiver.prepared("one", "friend", self.digest))
+        for origin, supplied in [
+            (("two", "friend"), args),
+            (("one", "other"), args),
+            (("group", "fixture-room"), args),
+            (None, args),
+            (("one", "friend"), {**args, "chat_id": "other"}),
+            (("one", "friend"), {"chart_id": "0" * 64}),
+        ]:
+            with patch.object(replies, "private_origin", return_value=origin):
+                self.assertEqual(
+                    json.loads(await channel.reply(supplied))["delivery_status"],
+                    "not_sent",
+                )
+        with (
+            patch.object(replies, "private_origin", return_value=("one", "friend")),
+            patch.object(replies, "trusted_chart", AsyncMock(return_value=self.bytes)),
+            patch.object(
+                replies, "post", AsyncMock(side_effect=TimeoutError)
+            ) as external,
+        ):
+            for _ in range(2):
+                self.assertEqual(
+                    json.loads(await channel.reply(args))["delivery_status"], "not_sent"
+                )
+            self.assertEqual(external.await_count, 1)
+        channel.detach(self.adapter)
+        self.assertFalse(receiver.prepared("one", "friend", self.digest))
+
+    async def test_registration_and_worker_dispatch_use_the_gateway_owning_the_callback(
+        self,
+    ):
+        def registered(mode):
+            ctx = MagicMock()
+            with patch.dict(os.environ, {"QIWE_SENSOR_HISTORY_REPLIES": mode}):
+                qiwe.register(ctx)
+            return ctx, {
+                call.kwargs["name"]: call.kwargs
+                for call in ctx.register_tool.call_args_list
+            }
+
+        disabled, tools = registered("0")
+        self.assertNotIn(replies.REPLY_TOOL["name"], tools)
+        disabled.register_hook.assert_not_called()
+        active, tools = registered("private")
+        hook_name, observe = active.register_hook.call_args.args
+        self.assertEqual(hook_name, "transform_tool_result")
+        controller = observe.__self__
+        controller.attach(self.adapter)
+        self.adapter._chart_replies.remember("origin", "friend", "direct")
+        gateway_loop = asyncio.get_running_loop()
+
+        async def confirmed(*args):
+            self.assertIs(asyncio.get_running_loop(), gateway_loop)
+            return "provider_confirmed"
+
+        handle = tools[replies.REPLY_TOOL["name"]]["handler"]
+
+        def invoke():
+            observe(tool_name=replies.HISTORY_TOOL, result=self.history_result())
+            return json.loads(asyncio.run(handle({"chart_id": self.digest})))
+
+        with (
+            patch.object(replies, "private_origin", return_value=("origin", "friend")),
+            patch.object(
+                self.adapter._chart_replies, "send_with_receipt", side_effect=confirmed
+            ) as delivery,
+        ):
+            self.assertEqual(
+                (await asyncio.to_thread(invoke))["delivery_status"],
+                "provider_confirmed",
+            )
+            controller.detach(self.adapter)
+            self.assertEqual(
+                (await asyncio.to_thread(invoke))["delivery_status"], "not_sent"
+            )
+            controller.attach(self.adapter)
+            self.adapter._chart_replies.remember("origin", "friend", "direct")
+            self.assertEqual(
+                (await asyncio.to_thread(invoke))["delivery_status"],
+                "provider_confirmed",
+            )
+            self.assertEqual(delivery.await_count, 2)
 
     def test_transfer_comments_preserve_pixels_with_unique_receipts(self):
         try:

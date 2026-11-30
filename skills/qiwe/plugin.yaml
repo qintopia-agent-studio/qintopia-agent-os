@@ -18,6 +18,7 @@ provides_tools:
   - qiwe_send_location_card
   - qiwe_send_direct_message
   - qiwe_send_rich_message
+  - qiwe_reply_sensor_history_chart
   - qiwe_revoke_message
   - qiwe_voice_to_text
   - qiwe_handoff_to_human

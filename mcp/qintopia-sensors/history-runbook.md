@@ -88,6 +88,15 @@ systemctl start qintopia-sensor-history.service
 
 ### 原会话交付
 
+历史结果的 `area` 保留登记名，`display_area`
+是回复与图标题使用的正式名称。“3楼活动区”“晴窗”和“三楼晴窗山房”查同一测点。历史记录、缺口和采集断点继续按原登记读取。
+
+二花的私聊分两步完成。只读 MCP 先生成曲线。提问者要求回图时，二花将本轮的 `chart_id`
+交给 QiWe 的
+`qiwe_reply_sensor_history_chart`。原网关领取对应图片并回到发起查询的私聊。投递工具只接受已在本轮查到的图片编号。进入最终发送前失败，返回未发送。一旦发起最终请求，仅在 QiWe 返回
+`code=0` 且 `isSendSuccess=1`
+时确认。其他响应和超时均为送达未确认，保留原记录，禁止自动重发。
+
 四老师的 Hermes 企微支持原生
 `send_image_file`。二花的插件使用同一网关的图片分派；发图前再次按内容摘要从只读 socket 领取刚生成的 JPEG（缓存 30 分钟）。沿用 QiWe 的临时文件、受限主机字节回读、异步 CDN 上传和认证回调，最终只用实际入站事件的会话。每次投递在本机状态目录先记名额，再核对平台确认。超时或回执不明保留名额。参考
 [QiWe 媒体协议](../../skills/qiwe/docs/architecture.md)。
