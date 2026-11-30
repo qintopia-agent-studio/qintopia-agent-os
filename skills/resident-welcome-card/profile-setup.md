@@ -12,10 +12,10 @@ python3 -B skills/resident-welcome-card/welcome_host.py --config /etc/qintopia/w
 ```
 
 包内的 [systemd 服务模板](systemd/qintopia-welcome-card.service) 使用专用账户
-`qintopia-welcome-card` 及连接组 `qintopia-welcome-card-clients`。管理员在
-`/opt/qintopia/welcome-card/release`
-只读挂载校验过的固定版本，确认服务账户可读取该目录。模板屏蔽宿主
-`/home`；来自该目录的发布包应绑定挂载到上述位置。服务解释器须配有 Pillow 和中文字体。
+`qintopia-welcome-card` 及连接组
+`qintopia-welcome-card-clients`。首批安装通过 Runner 的签名动作将已经核验的后台程序和 Sidecar 保存为固定快照，由 systemd 私有只读挂载至
+`/opt/qintopia/welcome-card/release`。宿主管理员核对该挂载点已存在或可由 systemd 创建。模板屏蔽宿主
+`/home`。服务解释器须配有 Pillow 和中文字体。渠道程序及飞书机器人配置也须能由服务账户从它自己的文件系统视图读取。[首批安装步骤](first-cohort.md)
 
 配置 `socket` 为 `/run/qintopia-welcome-card/service.sock`，`spool_dir` 为
 `/var/lib/qintopia-welcome-card/spool`。将获准网关的进程加入连接组。服务管理器在停启时清理并重建运行目录，持久工作目录保留尚待核对的 PNG。

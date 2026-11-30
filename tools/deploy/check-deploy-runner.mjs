@@ -137,6 +137,7 @@ const requiredFiles = [
   "tools/deploy/test-production-hermes-cron-apply-runner.mjs",
   "tools/deploy/test-production-legacy-cron-retirement-runner.mjs",
   "tools/deploy/test-production-runtime-one-shot-runner.mjs",
+  "tools/deploy/test_welcome_card_lifecycle.py",
   "tools/deploy/test-space-automation-runtime-production.mjs",
   "runtime/nginx/tests/test-qiwe-webhook-ingress-activation.mjs",
   "tools/deploy/test-xiaoman-creative-profile-candidates-production-apply.mjs",
@@ -882,6 +883,8 @@ if (exists("deploy/runner/deploy-request.schema.json")) {
       "space-automation-runtime-rollback",
       "approved-production-space-automation-runtime-rollback",
     ],
+    ["welcome-card-install", "approved-production-welcome-card-install"],
+    ["welcome-card-rollback", "approved-production-welcome-card-rollback"],
   ]) {
     if (
       !validateRequest({
@@ -890,7 +893,7 @@ if (exists("deploy/runner/deploy-request.schema.json")) {
       })
     ) {
       addError(
-        `deploy request schema must accept fixed Qiwe webhook ingress target ${target} ${JSON.stringify(
+        `deploy request schema must accept fixed one-shot target ${target} ${JSON.stringify(
           validateRequest.errors
         )}`
       );
@@ -990,6 +993,29 @@ if (exists("deploy/runner/deploy-request.schema.json")) {
         approval: "approved-production-qiwe-webhook-ingress-rollback",
       },
     },
+    ...[
+      {
+        targets: ["welcome-card-install"],
+        approval: "approved-production-welcome-card-rollback",
+      },
+      {
+        targets: ["welcome-card-rollback"],
+        approval: "approved-production-welcome-card-install",
+      },
+      {
+        targets: ["welcome-card-install"],
+        approval: "approved-production-welcome-card-install",
+        backfill_date: "2026-08-10",
+      },
+      {
+        targets: ["welcome-card-rollback"],
+        approval: "approved-production-welcome-card-rollback",
+        payload_sha256: "1".repeat(64),
+      },
+    ].map((runtime_one_shot) => ({
+      ...productionRuntimeOneShotRequest,
+      runtime_one_shot,
+    })),
     {
       ...productionRuntimeOneShotRequest,
       runtime_one_shot: {
@@ -2058,6 +2084,8 @@ if (exists(".github/workflows/run-production-runtime-one-shot.yml")) {
     "qiwe-webhook-ingress-apply",
     "qiwe-webhook-ingress-rollback",
     "space-automation-runtime-rollback",
+    "welcome-card-install",
+    "welcome-card-rollback",
   ]) {
     if (!targetOptions.includes(expectedTarget)) {
       addError(
@@ -2114,7 +2142,7 @@ if (exists(".github/workflows/run-production-runtime-one-shot.yml")) {
     "require_allowed_value()",
     "release_sha must be a lowercase 40-character git SHA.",
     "git merge-base --is-ancestor",
-    "xiaoman-daily-case-report-auto-publish-backfill,xiaoman-daily-case-report-approval-repair,xiaoman-daily-case-report-read-through-repair,xiaoman-daily-case-report-chat-id-repair,xiaoman-daily-case-report-target-group-id-repair,xiaoman-daily-case-report-storage-backend-repair,xiaoman-creative-profile-candidates-apply,erhua-morning-brief,hermes-cron-snapshot-install,qiwe-image-send-intro-text-enable,qiwe-webhook-ingress-apply,qiwe-webhook-ingress-rollback,space-automation-runtime-rollback",
+    "xiaoman-daily-case-report-auto-publish-backfill,xiaoman-daily-case-report-approval-repair,xiaoman-daily-case-report-read-through-repair,xiaoman-daily-case-report-chat-id-repair,xiaoman-daily-case-report-target-group-id-repair,xiaoman-daily-case-report-storage-backend-repair,xiaoman-creative-profile-candidates-apply,erhua-morning-brief,hermes-cron-snapshot-install,qiwe-image-send-intro-text-enable,qiwe-webhook-ingress-apply,qiwe-webhook-ingress-rollback,space-automation-runtime-rollback,welcome-card-install,welcome-card-rollback",
     "approved-production-xiaoman-daily-case-report-auto-publish-backfill",
     "approved-production-xiaoman-daily-case-report-config-v1",
     "approved-production-xiaoman-creative-profile-candidates",
@@ -2266,6 +2294,8 @@ for (const fragment of [
   "approved-production-qiwe-webhook-ingress-rollback",
   "approved-production-space-automation-runtime",
   "approved-production-space-automation-runtime-rollback",
+  "approved-production-welcome-card-install",
+  "approved-production-welcome-card-rollback",
   "activate-erhua-morning-brief-production.sh",
   "erhua-morning-brief-one-shot-production.sh",
   "retire-erhua-legacy-cron-production.sh",
@@ -3849,6 +3879,9 @@ try {
     }
   );
   execFileSync("node", ["tools/deploy/test-production-runtime-one-shot-runner.mjs"], {
+    cwd: repoRoot,
+  });
+  execFileSync("python3", ["-I", "-B", "tools/deploy/test_welcome_card_lifecycle.py"], {
     cwd: repoRoot,
   });
   execFileSync(

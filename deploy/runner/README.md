@@ -431,6 +431,14 @@ Important fields:
   `nginx -t`, reload, authenticated positive/negative smokes, and automatic restore. The
   runner records sanitized evidence only and never accepts callback paths, tokens, nginx
   paths, provider commands, or service names from the request.
+- `welcome-card-install` and `welcome-card-rollback` use that same exclusive scope.
+  Select one target, supply `approved-production-welcome-card-install` or
+  `approved-production-welcome-card-rollback` respectively, and bind it to the current
+  release. Leave the date and payload digest empty. The system-services target routes
+  the request to the backend action. The action manages `qintopia-welcome-card.service`.
+  Gateway administrators stage the plugins, credentials and configuration for their own
+  profiles. Gateway restarts, business grants and intake cutover follow the
+  [first-cohort runbook](../../skills/resident-welcome-card/first-cohort.md).
 - `restart_targets`: fixed restart groups. The runner must not accept arbitrary service
   names.
 - `dry_run`: validate and assemble without switching `current` or restarting services.

@@ -1,5 +1,7 @@
 # Reports
 
+- [2026-11-30 欢迎卡片制作后台的发布版本核验](2026-11-30-welcome-card-runner-validation.md)
+
 - [2026-11-29 历史欢迎卡飞书附件回填](2026-11-29-resident-welcome-card-backfill.md)
 
 - [2026-11-29 温湿度历史、逐点对账与渠道验收](2026-11-29-sensor-history-acceptance.md)

@@ -8,8 +8,8 @@ import process from "node:process";
 import { spawnSync } from "node:child_process";
 
 const repoRoot = process.cwd();
-const tmpRoot = fs.mkdtempSync(
-  path.join(os.tmpdir(), "qintopia-production-runtime-one-shot-test-")
+const tmpRoot = fs.realpathSync(
+  fs.mkdtempSync(path.join(os.tmpdir(), "qintopia-production-runtime-one-shot-test-"))
 );
 
 const signingKey = "test-signing-key";
@@ -100,6 +100,52 @@ try {
   const releaseDir = path.join(releaseRoot, sha);
   const scriptsDir = path.join(releaseDir, "deploy/sidecar/scripts");
   const oneShotLog = path.join(tmpRoot, "runtime-one-shot.log");
+  const welcomeScript = path.join(
+    releaseDir,
+    "deploy/runner/welcome-card-lifecycle.py"
+  );
+  fs.mkdirSync(path.dirname(welcomeScript), { recursive: true });
+  fs.writeFileSync(
+    welcomeScript,
+    `import os
+import sys
+
+assert sys.flags.isolated and sys.dont_write_bytecode
+assert "DEPLOY_REQUEST_SIGNING_KEY" not in os.environ
+assert __file__ == sys.argv[0] == ${JSON.stringify(welcomeScript)}
+action, sha = sys.argv[1:]
+assert action in ("install", "rollback") and sha == ${JSON.stringify(sha)}
+with open(${JSON.stringify(oneShotLog)}, "a") as log:
+    print("welcome-card-" + action, file=log)
+print("must-not-leak")
+`
+  );
+  fs.chmodSync(welcomeScript, 0o644);
+  const bundleManifestPath = path.join(
+    releaseDir,
+    "deploy-bundle/artifact-manifest.json"
+  );
+  const welcomeEntry = {
+    path: "payload/deploy/runner/welcome-card-lifecycle.py",
+    sha256: crypto
+      .createHash("sha256")
+      .update(fs.readFileSync(welcomeScript))
+      .digest("hex"),
+  };
+  fs.mkdirSync(path.dirname(bundleManifestPath));
+  const writeBundleManifest = (files) => {
+    fs.writeFileSync(
+      bundleManifestPath,
+      JSON.stringify({
+        schema_version: 1,
+        artifact_name: "qintopia-agent-os-deploy-bundle",
+        commit_sha: sha,
+        files,
+      })
+    );
+    fs.chmodSync(bundleManifestPath, 0o444);
+  };
+  writeBundleManifest([welcomeEntry]);
   fs.mkdirSync(scriptsDir, { recursive: true });
   fs.mkdirSync(path.join(stateDir, "results"), { recursive: true });
   fs.writeFileSync(
@@ -986,6 +1032,100 @@ exit 72
   ) {
     throw new Error(
       `runtime one-shot payload hash rejection was not explicit\n${invalidCreativeProfileRequest.stderr}`
+    );
+  }
+
+  for (const [action, suffix] of [
+    ["install", "12"],
+    ["rollback", "13"],
+  ]) {
+    const requestId = `deploy-20260810T0000${suffix}Z-abcdef123456`;
+    const target = `welcome-card-${action}`;
+    const outcome = runRequest(requestId, {
+      targets: [target],
+      approval: `approved-production-${target}`,
+    });
+    if (outcome.status !== 0)
+      throw new Error(`welcome card ${action} failed: ${outcome.stderr}`);
+    const evidence = JSON.parse(
+      fs.readFileSync(path.join(stateDir, "results", `${requestId}.json`), "utf8")
+    );
+    const check = evidence.checks.find(
+      (entry) => entry.name === "production-runtime-one-shot"
+    );
+    const result = JSON.parse(check.detail).targets[0];
+    if (
+      result.target !== target ||
+      result.status !== "passed" ||
+      result.detail !== `welcome_card_${action}=completed` ||
+      JSON.stringify(evidence).includes("must-not-leak")
+    ) {
+      throw new Error(`Unexpected welcome card ${action} evidence`);
+    }
+  }
+
+  const welcomeInstall = {
+    targets: ["welcome-card-install"],
+    approval: "approved-production-welcome-card-install",
+  };
+  for (const [index, override] of [
+    { approval: "approved-production-welcome-card-rollback" },
+    { approval: "approved-production-welcome-card" },
+    { extra: "unexpected" },
+    { payload_sha256: sha },
+    { targets: ["welcome-card-install", "welcome-card-rollback"] },
+  ].entries()) {
+    const outcome = runRequest(`deploy-20260810T00002${index}Z-abcdef123456`, {
+      ...welcomeInstall,
+      ...override,
+    });
+    if (outcome.status === 0)
+      throw new Error(`runner accepted invalid welcome card request ${index}`);
+  }
+  const manifestPath = path.join(releaseDir, "manifest.json");
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  fs.writeFileSync(
+    manifestPath,
+    JSON.stringify({ ...manifest, deploy_bundle_sha: "1".repeat(40) })
+  );
+  if (runRequest("deploy-20260810T000025Z-abcdef123456", welcomeInstall).status === 0) {
+    throw new Error(
+      "runner accepted welcome card install for a different release bundle"
+    );
+  }
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+  const expectLoadFailure = (suffix, message) => {
+    const requestId = `deploy-20260810T0000${suffix}Z-abcdef123456`;
+    if (
+      runRequest(requestId, welcomeInstall).status === 0 ||
+      !fs
+        .readFileSync(path.join(stateDir, "results", requestId + ".json"), "utf8")
+        .includes(message)
+    ) {
+      throw new Error(`runner did not reject the welcome card release: ${message}`);
+    }
+  };
+  const integrityFailure = "welcome card release integrity check failed";
+  fs.chmodSync(bundleManifestPath, 0o644);
+  expectLoadFailure("27", integrityFailure);
+  writeBundleManifest([welcomeEntry, welcomeEntry]);
+  expectLoadFailure("28", integrityFailure);
+  fs.chmodSync(bundleManifestPath, 0o644);
+  writeBundleManifest([welcomeEntry]);
+  fs.chmodSync(path.dirname(welcomeScript), 0o775);
+  expectLoadFailure("29", integrityFailure);
+  fs.chmodSync(path.dirname(welcomeScript), 0o755);
+  fs.appendFileSync(welcomeScript, "# Simulated different release contents\n");
+  expectLoadFailure("30", integrityFailure);
+  fs.unlinkSync(welcomeScript);
+  expectLoadFailure("26", "welcome card release files missing");
+  const welcomeCalls = fs
+    .readFileSync(oneShotLog, "utf8")
+    .split("\n")
+    .filter((line) => line.startsWith("welcome-card-"));
+  if (welcomeCalls.join(",") !== "welcome-card-install,welcome-card-rollback") {
+    throw new Error(
+      "welcome card actions did not execute exactly once per valid request"
     );
   }
 
