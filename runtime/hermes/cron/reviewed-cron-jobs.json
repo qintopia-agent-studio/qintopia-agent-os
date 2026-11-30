@@ -88,6 +88,18 @@
       "origin_platform": "wecom",
       "approved_at": "2026-08-23",
       "plan": "docs/plans/active/hermes-cron-migration/task-6-erhua-activity-recruitment.md"
+    },
+    {
+      "profile": "erhua",
+      "name": "二花·舒适区域静默试判",
+      "schedule_expr": "3,18,33,48 * * * *",
+      "script": "qintopia_erhua_comfort_reminder.sh",
+      "no_agent": true,
+      "installation": "optional",
+      "deliver": "local",
+      "origin_platform": null,
+      "approved_at": "2026-11-30",
+      "plan": "workflows/comfort-reminder/cron-runbook.md"
     }
   ]
 }

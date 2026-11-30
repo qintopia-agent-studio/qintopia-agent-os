@@ -1,0 +1,14 @@
+{
+  "name": "二花·舒适区域静默试判",
+  "schedule": {
+    "kind": "cron",
+    "expr": "3,18,33,48 * * * *",
+    "display": "3,18,33,48 * * * *"
+  },
+  "no_agent": true,
+  "script": "qintopia_erhua_comfort_reminder.sh",
+  "deliver": "local",
+  "origin": null,
+  "enabled": false,
+  "skills": []
+}

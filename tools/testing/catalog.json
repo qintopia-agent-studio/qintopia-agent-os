@@ -2,6 +2,32 @@
   "schema_version": 1,
   "businesses": [
     {
+      "id": "comfort-reminder",
+      "name": "舒适区域静默提醒",
+      "aliases": ["壁炉升温", "晴窗山房"],
+      "scenarios": [
+        {
+          "id": "comfort-reminder/decision-journal",
+          "name": "按批续判、断线去重与现场反馈可见性",
+          "aliases": ["静默试判"],
+          "executor": "unittest",
+          "target": {
+            "path": "workflows/comfort-reminder/tests",
+            "args": ["-v"],
+            "count_strategy": "unittest",
+            "cwd": "workflows/comfort-reminder"
+          },
+          "requires": ["python", "docker", "postgres", "rust"],
+          "timeout_seconds": 120,
+          "required": true,
+          "boundary": {
+            "real": ["本地账本、并发、断点续跑和反馈可见性"],
+            "simulated": ["设备上报和模型判断"]
+          }
+        }
+      ]
+    },
+    {
       "id": "sensor-history",
       "name": "区域温湿度历史",
       "aliases": ["环境历史", "涂鸦历史"],

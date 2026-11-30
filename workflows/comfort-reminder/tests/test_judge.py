@@ -1,0 +1,228 @@
+import json
+import os
+import sys
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import judge
+
+
+def answer(draft):
+    return {"choice": "值得招呼", "reason": "本批有新读数。", "draft": draft}
+
+
+class Validation(unittest.TestCase):
+    def test_unitless_temperature_is_distinct_from_floor_time_and_counts(self):
+        room = {"temperature": 20.6, "area": "三楼晴窗山房"}
+        for text in (
+            "温度刚好是20.6，来坐坐呀。",
+            "的温度计刚刚报了二十点六，可以坐坐。",
+            "现在只有二十，窗边暖起来了。",
+            "这会儿是２０．６，暖起来了。",
+        ):
+            with (
+                self.subTest(text=text),
+                self.assertRaisesRegex(ValueError, "温度数值"),
+            ):
+                judge.validate(room, answer("三楼晴窗山房" + text))
+        for text in (
+            "的温度下午三点还挺合适。",
+            "比一楼暖，下午三点半有空呀。",
+            "的温度不错，这会儿只有两个人。",
+            "这会儿不到十二个人。",
+            "比一楼亮，三点一刻来坐坐呀。",
+        ):
+            draft = "三楼晴窗山房" + text
+            with self.subTest(draft=draft):
+                self.assertEqual(judge.validate(room, answer(draft))["draft"], draft)
+        hot = {**room, "temperature": 32.8}
+        with self.assertRaisesRegex(ValueError, "整屋"):
+            judge.validate(hot, answer("三楼晴窗山房人在屋里的体感现在是32.8度。"))
+        valid = "三楼晴窗山房的探头读到32.8℃，人在屋里觉得挺舒服。"
+        self.assertEqual(judge.validate(hot, answer(valid))["draft"], valid)
+
+    def test_copy_threshold_alias_and_quiet_decisions(self):
+        room = {"temperature": 21.9, "area": "三楼晴窗山房"}
+        draft = judge.validate(room, answer("3楼活动区开始暖起来了。"))
+        self.assertEqual(draft["draft"], "三楼晴窗山房开始暖起来了。")
+        for t in (
+            "二十一点九度",
+            "华氏七十一",
+            "２１．９℃",
+            "70°F",
+            "室温接近二十",
+            "温度才21",
+            "不到二十摄氏度",
+        ):
+            with self.subTest(t=t), self.assertRaises(ValueError):
+                judge.validate(room, answer("三楼晴窗山房" + t + "。"))
+        self.assertEqual(
+            judge.validate(
+                {**room, "temperature": 22}, answer("三楼晴窗山房刚到22℃。")
+            )["choice"],
+            "值得招呼",
+        )
+        for invalid in (
+            {**draft, "choice": "略过"},
+            {**draft, "token": "unexpected"},
+            {**draft, "reason": " "},
+            {**draft, "draft": "楼上挺暖的。"},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                judge.validate(room, invalid)
+
+
+class ModelProtocol(unittest.TestCase):
+    def setUp(self):
+        testcase = self
+        self.requests = []
+        self.response_status = 200
+        self.response_text = json.dumps(
+            answer("三楼活动区暖起来了。"), ensure_ascii=False
+        )
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                testcase.requests.append(
+                    (self.path, self.headers["Authorization"], json.loads(body))
+                )
+                self.send_response(testcase.response_status)
+                if testcase.response_status == 307:
+                    self.send_header("Location", "/redirect-target")
+                self.end_headers()
+                self.wfile.write(
+                    json.dumps(
+                        {
+                            "choices": [
+                                {"message": {"content": testcase.response_text}}
+                            ],
+                        }
+                    ).encode()
+                )
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        ).start()
+        self.addCleanup(server.shutdown)
+        env = patch.dict(
+            os.environ,
+            {
+                "QINTOPIA_PROFILE_ID": "erhua",
+                "QINTOPIA_LLM_BASE_URL": f"http://127.0.0.1:{server.server_port}/v1",
+                "QINTOPIA_LLM_API_KEY": "local-simulation-only",
+                "QINTOPIA_LLM_MODEL": "simulated-erhua",
+            },
+            clear=True,
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        self.candidate = {
+            "area": "三楼晴窗山房",
+            "tick": 1000,
+            "kind": "sun",
+            "temperature": 20.6,
+            "private_id": "omitted",
+        }
+
+    def feedback(self, tick=900, **changes):
+        return {
+            "area": "三楼晴窗山房",
+            "tick": tick,
+            "recorded_at": tick,
+            "kind": "candidate",
+            "fact": "确认",
+            "timing": "正好",
+            "note": "有太阳",
+            **changes,
+        }
+
+    def test_text_only_request_limits_context_to_prior_evidence(self):
+        context = {
+            "feedback": [
+                self.feedback(),
+                self.feedback(recorded_at=1001),
+                self.feedback(area="一楼壁炉区"),
+                self.feedback(tick=1001),
+                self.feedback(fact="未知", timing="未知"),
+            ],
+            "drafts": [
+                {"tick": 1, "area": "三楼晴窗山房", "draft": "早先暖过。"},
+                {"tick": 2, "area": "一楼壁炉区", "draft": "别处。"},
+                {"tick": 1000, "area": "一楼壁炉区", "draft": "同批已拟过。"},
+                {"tick": 1000, "area": "三楼晴窗山房", "draft": "未判定。"},
+                {"tick": 1001, "area": "一楼壁炉区", "draft": "未来。"},
+            ],
+        }
+        self.assertEqual(
+            judge.judge(self.candidate, context)["draft"], "三楼晴窗山房暖起来了。"
+        )
+        ((path, auth, body),) = self.requests
+        self.assertEqual(
+            (path, auth, body["model"]),
+            ("/v1/chat/completions", "Bearer local-simulation-only", "simulated-erhua"),
+        )
+        self.assertNotIn("tools", body)
+        inputs = json.loads(body["messages"][1]["content"])
+        self.assertEqual(inputs["feedback"], [self.feedback()])
+        self.assertEqual(inputs["drafts"], context["drafts"][:3])
+        self.assertNotIn("private_id", inputs["candidate"])
+
+    def test_uncertain_cause_and_invalid_response(self):
+        self.response_text = json.dumps(
+            answer("三楼晴窗山房这会儿的阳光正好。"), ensure_ascii=False
+        )
+        with self.assertRaisesRegex(ValueError, "原因"):
+            judge.judge(self.candidate, {"feedback": [self.feedback()]})
+        self.assertEqual(
+            judge.judge(self.candidate, {"feedback": [self.feedback(tick=1000)]})[
+                "choice"
+            ],
+            "值得招呼",
+        )
+        for invalid in (
+            '{"choice":"略过","reason":"a","draft":"","draft":"b"}',
+            "I chose to say hello.",
+            '["略过", "安静", ""]',
+        ):
+            self.response_text = invalid
+            with self.assertRaises(ValueError):
+                judge.judge(self.candidate, {})
+
+    def test_model_failure_leaves_no_substitute_decision_or_redirect(self):
+        with (
+            patch.dict(os.environ, {"QINTOPIA_PROFILE_ID": "silaoshi"}),
+            self.assertRaises(PermissionError),
+        ):
+            judge.judge(self.candidate, {})
+        with (
+            patch.dict(
+                os.environ,
+                {"QINTOPIA_ERHUA_COMFORT_LLM_BASE_URL": "http://example.invalid/v1"},
+            ),
+            self.assertRaisesRegex(ValueError, "HTTPS"),
+        ):
+            judge.judge(self.candidate, {})
+        self.assertEqual(self.requests, [])
+        self.response_status = 307
+        with self.assertRaisesRegex(RuntimeError, "307"):
+            judge.judge(self.candidate, {})
+        self.assertEqual(len(self.requests), 1)
+        with (
+            patch("judge.http.client.HTTPConnection.connect", side_effect=TimeoutError),
+            self.assertRaisesRegex(RuntimeError, "未得到判断"),
+        ):
+            judge.judge(self.candidate, {})
+
+
+if __name__ == "__main__":
+    unittest.main()
