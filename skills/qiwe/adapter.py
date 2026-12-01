@@ -86,7 +86,7 @@ try:
         QiWeImageCallbackBridge,
         classify_async_image_callback,
     )
-    from .sensor_history_reply import ChartReplies, chart_digest, reply_event
+    from .sensor_history_reply import REPLY_TOOL, ChartReplies, PrivateChartTool, chart_digest, private_origin, reply_event
     from .passive_pipeline import PassiveEventPipeline, PassivePipelineConfig
     from .nats_capture import (
         QiWeNatsCaptureConfig,
@@ -119,7 +119,7 @@ except ImportError:  # pragma: no cover - local tests import adapter.py directly
         QiWeImageCallbackBridge,
         classify_async_image_callback,
     )
-    from sensor_history_reply import ChartReplies, chart_digest, reply_event
+    from sensor_history_reply import REPLY_TOOL, ChartReplies, PrivateChartTool, chart_digest, private_origin, reply_event
     from nats_capture import (
         QiWeNatsCaptureConfig,
         QiWeNatsPublisher,
@@ -2012,7 +2012,7 @@ def _hash_id(value: str) -> str:
 
 
 class QiWeAdapter(BasePlatformAdapter):
-    def __init__(self, config, content_parser=None, llm=None):
+    def __init__(self, config, content_parser=None, llm=None, chart_tool=None):
         super().__init__(config=config, platform=Platform("qiwe"))
         self.qiwe = self._load_config(config)
         self._runner = None
@@ -2027,6 +2027,7 @@ class QiWeAdapter(BasePlatformAdapter):
         self._nats_capture = self._build_nats_capture()
         self._image_callback_bridge = self._build_image_callback_bridge(config)
         self._chart_replies = ChartReplies()
+        self._chart_tool = chart_tool
         self._space_agent_completion = SpaceAgentCompletionServer.from_environment(llm)
         self._passive_pipeline = PassiveEventPipeline(
             PassivePipelineConfig(
@@ -2353,11 +2354,15 @@ class QiWeAdapter(BasePlatformAdapter):
             return False
 
         self._mark_connected()
+        if self._chart_tool:
+            self._chart_tool.attach(self)
         self._reminder_worker.start()
         logger.info("[qiwe] listening on %s:%s%s", self.qiwe.webhook_host, self.qiwe.webhook_port, self.qiwe.webhook_path)
         return True
 
     async def disconnect(self) -> None:
+        if self._chart_tool:
+            self._chart_tool.detach(self)
         await self._reminder_worker.stop()
         await self._space_agent_completion.stop()
         if self._runner:
@@ -2445,14 +2450,18 @@ class QiWeAdapter(BasePlatformAdapter):
             return await super().send_image_file(chat_id, image_path, caption=caption,
                                                  reply_to=reply_to, metadata=metadata, **kwargs)
         origin = reply_event.get()
-        if not origin or origin[0] is not self or origin[2] != chat_id:
-            return SendResult(success=False, error="历史图需要从提问的原会话回复。")
-        try:
-            await self._chart_replies.deliver(self, origin[1], chat_id, digest)
-        except Exception as exc:
-            logger.warning("[qiwe] sensor chart delivery unconfirmed class=%s", type(exc).__name__)
-            return SendResult(success=False, error="历史图的企微送达尚未确认。")
-        return SendResult(success=True)
+        if origin and origin[0] is self and origin[2] == chat_id:
+            event = origin[1]
+        else:
+            # Hermes' post-stream image path bypasses _send_image_batch.
+            source = private_origin()
+            if not source or source[1] != chat_id or not self._chart_replies.prepared(*source, digest):
+                return SendResult(success=False, error="历史图需要从提问的原会话回复。")
+            event = source[0]
+        status = await self._chart_replies.send_with_receipt(self, event, chat_id, digest)
+        return SendResult(success=status == "provider_confirmed",
+                          error=None if status == "provider_confirmed" else "历史图的企微送达尚未确认。",
+                          raw_response={"delivery_status": status})
 
     async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:
         return {"name": str(chat_id), "type": "chat", "chat_id": str(chat_id)}
@@ -5073,6 +5082,7 @@ async def _handle_qiwe_request_direct_contact(args: Dict[str, Any], **kwargs: An
 
 
 def register(ctx) -> None:
+    chart_tool = PrivateChartTool() if ChartReplies.enabled() else None
     (
         handle_space_change_prepare,
         handle_space_change_confirm,
@@ -5085,6 +5095,7 @@ def register(ctx) -> None:
             cfg,
             content_parser=parser_from_context(ctx),
             llm=getattr(ctx, "llm", None),
+            chart_tool=chart_tool,
         ),
         check_fn=check_requirements,
         validate_config=validate_config,
@@ -5135,6 +5146,17 @@ def register(ctx) -> None:
         description=SPACE_CHANGE_STATUS_SCHEMA["description"],
         emoji="🔎",
     )
+    if chart_tool:
+        ctx.register_hook("transform_tool_result", chart_tool.observe_history)
+        ctx.register_tool(
+            name=REPLY_TOOL["name"],
+            toolset="qiwe",
+            schema=REPLY_TOOL,
+            handler=chart_tool.reply,
+            check_fn=check_tool_available,
+            is_async=True,
+            description=REPLY_TOOL["description"],
+        )
     ctx.register_tool(
         name="qiwe_send_location_card",
         toolset="qiwe",

@@ -60,7 +60,8 @@ def read_environment_history(areas: list[str], date: str, at: str | None = None)
         home = Path(os.getenv("HERMES_HOME") or Path.home()/".hermes")
         cache = home/"cache"/"images"/"sensor-history"
         cache.mkdir(parents=True, exist_ok=True, mode=0o700)
-        target = cache/(hashlib.sha256(data).hexdigest()+".jpg")
+        result["chart_id"] = hashlib.sha256(data).hexdigest()
+        target = cache/(result["chart_id"]+".jpg")
         with tempfile.NamedTemporaryFile(dir=cache, delete=False) as f:
             f.write(data)
         os.replace(f.name,target)
