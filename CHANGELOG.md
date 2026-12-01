@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 repository uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) when packages
 become versioned.
 
+## [0.3.14](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.13...v0.3.14) (2026-12-01)
+
+
+### Features
+
+* **resident-arrival:** 支持二花排房预告与原卡补发 ([#768](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/768)) ([698c03d](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/698c03d70a651157797744153860a5150ddfea28))
+* **welcome:** 为四老师和岸岸分别配置单条办理范围 ([#764](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/764)) ([ab504ac](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/ab504ac38b3226f2750ffc9a548fcf4d30979df9))
+
+
+### Bug Fixes
+
+* 修正二花历史曲线的临时上传入口 ([#766](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/766)) ([9764473](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/97644737e5f03a2453d48e4d4620bcf6a888af8d))
+* 兼容涂鸦空窗和 Hermes 原生静默任务格式 ([#763](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/763)) ([5323296](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/53232968fdd2805d3d04839b02cc3bbbbf61214d))
+* 核实二花私聊回图回执并统一三楼曲线名称 ([#767](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/767)) ([0f99e5a](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/0f99e5a8dff9fc9c0cfafb2c23a339adcd803631))
+
 ## [0.3.13](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.12...v0.3.13) (2026-11-30)
 
 
