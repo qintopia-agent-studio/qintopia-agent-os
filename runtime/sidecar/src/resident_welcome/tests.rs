@@ -535,6 +535,15 @@ fn pms_projection_hash_and_business_day_converge_without_false_version_conflict(
     )?;
     let snapshot = projection::normalize(&accepted)?;
     assert!(snapshot.current_arrangement && snapshot.state == state::StayState::InHouse);
+    assert_eq!(
+        snapshot.arrival_date,
+        chrono::NaiveDate::from_ymd_opt(2026, 9, 8)
+    );
+    let mut legacy = serde_json::to_value(&snapshot)?;
+    legacy.as_object_mut().unwrap().remove("arrival_date");
+    let legacy: state::Snapshot = serde_json::from_value(legacy)?;
+    assert!(legacy.arrival_date.is_none());
+    assert!(serde_json::to_value(legacy)?.get("arrival_date").is_none());
     // Observation and business-day fields are deliberately not in stable hash.
     let mut due = raw.clone();
     due["observed_at"] = json!("2026-09-12T04:00:00Z");
@@ -547,7 +556,12 @@ fn pms_projection_hash_and_business_day_converge_without_false_version_conflict(
         "fixture-property",
         Some("fixture-order"),
     )?;
-    assert!(!projection::normalize(&due)?.current_arrangement);
+    let due = projection::normalize(&due)?;
+    assert!(!due.current_arrangement);
+    assert_eq!(
+        due.arrival_date,
+        chrono::NaiveDate::from_ymd_opt(2026, 9, 8)
+    );
     let mut extra = raw.clone();
     extra["ignored_extension"] = json!("discarded");
     assert!(
@@ -662,6 +676,7 @@ async fn resident_welcome_postgres_identity_inbox_and_delivery_recovery() -> any
         related_revisions: BTreeMap::new(),
         observed_at: Utc::now(),
         business_date: Utc::now().date_naive(),
+        arrival_date: None,
     };
     let cases = store.consume_snapshot(&new_claim, &snapshot).await?;
     assert_eq!(cases.len(), 2);

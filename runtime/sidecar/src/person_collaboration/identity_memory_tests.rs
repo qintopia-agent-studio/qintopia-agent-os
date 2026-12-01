@@ -235,6 +235,7 @@ async fn memory_stay_history_return_checkout_reorder_and_unknown() -> Result<()>
         related_revisions: Default::default(),
         observed_at: Utc::now() - Duration::minutes(30),
         business_date: Utc::now().date_naive(),
+        arrival_date: None,
     };
     welcome.apply_snapshot(None, &snapshot).await?;
     let person: Uuid = serde_json::from_value(seed["person_ref"].clone())?;

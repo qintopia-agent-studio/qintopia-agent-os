@@ -1,0 +1,308 @@
+//! Independent arrival forwarding; never creates or mutates a welcome card.
+mod context;
+use super::store::audit;
+
+#[cfg(all(test, feature = "postgres-integration-tests"))]
+pub(super) async fn fixture_request(
+    pool: &sqlx::PgPool,
+    tenant: &str,
+    value: serde_json::Value,
+) -> anyhow::Result<serde_json::Value> {
+    handle(
+        pool,
+        &Scope {
+            tenant: tenant.into(),
+            mode: "synthetic".into(),
+        },
+        &serde_json::from_value(value)?,
+    )
+    .await
+}
+use anyhow::{anyhow, ensure, Result};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sqlx::{postgres::PgPoolOptions, PgPool, Postgres, Row, Transaction};
+use std::io::{self, Read};
+use uuid::Uuid;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    operation: String,
+    profile: String,
+    case_ref: Option<Uuid>,
+    basis_hash: Option<String>,
+    part: Option<String>,
+    content_hash: Option<String>,
+    artifact: Option<Uuid>,
+    attempt: Option<Uuid>,
+    outcome: Option<String>,
+    receipt: Option<String>,
+}
+struct Scope {
+    tenant: String,
+    mode: String,
+}
+fn sha(v: &str) -> bool {
+    v.len() == 64
+        && v.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub async fn run() -> Result<()> {
+    let result = host_request().await;
+    let response = match result {
+        Ok(v) => json!({"ok":true,"result":v}),
+        Err(error) => {
+            let code = error.to_string();
+            let public = match code.as_str() {
+                "disabled"
+                | "invalid_request"
+                | "permission_denied"
+                | "case_or_route_not_ready"
+                | "stay_not_applicable"
+                | "pms_refresh_required"
+                | "arrival_date_required"
+                | "changed_stay_requires_review"
+                | "reservation_required"
+                | "direct_authority_required"
+                | "card_version_ambiguous"
+                | "source_changed"
+                | "part_order_required" => code.as_str(),
+                _ => "ledger_unavailable",
+            };
+            json!({"ok":false,"error":public})
+        }
+    };
+    println!("{response}");
+    Ok(())
+}
+
+async fn host_request() -> Result<Value> {
+    ensure!(
+        std::env::var("QINTOPIA_RESIDENT_ARRIVAL_ENABLE").as_deref() == Ok("1"),
+        "disabled"
+    );
+    let scope = Scope {
+        tenant: std::env::var("QINTOPIA_RESIDENT_ARRIVAL_TENANT")?,
+        mode: std::env::var("QINTOPIA_RESIDENT_ARRIVAL_MODE")?,
+    };
+    ensure!(
+        matches!(scope.mode.as_str(), "synthetic" | "live"),
+        "disabled"
+    );
+    let database = std::env::var("QINTOPIA_RESIDENT_ARRIVAL_DATABASE_URL")?;
+    let pool = if scope.mode == "synthetic" {
+        super::connect_local(&database).await?
+    } else {
+        let url = url::Url::parse(&database)?;
+        ensure!(
+            matches!(url.scheme(), "postgres" | "postgresql")
+                && url.host_str().is_some()
+                && !matches!(url.path(), "" | "/" | "/qintopia_test")
+                && url.fragment().is_none(),
+            "disabled"
+        );
+        PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&database)
+            .await?
+    };
+    let mut bytes = Vec::new();
+    io::stdin().take(8193).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 8192, "invalid_request");
+    super::protocol::parse_unique_bounded(&bytes, 8192)?;
+    let req: Request = serde_json::from_slice(&bytes)?;
+    handle(&pool, &scope, &req).await
+}
+
+async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
+    ensure!(
+        !req.profile.is_empty()
+            && req.profile.len() <= 64
+            && req
+                .profile
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b)),
+        "invalid_request"
+    );
+    let mut tx = pool.begin().await?;
+    if req.operation == "pending" {
+        let rows = pending(&mut tx, scope, &req.profile).await?;
+        tx.commit().await?;
+        return Ok(json!({"cases":rows}));
+    }
+    let case = req.case_ref.ok_or_else(|| anyhow!("invalid_request"))?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(format!("resident-arrival/{case}"))
+        .execute(&mut *tx)
+        .await?;
+    let output = match req.operation.as_str() {
+        "context" => context::current(&mut tx, scope, req).await?,
+        "begin" => begin(&mut tx, scope, req).await?,
+        "finish" => finish(&mut tx, scope, req).await?,
+        _ => return Err(anyhow!("invalid_request")),
+    };
+    tx.commit().await?;
+    Ok(output)
+}
+
+async fn pending(
+    tx: &mut Transaction<'_, Postgres>,
+    scope: &Scope,
+    profile: &str,
+) -> Result<Vec<Uuid>> {
+    sqlx::query("INSERT INTO qintopia_agent_os.resident_arrival_scan_cursors(tenant_key,profile) VALUES($1,$2) ON CONFLICT DO NOTHING")
+        .bind(&scope.tenant).bind(profile).execute(&mut **tx).await?;
+    let mut after:Option<Uuid>=sqlx::query_scalar("SELECT after_case FROM qintopia_agent_os.resident_arrival_scan_cursors WHERE tenant_key=$1 AND profile=$2 FOR UPDATE")
+        .bind(&scope.tenant).bind(profile).fetch_one(&mut **tx).await?;
+    let mut rows = vec![];
+    for _ in 0..2 {
+        rows=sqlx::query_scalar("SELECT DISTINCT c.id FROM qintopia_agent_os.welcome_cases c
+            JOIN qintopia_agent_os.welcome_source_versions v ON v.source_instance=c.source_instance AND v.property_id=c.property_id AND v.aggregate_type='order' AND v.aggregate_id=c.order_id
+            JOIN qintopia_agent_os.welcome_sources s ON s.source_instance=c.source_instance AND s.property_id=c.property_id AND s.enabled AND NOT s.rebuilding AND s.mode=$4
+            JOIN qintopia_agent_os.welcome_targets t ON t.source_instance=c.source_instance AND t.property_id=c.property_id AND t.kind='building' AND t.building_code=v.projection->>'building' AND t.enabled
+            JOIN qintopia_agent_os.resident_arrival_routes r ON r.target_id=t.id AND r.enabled AND r.tenant_key=$1 AND r.profile=$2
+            WHERE ($3::uuid IS NULL OR c.id>$3) AND NOT c.manual_hold AND c.application_id IS NOT NULL
+            AND (SELECT count(*) FROM qintopia_agent_os.resident_arrival_parts p WHERE p.case_id=c.id AND p.status='sent')<2
+            AND NOT EXISTS(SELECT 1 FROM qintopia_agent_os.resident_arrival_parts p WHERE p.case_id=c.id AND p.status IN ('sending','unknown'))
+            AND EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_inbox i WHERE i.source_instance=c.source_instance AND i.property_id=c.property_id AND i.status='completed'
+                AND i.envelope->>'aggregate_type'='order' AND i.envelope->>'aggregate_id'=c.order_id AND i.envelope->>'origin'='live'
+                AND i.envelope->>'event_type' IN ('pms.order.created','pms.stay.arrangement_changed')
+                AND (i.envelope->>'recorded_at')::timestamptz>=r.activated_at AND (i.envelope->>'recorded_at')::timestamptz>=s.admission_after)
+            ORDER BY c.id LIMIT 100")
+            .bind(&scope.tenant).bind(profile).bind(after).bind(&scope.mode).fetch_all(&mut **tx).await?;
+        if !rows.is_empty() || after.is_none() {
+            break;
+        }
+        after = None;
+    }
+    sqlx::query("UPDATE qintopia_agent_os.resident_arrival_scan_cursors SET after_case=$3 WHERE tenant_key=$1 AND profile=$2")
+        .bind(&scope.tenant).bind(profile).bind(rows.last().copied()).execute(&mut **tx).await?;
+    Ok(rows)
+}
+
+async fn begin(tx: &mut Transaction<'_, Postgres>, scope: &Scope, req: &Request) -> Result<Value> {
+    let case = req.case_ref.unwrap();
+    let part = req
+        .part
+        .as_deref()
+        .filter(|p| matches!(*p, "image" | "text"))
+        .ok_or_else(|| anyhow!("invalid_request"))?;
+    let current = context::current(tx, scope, req).await?;
+    let states = &current["parts"];
+    if states[part] == "sent" {
+        return Ok(json!({"status":"sent"}));
+    }
+    if states
+        .as_object()
+        .unwrap()
+        .values()
+        .any(|s| s == "sending" || s == "unknown")
+    {
+        return Ok(json!({"status":"unknown"}));
+    }
+    ensure!(
+        req.basis_hash.as_deref() == current["basis_hash"].as_str(),
+        "source_changed"
+    );
+    let content = req
+        .content_hash
+        .as_deref()
+        .filter(|h| sha(h))
+        .ok_or_else(|| anyhow!("invalid_request"))?;
+    if part == "image" {
+        ensure!(
+            req.artifact.is_some()
+                && json!(req.artifact) == current["card"]["artifact"]
+                && current["card"]["digest"] == content,
+            "source_changed"
+        );
+    } else {
+        ensure!(req.artifact.is_none(), "invalid_request");
+        ensure!(
+            current["card"].is_null() || states["image"] == "sent",
+            "part_order_required"
+        );
+    }
+    let route: Uuid = serde_json::from_value(current["route"].clone())?;
+    let key = format!("resident-arrival/{case}");
+    let work:Uuid=sqlx::query_scalar("INSERT INTO qintopia_agent_os.work_items(work_item_type,status,requester_agent,target_agent,capability_key,brief_summary,dedupe_key,idempotency_key,source_type,payload)
+        VALUES('welcome_delivery','processing',$1,$1,'resident_arrival.forward','排房入住预告',$2,$2,'resident_arrival',$3)
+        ON CONFLICT(idempotency_key) DO UPDATE SET updated_at=now() WHERE qintopia_agent_os.work_items.capability_key='resident_arrival.forward' RETURNING id")
+        .bind(&req.profile).bind(key).bind(json!({"tenant_key":scope.tenant,"case_ref":case})).fetch_one(&mut **tx).await?;
+    sqlx::query("INSERT INTO qintopia_agent_os.resident_arrival_runs(case_id,route_id,work_item_id,destination_basis) VALUES($1,$2,$3,$4)
+        ON CONFLICT(case_id) DO UPDATE SET route_id=EXCLUDED.route_id,destination_basis=EXCLUDED.destination_basis")
+        .bind(case).bind(route).bind(work).bind(&current["destination"]).execute(&mut **tx).await?;
+    let attempt = Uuid::new_v4();
+    sqlx::query("INSERT INTO qintopia_agent_os.resident_arrival_parts(case_id,part,status,content_hash,artifact_id,attempt_id,profile)
+        VALUES($1,$2,'sending',$3,$4,$5,$6) ON CONFLICT(case_id,part) DO UPDATE SET status='sending',content_hash=EXCLUDED.content_hash,
+        artifact_id=EXCLUDED.artifact_id,attempt_id=EXCLUDED.attempt_id,profile=EXCLUDED.profile,receipt_hash=NULL,updated_at=now()
+        WHERE qintopia_agent_os.resident_arrival_parts.status='prepared'")
+        .bind(case).bind(part).bind(content).bind(req.artifact).bind(attempt).bind(&req.profile).execute(&mut **tx).await?;
+    sqlx::query("UPDATE qintopia_agent_os.work_items SET status='processing',target_agent=$2,claimed_by=$3,locked_at=now(),claim_expires_at=now()+interval '5 minutes' WHERE id=$1")
+        .bind(work).bind(&req.profile).bind(attempt.to_string()).execute(&mut **tx).await?;
+    audit(tx,Some(work),"resident_arrival_part_started",None,json!({"part":part,"attempt":attempt,"basis_hash":req.basis_hash,"content_hash":content,"profile":req.profile})).await?;
+    Ok(json!({"status":"started","attempt":attempt}))
+}
+
+async fn finish(tx: &mut Transaction<'_, Postgres>, scope: &Scope, req: &Request) -> Result<Value> {
+    let case = req.case_ref.unwrap();
+    let part = req
+        .part
+        .as_deref()
+        .ok_or_else(|| anyhow!("invalid_request"))?;
+    let outcome = req
+        .outcome
+        .as_deref()
+        .filter(|v| matches!(*v, "sent" | "unknown" | "not_sent"))
+        .ok_or_else(|| anyhow!("invalid_request"))?;
+    let row=sqlx::query("SELECT p.status,p.receipt_hash,r.work_item_id FROM qintopia_agent_os.resident_arrival_parts p
+        JOIN qintopia_agent_os.resident_arrival_runs r ON r.case_id=p.case_id JOIN qintopia_agent_os.work_items w ON w.id=r.work_item_id
+        WHERE p.case_id=$1 AND p.part=$2 AND p.attempt_id=$3 AND p.profile=$4 AND w.payload->>'tenant_key'=$5 FOR UPDATE OF p,r,w")
+        .bind(case).bind(part).bind(req.attempt).bind(&req.profile).bind(&scope.tenant).fetch_optional(&mut **tx).await?
+        .ok_or_else(||anyhow!("permission_denied"))?;
+    if outcome == "sent" {
+        ensure!(req.receipt.as_deref().is_some_and(sha), "invalid_request");
+    }
+    let status = if outcome == "not_sent" {
+        "prepared"
+    } else {
+        outcome
+    };
+    let old: String = row.get("status");
+    if old != "sending" {
+        ensure!(
+            old == status
+                && (status != "sent"
+                    || row.get::<Option<String>, _>("receipt_hash") == req.receipt),
+            "permission_denied"
+        );
+        return Ok(json!({"status":old}));
+    }
+    let updated=sqlx::query("UPDATE qintopia_agent_os.resident_arrival_parts SET status=$4,receipt_hash=$5,updated_at=now() WHERE case_id=$1 AND part=$2 AND attempt_id=$3 AND status='sending'")
+        .bind(case).bind(part).bind(req.attempt).bind(status).bind(if status=="sent" {req.receipt.as_deref()} else {None}).execute(&mut **tx).await?;
+    ensure!(updated.rows_affected() == 1, "permission_denied");
+    let states = context::states(tx, case).await?;
+    let complete = states["text"] == "sent" && states["image"] == "sent";
+    let work: Uuid = row.get("work_item_id");
+    let work_status = if complete {
+        "completed"
+    } else if status == "unknown" {
+        "awaiting_review"
+    } else {
+        "awaiting_publish"
+    };
+    let n=sqlx::query("UPDATE qintopia_agent_os.work_items SET status=$2,claimed_by=NULL,locked_at=NULL,claim_expires_at=NULL,updated_at=now() WHERE id=$1")
+        .bind(work).bind(work_status).execute(&mut **tx).await?;
+    ensure!(n.rows_affected() == 1, "permission_denied");
+    audit(
+        tx,
+        Some(work),
+        "resident_arrival_part_result",
+        None,
+        json!({"part":part,"attempt":req.attempt,"status":status,"receipt_hash":req.receipt}),
+    )
+    .await?;
+    Ok(json!({"status":status}))
+}

@@ -172,6 +172,38 @@ for (const [targets, files] of welcomeCardRoutes) {
   }
 }
 assertFailure("unassigned-welcome-card-runtime", [`${welcomeCard}/new_worker.py`]);
+const residentArrival = "skills/resident-arrival";
+const residentArrivalRoutes = [
+  [["hermes-erhua"], ["__init__.py", "plugin.yaml"]],
+  [["hermes-erhua", "qintopia-system-services"], ["arrival_access.py"]],
+  [["qintopia-system-services"], ["arrival_host.py", "arrival_service.py"]],
+  [
+    [],
+    [
+      "README.md",
+      "SKILL.md",
+      "manifest.yaml",
+      "profile.template.json",
+      "tests/ledger_journey.py",
+      "tests/test_arrival.py",
+    ],
+  ],
+];
+for (const [targets, files] of residentArrivalRoutes) {
+  for (const file of files) {
+    assertSuccess(`resident-arrival ${file}`, [`${residentArrival}/${file}`], targets);
+  }
+}
+assertSuccess(
+  "resident-arrival-combined",
+  residentArrivalRoutes.flatMap(([, files]) =>
+    files.map((file) => `${residentArrival}/${file}`)
+  ),
+  ["hermes-erhua", "qintopia-system-services"]
+);
+assertFailure("unassigned-resident-arrival-runtime", [
+  `${residentArrival}/new_worker.py`,
+]);
 assertSuccess(
   "shared-sensor-skill-consumers",
   ["skills/qintopia-tuya-sensors/manifest.yaml"],

@@ -1,0 +1,16 @@
+{
+  "profiles": {
+    "erhua": {
+      "capability": "resident_arrival.forward",
+      "enabled": false,
+      "worker_enabled": false,
+      "peer_uid": null,
+      "token_sha256": null,
+      "operators": [],
+      "routes": {
+        "一栋": null,
+        "二栋": null
+      }
+    }
+  }
+}

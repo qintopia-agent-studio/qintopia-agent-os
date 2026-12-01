@@ -49,6 +49,9 @@ no_restart_paths:
   - "skills/resident-welcome-card/manifest.yaml"
   - "skills/resident-welcome-card/render_profile.py"
   - "skills/resident-welcome-card/tests/**"
+  - "skills/resident-arrival/manifest.yaml"
+  - "skills/resident-arrival/profile.template.json"
+  - "skills/resident-arrival/tests/**"
   - "agents/xiaoman/agent.yaml"
   - "agents/xiaoman/profile.template.yaml"
   - "agents/xiaoman/profile-bundle/**"
@@ -98,6 +101,9 @@ rules:
       Erhua profile, QiWe consultation, context MCP, weather, and Erhua plugin behavior.
     paths:
       - "agents/erhua/**"
+      - "skills/resident-arrival/__init__.py"
+      - "skills/resident-arrival/plugin.yaml"
+      - "skills/resident-arrival/arrival_access.py"
       - "skills/person-foundation/**"
       - "runtime/hermes/migrate_erhua_livecool_env.py"
       - "runtime/hermes/profile_transaction.py"
@@ -177,6 +183,9 @@ rules:
       Shared sidecar, database, MCP, deploy, QiWe, context, and operations runtime.
     paths:
       - "workflows/resident-welcome/**"
+      - "skills/resident-arrival/arrival_host.py"
+      - "skills/resident-arrival/arrival_service.py"
+      - "skills/resident-arrival/arrival_access.py"
       - "skills/resident-welcome-card/adapters.py"
       - "skills/resident-welcome-card/profile_access.py"
       - "skills/resident-welcome-card/renderer_v10.py"

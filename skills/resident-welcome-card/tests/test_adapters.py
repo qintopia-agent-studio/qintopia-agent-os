@@ -86,6 +86,20 @@ class AdapterTests(unittest.TestCase):
             self.assertIsNone(changed["photo_token"])
             self.assertNotEqual(first["revision"], changed["revision"])
 
+    def test_arrival_material_is_public_only_and_never_downloads_photos(self):
+        fields = self.raw["data"]["record"]["fields"]
+        fields.update({"自我介绍": "喜欢阅读", "内部备注": "private-note", "手机号码": "private-phone",
+                       "兴趣爱好是": {"unavailable": True}})
+        with patch.object(self.store, "_lark", self.invoke), patch.object(self.store, "_field_files", side_effect=AssertionError("no photo read")):
+            value = self.store.arrival_material("recTest")
+            self.assertTrue(value["consent"])
+            self.assertEqual(value["material"]["自我介绍"], "喜欢阅读")
+            self.assertEqual(value["material"]["兴趣爱好是"], "")
+            self.assertNotIn("private-note", repr(value))
+            self.assertNotIn("private-phone", repr(value))
+            fields["模拟同意"] = "撤回"
+            self.assertEqual(self.store.arrival_material("recTest")["material"], {})
+
     def test_cli_wrapper_uses_the_same_authoritative_row(self):
         with patch.object(self.store, "_lark", self.invoke):
             expected = self.store.read("recTest")

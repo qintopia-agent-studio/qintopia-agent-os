@@ -1,4 +1,5 @@
 //! Governed resident welcome. No live entrypoint is installed by this module.
+pub mod arrival;
 pub mod artifact;
 pub mod channels;
 pub mod client;

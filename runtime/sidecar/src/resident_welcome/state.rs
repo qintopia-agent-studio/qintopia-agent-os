@@ -42,6 +42,8 @@ pub struct Snapshot {
     pub related_revisions: std::collections::BTreeMap<String, String>,
     pub observed_at: DateTime<Utc>,
     pub business_date: chrono::NaiveDate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrival_date: Option<chrono::NaiveDate>,
 }
 impl Snapshot {
     fn validate(&self) -> Result<()> {

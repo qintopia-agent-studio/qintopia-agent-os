@@ -1,0 +1,393 @@
+use super::{assign, case, fixture, id, scope, target, Fixture};
+use crate::{
+    person_collaboration::authorize_current,
+    resident_welcome::{
+        arrival::fixture_request,
+        digest,
+        protocol::VerifiedEvent,
+        state::{Snapshot, StayState},
+    },
+};
+use anyhow::{ensure, Result};
+use chrono::{Duration, Utc};
+use serde_json::{json, Value};
+use sqlx::Row;
+use uuid::Uuid;
+
+async fn request(f: &Fixture, n: usize, mut value: Value) -> Result<Value> {
+    value["profile"] = json!("erhua");
+    value["case_ref"] = json!(case(f, n));
+    fixture_request(&f.welcome.pool, &f.tenant, value).await
+}
+async fn context(f: &Fixture, n: usize) -> Result<Value> {
+    request(f, n, json!({"operation":"context"})).await
+}
+
+async fn event(
+    f: &Fixture,
+    n: usize,
+    kind: &str,
+    origin: &str,
+    state: StayState,
+    building: Option<&str>,
+) -> Result<()> {
+    let raw:Value=sqlx::query_scalar("SELECT v.projection FROM qintopia_agent_os.welcome_cases c JOIN qintopia_agent_os.welcome_source_versions v ON v.source_instance=c.source_instance AND v.property_id=c.property_id AND v.aggregate_type='order' AND v.aggregate_id=c.order_id WHERE c.id=$1")
+        .bind(case(f,n)).fetch_one(&f.welcome.pool).await?;
+    let mut snapshot: Snapshot = serde_json::from_value(raw)?;
+    snapshot.revision = (snapshot.revision.parse::<u64>()? + 1).to_string();
+    snapshot.state = state;
+    snapshot.arrival_date = Some(Utc::now().date_naive() + Duration::days(2));
+    snapshot.observed_at = Utc::now();
+    if let Some(building) = building {
+        snapshot.building = building.into();
+    }
+    let envelope = json!({"schema_version":"pms.events.v1","event_id":format!("arrival-{}",Uuid::new_v4()),
+        "source_instance":snapshot.source,"property_id":snapshot.property,"event_type":kind,"aggregate_type":"order",
+        "aggregate_id":snapshot.order,"aggregate_revision":snapshot.revision,"recorded_at":Utc::now(),"effective_at":null,
+        "source_fact_ref":"simulated-allocation","publish_seq":snapshot.revision,"refs":{"order_id":snapshot.order,"stay_id":snapshot.stay},"origin":origin});
+    let verified = VerifiedEvent::from_feed(
+        &serde_json::to_vec(&envelope)?,
+        &snapshot.source,
+        &snapshot.property,
+    )?;
+    let ack = f.welcome.accept(&verified).await?;
+    let claim = f
+        .welcome
+        .claim(&snapshot.source, &snapshot.property, Uuid::new_v4())
+        .await?
+        .unwrap();
+    f.welcome.consume_snapshot(&claim, &snapshot).await?;
+    assert_eq!(
+        f.welcome.accept(&verified).await?.receipt_id,
+        ack.receipt_id
+    );
+    Ok(())
+}
+
+async fn configured(admit: bool) -> Result<Fixture> {
+    let f = fixture().await?;
+    sqlx::query("UPDATE qintopia_agent_os.capabilities SET enabled=true,allowed_callers=ARRAY['erhua'] WHERE capability_key='resident_arrival.forward'")
+        .execute(&f.welcome.pool).await?;
+    for n in 0..2 {
+        let mut tx = f.welcome.pool.begin().await?;
+        let rules = authorize_current(
+            &mut tx,
+            &f.tenant,
+            f.stewards[n],
+            scope(&f, n),
+            "erhua",
+            "community_service",
+            "change_rules",
+        )
+        .await?;
+        sqlx::query("INSERT INTO qintopia_agent_os.resident_arrival_routes(target_id,tenant_key,profile,authority_person,authority_grant,resource_ref,resource_sha256,enabled,activated_at) VALUES($1,$2,'erhua',$3,$4,'synthetic-application-base',$5,true,clock_timestamp()-interval '1 minute')")
+            .bind(target(&f,n)).bind(&f.tenant).bind(f.stewards[n]).bind(rules.grant_id).bind("2".repeat(64)).execute(&mut *tx).await?;
+        sqlx::query("UPDATE qintopia_agent_os.welcome_applications a SET record_ref=$2 FROM qintopia_agent_os.welcome_cases c WHERE c.id=$1 AND a.id=c.application_id")
+            .bind(case(&f,n)).bind(format!("recArrival{n}")).execute(&mut *tx).await?;
+        tx.commit().await?;
+        if admit {
+            event(
+                &f,
+                n,
+                "pms.order.created",
+                "live",
+                StayState::Reserved,
+                None,
+            )
+            .await?;
+        }
+    }
+    Ok(f)
+}
+
+async fn card(f: &Fixture, n: usize, replace: bool) -> Result<Uuid> {
+    use base64ct::{Base64, Encoding};
+    let png = Base64::decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+BhcAAAAAASUVORK5CYII=")
+        .expect("valid simulated PNG");
+    let mut tx = f.welcome.pool.begin().await?;
+    if replace {
+        sqlx::query("UPDATE qintopia_agent_os.welcome_artifact_bindings SET revoked_at=now() WHERE case_id=$1")
+            .bind(case(f,n)).execute(&mut *tx).await?;
+    }
+    let work = crate::resident_welcome::store::create_work(
+        &mut tx,
+        &format!("arrival-card-fixture/{}", Uuid::new_v4()),
+        "welcome_card",
+        "silaoshi",
+        "completed",
+    )
+    .await?;
+    let artifact = Uuid::new_v4();
+    let row=sqlx::query("SELECT c.application_id,c.version,a.revision,a.consent_version FROM qintopia_agent_os.welcome_cases c JOIN qintopia_agent_os.welcome_applications a ON a.id=c.application_id WHERE c.id=$1")
+        .bind(case(f,n)).fetch_one(&mut *tx).await?;
+    let storage = format!(
+        "feishu-base://resident-welcome/{}/{}/{}",
+        row.get::<Uuid, _>("application_id"),
+        artifact,
+        digest(b"simulated-attachment")
+    );
+    sqlx::query("INSERT INTO qintopia_agent_os.artifacts(id,work_item_id,artifact_type,created_by_agent,content_hash,artifact_uri,metadata) VALUES($1,$2,'welcome_card','silaoshi',$3,$4,$5)")
+        .bind(artifact).bind(work).bind(digest(&png)).bind(&storage).bind(json!({"shared_archive_resource":"2".repeat(64)})).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO qintopia_agent_os.welcome_artifact_bindings(artifact_id,case_id,application_id,application_revision,case_version,consent_version,template_version) VALUES($1,$2,$3,$4,$5,$6,'simulated-original-card')")
+        .bind(artifact).bind(case(f,n)).bind(row.get::<Uuid,_>("application_id")).bind(row.get::<i64,_>("revision")).bind(row.get::<i64,_>("version")).bind(row.get::<i64,_>("consent_version")).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO qintopia_agent_os.welcome_upload_intents(artifact_id,status,storage_ref,content_hash) VALUES($1,'registered',$2,$3)")
+        .bind(artifact).bind(storage).bind(digest(&png)).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(artifact)
+}
+async fn start(f: &Fixture, n: usize, part: &str) -> Result<Value> {
+    let current = context(f, n).await?;
+    request(f,n,json!({"operation":"begin","part":part,"basis_hash":current["basis_hash"],
+        "artifact":if part=="image" {current["card"]["artifact"].clone()}else{Value::Null},
+        "content_hash":if part=="image" {current["card"]["digest"].clone()}else{json!(digest("模拟预告".as_bytes()))}})).await
+}
+async fn finish(
+    f: &Fixture,
+    n: usize,
+    part: &str,
+    started: &Value,
+    outcome: &str,
+) -> Result<Value> {
+    request(
+        f,
+        n,
+        json!({"operation":"finish","part":part,"attempt":started["attempt"],"outcome":outcome,
+        "receipt":if outcome=="sent" {json!(digest(b"simulated-receipt"))}else{Value::Null}}),
+    )
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated loopback PostgreSQL"]
+async fn resident_arrival_postgres_receipts_and_races() -> Result<()> {
+    let f = configured(true).await?;
+    let c = context(&f, 0).await?;
+    assert!(c["card"].is_null());
+    assert_eq!(
+        c["arrival_date"],
+        json!((Utc::now().date_naive() + Duration::days(2)).to_string())
+    );
+    assert_ne!(c["target"], context(&f, 1).await?["target"]);
+    let args = json!({"operation":"begin","part":"text","basis_hash":c["basis_hash"],"content_hash":digest(b"text")});
+    let (a, b) = tokio::join!(request(&f, 0, args.clone()), request(&f, 0, args));
+    let (a, b) = (a?, b?);
+    assert_eq!(
+        [&a, &b].iter().filter(|v| v["status"] == "started").count(),
+        1
+    );
+    assert_eq!(
+        [&a, &b].iter().filter(|v| v["status"] == "unknown").count(),
+        1
+    );
+    let started = if a["status"] == "started" { a } else { b };
+    finish(&f, 0, "text", &started, "sent").await?;
+    assert_eq!(start(&f, 0, "text").await?["status"], "sent");
+    card(&f, 0, false).await?;
+    let image = start(&f, 0, "image").await?;
+    assert_eq!(image["status"], "started");
+    finish(&f, 0, "image", &image, "unknown").await?;
+    assert_eq!(start(&f, 0, "image").await?["status"], "unknown");
+    assert!(finish(&f, 0, "image", &image, "not_sent").await.is_err());
+    let locks:i64=sqlx::query_scalar("SELECT count(*) FROM qintopia_agent_os.resident_arrival_runs r JOIN qintopia_agent_os.work_items w ON w.id=r.work_item_id WHERE r.case_id=$1 AND (w.claimed_by IS NOT NULL OR w.locked_at IS NOT NULL OR w.claim_expires_at IS NOT NULL)")
+        .bind(case(&f,0)).fetch_one(&f.welcome.pool).await?;
+    assert_eq!(locks, 0);
+    card(&f, 1, false).await?;
+    assert!(start(&f, 1, "text").await.is_err());
+    let img = start(&f, 1, "image").await?;
+    finish(&f, 1, "image", &img, "sent").await?;
+    let text = start(&f, 1, "text").await?;
+    finish(&f, 1, "text", &text, "sent").await?;
+    card(&f, 1, true).await?;
+    assert_eq!(start(&f, 1, "image").await?["status"], "sent");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated loopback PostgreSQL"]
+async fn resident_arrival_postgres_admission_and_revocation() -> Result<()> {
+    let f = configured(false).await?;
+    assert!(context(&f, 0).await.is_err());
+    event(
+        &f,
+        0,
+        "pms.order.created",
+        "baseline",
+        StayState::Reserved,
+        None,
+    )
+    .await?;
+    assert!(context(&f, 0).await.is_err());
+    event(
+        &f,
+        0,
+        "pms.stay.arrangement_changed",
+        "historical_correction",
+        StayState::Reserved,
+        None,
+    )
+    .await?;
+    assert!(context(&f, 0).await.is_err());
+    event(
+        &f,
+        0,
+        "pms.stay.arrangement_changed",
+        "live",
+        StayState::Reserved,
+        None,
+    )
+    .await?;
+    assert!(context(&f, 0).await.is_ok());
+    sqlx::query("UPDATE qintopia_agent_os.resident_arrival_routes SET activated_at=clock_timestamp()+interval '1 day' WHERE target_id=$1")
+        .bind(target(&f,0)).execute(&f.welcome.pool).await?;
+    assert!(context(&f, 0).await.is_err());
+    sqlx::query("UPDATE qintopia_agent_os.resident_arrival_routes SET activated_at=clock_timestamp()-interval '1 day' WHERE target_id=$1")
+        .bind(target(&f,0)).execute(&f.welcome.pool).await?;
+    let text = start(&f, 0, "text").await?;
+    finish(&f, 0, "text", &text, "sent").await?;
+    event(
+        &f,
+        0,
+        "pms.stay.arrangement_changed",
+        "live",
+        StayState::Reserved,
+        Some("二栋"),
+    )
+    .await?;
+    assert_eq!(
+        context(&f, 0).await.unwrap_err().to_string(),
+        "changed_stay_requires_review"
+    );
+    event(
+        &f,
+        1,
+        "pms.order.created",
+        "live",
+        StayState::Reserved,
+        None,
+    )
+    .await?;
+    card(&f, 1, false).await?;
+    let started = start(&f, 1, "image").await?;
+    sqlx::query("UPDATE qintopia_agent_os.welcome_applications a SET consent_active=false FROM qintopia_agent_os.welcome_cases c WHERE c.id=$1 AND a.id=c.application_id")
+        .bind(case(&f,1)).execute(&f.welcome.pool).await?;
+    assert!(context(&f, 1).await.is_err());
+    // The provider's already-authorized receipt still closes after revocation.
+    finish(&f, 1, "image", &started, "sent").await?;
+    assert!(start(&f, 1, "text").await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated loopback PostgreSQL"]
+async fn resident_arrival_postgres_current_guards() -> Result<()> {
+    let f = configured(true).await?;
+    let original = context(&f, 0).await?;
+    sqlx::query("UPDATE qintopia_agent_os.welcome_source_versions v SET projection=projection-'arrival_date' FROM qintopia_agent_os.welcome_cases c WHERE c.id=$1 AND v.source_instance=c.source_instance AND v.aggregate_id=c.order_id AND v.aggregate_type='order'")
+        .bind(case(&f,0)).execute(&f.welcome.pool).await?;
+    assert_eq!(
+        context(&f, 0).await.unwrap_err().to_string(),
+        "arrival_date_required"
+    );
+    event(
+        &f,
+        0,
+        "pms.stay.arrangement_changed",
+        "live",
+        StayState::Reserved,
+        None,
+    )
+    .await?;
+    let changed=request(&f,0,json!({"operation":"begin","part":"text","basis_hash":original["basis_hash"],"content_hash":digest(b"text")})).await;
+    assert_eq!(changed.unwrap_err().to_string(), "source_changed");
+    let started = start(&f, 0, "text").await?;
+    finish(&f, 0, "text", &started, "not_sent").await?;
+    let retried = start(&f, 0, "text").await?;
+    assert_ne!(started["attempt"], retried["attempt"]);
+    assert!(finish(&f, 0, "text", &started, "sent").await.is_err());
+    finish(&f, 0, "text", &retried, "sent").await?;
+    event(
+        &f,
+        0,
+        "pms.stay.cancelled",
+        "live",
+        StayState::Terminated,
+        None,
+    )
+    .await?;
+    assert!(context(&f, 0).await.is_err());
+    assign(&f.people, &f.owner, f.stewards[0], scope(&f, 1), None).await?;
+    assign(
+        &f.people,
+        &f.owner,
+        f.stewards[1],
+        scope(&f, 1),
+        Some(f.stewards[0]),
+    )
+    .await?;
+    assert!(context(&f, 1).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated loopback PostgreSQL and Python"]
+async fn resident_arrival_postgres_profile_journey() -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let f = configured(true).await?;
+    let configs = json!([context(&f, 0).await?, context(&f, 1).await?]);
+    let directory = tempfile::tempdir()?;
+    let socket = directory.path().join("ledger.sock");
+    let listener = tokio::net::UnixListener::bind(&socket)?;
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../skills/resident-arrival/tests/ledger_journey.py");
+    let path = socket.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("python3")
+            .arg("-B")
+            .arg(script)
+            .arg(path)
+            .arg(configs.to_string())
+            .env_remove("PYTHONPATH")
+            .output()
+    });
+    tokio::pin!(task);
+    let output = loop {
+        tokio::select! {
+            result=&mut task => break result??,
+            accepted=listener.accept()=> {
+                let (stream,_)=accepted?;
+                let (read,mut write)=stream.into_split();
+                let mut reader=BufReader::new(read).take(8193);
+                let mut line=String::new();
+                use tokio::io::AsyncReadExt;
+                reader.read_line(&mut line).await?;
+                ensure!(line.len()<=8192,"fixture_frame_limit");
+                let value:Value=serde_json::from_str(&line)?;
+                let result=if value["fixture"]=="card" {
+                    let n=value["index"].as_u64().unwrap() as usize;
+                    ensure!(n<2,"fixture_index");
+                    card(&f,n,value["replace"]==true).await.map(|v|json!({"artifact":v}))
+                } else {
+                    fixture_request(&f.welcome.pool,&f.tenant,value).await
+                };
+                let reply=match result { Ok(v)=>json!({"ok":true,"result":v}),Err(e)=>json!({"ok":false,"error":e.to_string()}) };
+                write.write_all(format!("{reply}\n").as_bytes()).await?;
+            }
+        }
+    };
+    ensure!(
+        output.status.success(),
+        "Python arrival journey failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        report["sent_parts"],
+        json!(["text", "text", "image", "image"])
+    );
+    assert_eq!(report["profile_lifecycle"], "mount-unmount-remount");
+    let count:i64=sqlx::query_scalar("SELECT count(*) FROM qintopia_agent_os.resident_arrival_parts WHERE case_id=ANY($1) AND status='sent'")
+        .bind(vec![case(&f,0),case(&f,1)]).fetch_one(&f.welcome.pool).await?;
+    assert_eq!(count, 4);
+    assert_ne!(id(&report["targets"][0]), id(&report["targets"][1]));
+    Ok(())
+}

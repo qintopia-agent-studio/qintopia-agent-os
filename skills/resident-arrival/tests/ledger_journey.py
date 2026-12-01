@@ -1,0 +1,177 @@
+"""Driven by the Rust PostgreSQL test; only the Feishu/channel boundaries are simulated."""
+import base64
+from contextvars import ContextVar
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+import tempfile
+import threading
+import types
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from arrival_access import ArrivalError, request_host
+from arrival_host import ArrivalHost, Server
+from arrival_service import ArrivalService
+
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+BhcAAAAAASUVORK5CYII=")
+
+
+class DatabaseLedger:
+    def __init__(self, socket_path):
+        self.path = socket_path
+
+    def step(self, operation=None, **value):
+        if operation:
+            value["operation"] = operation
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(20)
+            sock.connect(self.path)
+            sock.sendall(json.dumps(value).encode() + b"\n")
+            with sock.makefile("rb") as stream:
+                reply = json.loads(stream.readline(65537))
+        if not reply["ok"]:
+            raise ArrivalError(reply["error"])
+        return reply["result"]
+
+
+class Provider:
+    def __init__(self, contexts):
+        self.contexts = {item["record"]: item for item in contexts}
+
+    def arrival_material(self, record):
+        item = self.contexts[record]
+        return {"consent": True, "field_hash": item["field_hash"], "resource_sha256": item["resource_sha256"],
+                "material": {"花名": "模拟小禾", "自我介绍": "喜欢散步，期待认识朋友。", "手机号码": "13800138000"}}
+
+    def reconcile(self, record, digest, output, token_hash):
+        assert record in self.contexts
+        assert digest == hashlib.sha256(PNG).hexdigest()
+        assert token_hash == hashlib.sha256(b"simulated-attachment").hexdigest()
+        output.write_bytes(PNG)
+        return "simulated-attachment"
+
+    def render(self, *_):
+        raise AssertionError("forwarding must not render")
+
+    def source_photo(self, *_):
+        raise AssertionError("forwarding must not publish photos")
+
+
+class Sender:
+    def __init__(self, contexts):
+        self.routes = {item["target"]: (item["namespace"], item["conversation"]) for item in contexts}
+        self.calls = []
+
+    def target_binding(self, target, profile):
+        return self.routes.get(target) if profile == "erhua" else None
+
+    def manual_route(self, _):
+        return None
+
+    def __call__(self, target, part, content, attempt):
+        assert target in self.routes
+        value = content if part == "text" else content.read_bytes()
+        if part == "text":
+            assert "预计于" in value and "13800138000" not in value and "已入住" not in value
+        else:
+            assert value == PNG
+        self.calls.append((target, part, attempt))
+        return "simulated-provider-receipt-" + attempt
+
+
+def main():
+    contexts = json.loads(sys.argv[2])
+    ledger = DatabaseLedger(sys.argv[1])
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        sender = Sender(contexts)
+        grants = root / "grants.json"
+        token = "c" * 64
+        credentials = root / "credential"
+        credentials.write_text(token)
+        credentials.chmod(0o600)
+        turn = {"platform": "qiwe", "chat_type": "group", "chat_id": contexts[0]["conversation"],
+                "sender_id": "simulated-steward", "message_id": "simulated-arrival-request"}
+        config = {"profiles": {"erhua": {"capability": "resident_arrival.forward", "enabled": True, "worker_enabled": True,
+                    "peer_uid": os.geteuid(), "token_sha256": hashlib.sha256(token.encode()).hexdigest(),
+                    "operators": [turn], "routes": {c["building"]: c["target"] for c in contexts}}}}
+
+        def save():
+            grants.write_text(json.dumps(config))
+            grants.chmod(0o600)
+        save()
+        service = ArrivalService(ledger, Provider(contexts), sender, root)
+        host = ArrivalHost(grants, service)
+        server = Server(root / "host.sock", host)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        spec = importlib.util.spec_from_file_location("arrival_pg_plugin", ROOT / "__init__.py")
+        plugin = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(plugin)
+        variables = {"HERMES_SESSION_" + k: ContextVar(k) for k in ("PROFILE", "PLATFORM", "CHAT_TYPE", "CHAT_ID", "USER_ID", "MESSAGE_ID")}
+        for key, value in {"PROFILE": "erhua", "PLATFORM": "qiwe", "CHAT_TYPE": "group", "CHAT_ID": turn["chat_id"],
+                           "USER_ID": turn["sender_id"], "MESSAGE_ID": turn["message_id"]}.items():
+            variables["HERMES_SESSION_" + key].set(value)
+        gateway = types.ModuleType("gateway")
+        gateway.session_context = types.SimpleNamespace(_VAR_MAP=variables)
+        class Registry:
+            def __init__(self):
+                self.tools = {}
+            def register_tool(self, **value):
+                self.tools[value["name"]] = value["handler"]
+        env = {"QINTOPIA_RESIDENT_ARRIVAL_TOOL_ENABLE": "1", "QINTOPIA_RESIDENT_ARRIVAL_SOCKET": str(root / "host.sock"),
+               "QINTOPIA_RESIDENT_ARRIVAL_SERVER_UID": str(os.geteuid()), "QINTOPIA_RESIDENT_ARRIVAL_CREDENTIAL_FILE": str(credentials)}
+        try:
+            with patch.dict(os.environ, env), patch.dict(sys.modules, {"gateway": gateway}):
+                mounted = Registry()
+                plugin.register(mounted)
+                result = json.loads(mounted.tools["qintopia_resident_arrival"]({"case_ref": contexts[0]["case_ref"]}))
+                assert result.get("ok") and result["result"]["status"] == "awaiting_card", result
+                host.once()
+                assert [c[1] for c in sender.calls] == ["text", "text"]
+                host.once()
+                assert len(sender.calls) == 2
+                ledger.step(fixture="card", index=0)
+                host.once()
+                assert sender.calls[-1][:2] == (contexts[0]["target"], "image")
+                ledger.step(fixture="card", index=0, replace=True)
+                host.once()
+                assert len(sender.calls) == 3
+                config["profiles"]["erhua"]["enabled"] = False
+                save()
+                os.environ["QINTOPIA_RESIDENT_ARRIVAL_TOOL_ENABLE"] = "0"
+                unmounted = Registry()
+                plugin.register(unmounted)
+                assert not unmounted.tools
+                assert json.loads(plugin.handle({"case_ref": contexts[1]["case_ref"]}))["error"] == "tool_disabled"
+                revoked = request_host({"case_ref": contexts[1]["case_ref"]}, "erhua", turn,
+                    socket_path=str(root / "host.sock"), server_uid=os.geteuid(), credential_file=credentials)
+                assert revoked.get("error") == "not_authorized", revoked
+                ledger.step(fixture="card", index=1)
+                assert host.once() == [] and len(sender.calls) == 3
+                config["profiles"]["erhua"]["enabled"] = True
+                save()
+                os.environ["QINTOPIA_RESIDENT_ARRIVAL_TOOL_ENABLE"] = "1"
+                remounted = Registry()
+                plugin.register(remounted)
+                done = json.loads(remounted.tools["qintopia_resident_arrival"]({"case_ref": contexts[1]["case_ref"]}))
+                assert done.get("ok") and done["result"]["status"] == "complete", done
+                assert sender.calls[-1][:2] == (contexts[1]["target"], "image")
+                host.once()
+                assert len(sender.calls) == 4
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+        print(json.dumps({"sent_parts": [c[1] for c in sender.calls], "targets": [c["target"] for c in contexts],
+                          "profile_lifecycle": "mount-unmount-remount"}))
+
+
+if __name__ == "__main__":
+    main()

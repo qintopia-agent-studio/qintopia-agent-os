@@ -41,6 +41,14 @@ delivery. The shared contract remains in
 Receiving a resident's profile correction can trigger a controlled handoff to the room
 workflow; it does not give Erhua card-generation responsibility.
 
+## 排房预告（独立能力，生产未启用）
+
+`skills/resident-arrival` 的 `qintopia_resident_arrival`
+按 Profile 单独挂载、撤权和恢复。本期排房预告允许二花将申请中可展示的介绍整理成简短文字，并带上 PMS 确定的入住日期；这是对上文“不得改写转发内容”的限定补充，不授予改卡或制卡权限。现成卡优先，无卡先发文字，对应卡归档后仅补一次卡。默认不另发原照片，一栋、二栋通过独立受控绑定路由。
+
+挂载不代表授予发布权，宿主还须核对本栋有效直接发布授权。取消、变更楼栋、撤回展示许可或身份不明均停止；重启与恢复挂载不得重发已完成部分。原有工具及制卡授权不变。
+[模组和验收](../../skills/resident-arrival/README.md)
+
 ## Shared identity and memory (local integration)
 
 The Erhua plugin registers `skills/person-foundation` tools for the fixed `erhua`

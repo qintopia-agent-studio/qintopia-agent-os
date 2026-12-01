@@ -60,6 +60,7 @@ impl Store {
                 related_revisions: Default::default(),
                 observed_at: Utc::now(),
                 business_date: Utc::now().date_naive(),
+                arrival_date: None,
             };
             let case = self.apply_snapshot(None, &snapshot).await?[0];
             let link:Uuid=sqlx::query_scalar("UPDATE qintopia_identity.source_identity_links SET person_id=$3,status='confirmed',evidence_ref=$4,confirmed_by=$3 WHERE namespace=$1 AND subject_type='pms_occupant' AND source_ref=$2 RETURNING id")

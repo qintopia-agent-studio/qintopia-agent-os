@@ -27,6 +27,7 @@ prompt_sections:
 allowed_capabilities:
   - skills/qintopia-tuya-sensors
   - skills/qiwe
+  - skills/resident-arrival # Optional, disabled by default; requires an independent host grant.
   - mcp/context-server
   - mcp/message-store
   - erhua trainer memory through audited sidecar tools
