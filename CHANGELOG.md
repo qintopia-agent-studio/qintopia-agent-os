@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 repository uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) when packages
 become versioned.
 
+## [0.3.16](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.15...v0.3.16) (2026-12-02)
+
+
+### Features
+
+* **erhua:** 为秦托邦居民群启用舒适区域提醒 ([#774](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/774)) ([1f473b6](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/1f473b6dafe62b1c79002944015467927f3b9bf0))
+
 ## [0.3.15](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.14...v0.3.15) (2026-12-02)
 
 
