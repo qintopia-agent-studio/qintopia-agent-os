@@ -408,6 +408,38 @@ TEST_DSN = os.getenv("SENSOR_HISTORY_TEST_DSN") or (
     TEST_DSN, "requires a disposable PostgreSQL with sensor history schema"
 )
 class PostgreSQLSource(unittest.TestCase):
+    def test_model_replay_only_sees_the_cloud_snapshot_available_by_cron_time(self):
+        import psycopg
+
+        with psycopg.connect(TEST_DSN) as pg:
+            for table in ("coverage", "observations"):
+                pg.execute(
+                    f"CREATE TEMP TABLE {table} (LIKE qintopia_environment.{table} INCLUDING DEFAULTS)"
+                )
+            for area, offset in ((FIRST, 1000), (THIRD, source.CRON_DELAY_MS + 3000)):
+                pg.execute(
+                    """INSERT INTO coverage (area,device_id,start_ms,end_ms,source,checked_at)
+                           VALUES (%s,%s,%s,%s,'cloud',to_timestamp(%s/1000.0))""",
+                    (area, area, DAY - B, DAY, DAY + offset),
+                )
+            for i, (origin, offset) in enumerate(
+                (
+                    ("cloud", 1000),
+                    ("cloud", source.CRON_DELAY_MS + 6000),
+                    ("csv:sha256:test", 0),
+                )
+            ):
+                pg.execute(
+                    """INSERT INTO observations (area,device_id,code,reported_ms,raw_value,value,unit,source,inserted_at)
+                           VALUES (%s,%s,'temp_current',%s,230,23,'℃',%s,to_timestamp(%s/1000.0))""",
+                    (FIRST, FIRST, DAY - 5000 + i, origin, DAY + offset),
+                )
+            got = source.read_batch(pg, DAY, mode="as_of")
+            self.assertEqual(got[FIRST].as_of_ms, DAY + source.CRON_DELAY_MS + 4000)
+            self.assertEqual(got[FIRST].rows, [(DAY - 5000, "temp_current", 23)])
+            self.assertEqual(got[THIRD].status, "complete")
+            self.assertEqual(len(source.read_batch(pg, DAY)[FIRST].rows), 3)
+
     def test_shadow_filters_real_sql_by_watermark_source_cadence_and_device(self):
         import psycopg
 
