@@ -15,6 +15,8 @@ import history_store
 import sensors
 
 BATCH_MS = 15 * history_store.MINUTE
+CRON_DELAY_MS = 3 * history_store.MINUTE
+WAIT_SECONDS = 60
 AREAS = ("一楼壁炉区", "三楼晴窗山房")
 # These are archive/registry labels. Colloquial user input is resolved by the Skill.
 LABELS = {
@@ -32,6 +34,7 @@ class Batch:
     rows: list
     status: str = "complete"
     device: str | None = None
+    as_of_ms: int | None = None
 
 
 def connect():
@@ -62,7 +65,7 @@ def current_tick():
 def read_batch(pg, tick, *, mode="replay", devices=None, wait_seconds=0):
     if type(tick) is not int or tick <= 0 or tick % BATCH_MS:
         raise ValueError("批次须对齐北京时间刻钟。")
-    if mode not in ("shadow", "replay"):
+    if mode not in ("shadow", "replay", "as_of"):
         raise ValueError("unknown_mode")
     now = now_ms()
     live = mode == "shadow"
@@ -70,6 +73,26 @@ def read_batch(pg, tick, *, mode="replay", devices=None, wait_seconds=0):
         raise ValueError("静默运行只接受当前刚结束的批次，并需要当前设备绑定。")
     if not 0 <= wait_seconds <= 120 or (wait_seconds and not live):
         raise ValueError("只有当前静默批次可短暂等待采集，最长 120 秒。")
+    if mode == "as_of":
+        # The installed cron starts three minutes after the tick and can wait one
+        # minute for both collectors. Reconstruct its first complete snapshot.
+        initial = tick + CRON_DELAY_MS
+
+        def snapshot(seconds):
+            return _read_snapshot(pg, tick, True, devices, initial + seconds * 1000)
+
+        first = snapshot(0)
+        if all(b.status != "incomplete" for b in first.values()):
+            return first
+        final = snapshot(WAIT_SECONDS)
+        if any(b.status == "incomplete" for b in final.values()):
+            return final
+        # Find the first two-second poll at which both areas were covered.
+        for delay in range(2, WAIT_SECONDS, 2):
+            seen = snapshot(delay)
+            if all(b.status != "incomplete" for b in seen.values()):
+                return seen
+        return final
     deadline = time.monotonic() + min(wait_seconds, (tick + BATCH_MS - now) / 1000)
     while True:
         batches = _read_snapshot(pg, tick, live, devices)
@@ -83,19 +106,35 @@ def read_batch(pg, tick, *, mode="replay", devices=None, wait_seconds=0):
             return batches
 
 
-def _read_snapshot(pg, tick, live, devices):
+def _read_snapshot(pg, tick, live, devices, as_of=None):
     start = tick - BATCH_MS
     # One statement fixes the PG snapshot for both the coverage and observation rows.
     data = pg.execute(
         """SELECT area,device_id,start_ms,end_ms,NULL::text,NULL::numeric,NULL::text
            FROM coverage WHERE area=ANY(%s) AND start_ms<%s AND end_ms>%s
+             AND (%s::bigint IS NULL OR checked_at<=to_timestamp(%s::bigint/1000.0))
              AND (source='cloud' OR (NOT %s AND source LIKE 'csv:sha256:%%'))
            UNION ALL
            SELECT area,device_id,reported_ms,NULL,code,value,unit FROM observations
            WHERE area=ANY(%s) AND reported_ms>=%s AND reported_ms<%s
+             AND (%s::bigint IS NULL OR inserted_at<=to_timestamp(%s::bigint/1000.0))
              AND (NOT %s OR (source='cloud'
                   AND inserted_at<=to_timestamp((reported_ms+%s)/1000.0)))""",
-        (list(LABELS), tick, start, live, list(LABELS), start, tick, live, BATCH_MS),
+        (
+            list(LABELS),
+            tick,
+            start,
+            as_of,
+            as_of,
+            live,
+            list(LABELS),
+            start,
+            tick,
+            as_of,
+            as_of,
+            live,
+            BATCH_MS,
+        ),
     )
     coverage = defaultdict(list)
     readings = defaultdict(list)
@@ -103,7 +142,7 @@ def _read_snapshot(pg, tick, live, devices):
     bad_units = set()
     for label, device, ms, end, code, value, unit in data:
         area = LABELS[label]
-        if live and devices.get(area) != device:
+        if live and devices is not None and devices.get(area) != device:
             continue
         identities[area].add(device)
         if end is not None:
@@ -118,7 +157,7 @@ def _read_snapshot(pg, tick, live, devices):
     for area in AREAS:
         devices_seen = identities[area]
         if len(devices_seen) > 1:
-            batches[area] = Batch([], "ambiguous")
+            batches[area] = Batch([], "ambiguous", as_of_ms=as_of)
             continue
         device = next(iter(devices_seen), None)
         edge = start
@@ -127,7 +166,7 @@ def _read_snapshot(pg, tick, live, devices):
                 break
             edge = max(edge, hi)
         if edge < tick or area in bad_units:
-            batches[area] = Batch([], "incomplete", device)
+            batches[area] = Batch(sorted(readings[area]), "incomplete", device, as_of)
         else:
-            batches[area] = Batch(sorted(readings[area]), "complete", device)
+            batches[area] = Batch(sorted(readings[area]), "complete", device, as_of)
     return batches
