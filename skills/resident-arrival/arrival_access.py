@@ -24,6 +24,10 @@ class ArrivalError(ValueError):
         super().__init__(code)
 
 
+class RouteNotAuthorized(PermissionError):
+    pass
+
+
 def arguments(value):
     if not isinstance(value, dict) or set(value) != {"case_ref"} or not isinstance(value["case_ref"], str):
         raise ValueError("invalid_arguments")
@@ -81,9 +85,11 @@ class Grant:
             if not isinstance(routes, dict) or not routes:
                 raise PermissionError
             if building is not None and (building not in routes or routes[building] != target):
-                raise PermissionError
+                raise RouteNotAuthorized("not_authorized")
             return self.profile
-        except (KeyError, TypeError, ValueError, OSError, PermissionError):
+        except RouteNotAuthorized:
+            raise
+        except (KeyError, TypeError, ValueError, OSError):
             raise PermissionError("not_authorized") from None
 
 

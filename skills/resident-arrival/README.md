@@ -27,6 +27,8 @@ Owner: PatrickLiveCool。状态：draft，本地开发；风险：high。
 `--once`。受管调用只跑指定 Profile 的一轮，不新建循环、业务账本或等待时限；未开 worker 授权则不办理。Hermes 静默脚本只取得触发权，不取得 PMS、数据库或渠道凭据。隔离声明默认关，不安装到真实
 `jobs.json`，正式频率和宿主身份绑定另批。停用先停止触发并撤 worker 授权；恢复后保留已发和 unknown 记录。
 
+同一轮内，某栋的宿主路由被撤下或目标不匹配时，该事项记为未授权并跳过，继续核对下一事项自己的授权。不得向撤权栋发送，也不以另一栋的授权替代。若 Profile、worker 或调度身份整体失效，停止该 Profile 本轮剩余事项。隔离验收要让撤权栋排在有效栋之前，并核对模拟接收器：撤权期间该栋零投递，有效栋先收文字，原卡就绪后只补一次图。
+
 隔离声明和包装脚本见
 [tests/scheduler](tests/scheduler/job.template.json)。声明不在生产注册表中，周期占位符不是可安装频率。验收时模拟调度触发已渲染的静默脚本，调用
 `arrival_host.py --request-tick --config`；客户端配置只含

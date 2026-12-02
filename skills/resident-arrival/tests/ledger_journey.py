@@ -170,6 +170,17 @@ def main():
             with patch.dict(os.environ, env), patch.dict(sys.modules, {"gateway": gateway}):
                 mounted = Registry()
                 plugin.register(mounted)
+                routes = config['profiles']['erhua']['routes']
+                revoked_building = contexts[0]['building']
+                revoked_target = routes.pop(revoked_building)
+                save()
+                denied = json.loads(mounted.tools['qintopia_resident_arrival']({'case_ref': contexts[0]['case_ref']}))
+                assert denied == {'ok': False, 'error': 'not_authorized'}, denied
+                tick(expected=3)
+                tick(expected=3)
+                assert [call[:2] for call in sender.calls] == [(contexts[1]['target'], 'text')]
+                routes[revoked_building] = revoked_target
+                save()
                 result = json.loads(mounted.tools["qintopia_resident_arrival"]({"case_ref": contexts[0]["case_ref"]}))
                 assert result.get("ok") and result["result"]["status"] == "awaiting_card", result
                 tick()
@@ -193,12 +204,6 @@ def main():
                 replacement = mp.Process(target=restarted_host, args=(root, sys.argv[1], contexts, sender.calls, ready))
                 replacement.start()
                 assert ready.wait(10), 'isolated host did not restart'
-                tick()
-                assert source.reads == [(mode, True) for mode in ('moved', 'unavailable', 'stale', 'moved', 'cancelled', 'same')]
-                assert sender.calls[-1][:2] == (contexts[0]["target"], "image")
-                ledger.step(fixture="card", index=0, replace=True)
-                host.once()
-                assert len(sender.calls) == 3
                 config["profiles"]["erhua"]["enabled"] = False
                 save()
                 os.environ["QINTOPIA_RESIDENT_ARRIVAL_TOOL_ENABLE"] = "0"
@@ -211,15 +216,26 @@ def main():
                 assert revoked.get("error") == "not_authorized", revoked
                 ledger.step(fixture="card", index=1)
                 tick(expected=1)
-                assert host.once() == [] and len(sender.calls) == 3
+                assert host.once() == [] and len(sender.calls) == 2
                 config["profiles"]["erhua"]["enabled"] = True
-                save()
                 os.environ["QINTOPIA_RESIDENT_ARRIVAL_TOOL_ENABLE"] = "1"
+                routes.pop(revoked_building)
+                save()
                 remounted = Registry()
                 plugin.register(remounted)
+                tick(expected=3)
+                tick(expected=3)
+                assert [call[:2] for call in sender.calls] == [(contexts[1]['target'], 'text'),
+                    (contexts[0]['target'], 'text'), (contexts[1]['target'], 'image')]
+                assert source.reads == [(mode, True) for mode in ('moved', 'unavailable', 'stale', 'moved', 'cancelled')]
                 done = json.loads(remounted.tools["qintopia_resident_arrival"]({"case_ref": contexts[1]["case_ref"]}))
                 assert done.get("ok") and done["result"]["status"] == "complete", done
-                assert sender.calls[-1][:2] == (contexts[1]["target"], "image")
+                routes[revoked_building] = revoked_target
+                save()
+                tick()
+                assert source.reads[-1] == ('same', True)
+                assert sender.calls[-1][:2] == (contexts[0]['target'], 'image')
+                ledger.step(fixture='card', index=0, replace=True)
                 host.once()
                 assert len(sender.calls) == 4
         finally:

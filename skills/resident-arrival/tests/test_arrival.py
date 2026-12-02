@@ -245,6 +245,43 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(grant(), "erhua")
         self.assertEqual(worker(), "erhua")
 
+    def test_denied_first_building_does_not_skip_second(self):
+        second_case = str(UUID(int=5))
+        first = {**context(), "target": str(UUID(int=6))}
+        second = {**context(), "building": "二栋", "case_ref": second_case}
+        entry = self.config["profiles"]["erhua"]
+        entry["routes"] = {"二栋": TARGET}
+        self.save()
+        ledger = ScriptedLedger([("pending", {"cases": [CASE, second_case]}), ("context", first),
+            ("context", second), ("context", second), ("context", second),
+            ("begin", {"status": "started", "attempt": ATTEMPT}),
+            ("context", {**second, "parts": {"text": "sending"}}), ("finish", {"status": "sent"}),
+            ("context", {**second, "parts": {"text": "sent"}})])
+        sender = Sender()
+        host = ArrivalHost(self.grants_path, ArrivalService(ledger, Source(), sender, self.root))
+        result = host.once(Grant(self.grants_path, "erhua", worker=True))
+        self.assertEqual(result, [{"case_ref": CASE, "status": "not_authorized"},
+                                  {"case_ref": second_case, "status": "awaiting_card"}])
+        self.assertEqual([(target, part) for target, part, *_ in sender.calls], [(TARGET, "text")])
+        self.assertFalse(ledger.responses)
+
+    def test_worker_revoked_during_batch_stops_remaining_cases(self):
+        cases = [CASE, str(UUID(int=5))]
+        ledger = ScriptedLedger([('pending', {'cases': cases})])
+        attempted = []
+
+        def process(case, grant):
+            attempted.append(case)
+            self.config['profiles']['erhua']['worker_enabled'] = False
+            self.save()
+            grant('一栋', TARGET)
+            self.fail('revoked worker must not proceed')
+
+        host = ArrivalHost(self.grants_path, types.SimpleNamespace(ledger=ledger, process=process))
+        self.assertEqual(host.once(Grant(self.grants_path, 'erhua', worker=True)),
+                         [{'case_ref': CASE, 'status': 'not_authorized'}])
+        self.assertEqual(attempted, [CASE])
+
     def test_tick_identity_is_separate_and_revocable(self):
         service = types.SimpleNamespace(ledger=ScriptedLedger([('pending', {'cases': []})]))
         host = ArrivalHost(self.grants_path, service)

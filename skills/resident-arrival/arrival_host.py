@@ -8,7 +8,7 @@ from pathlib import Path
 import socketserver
 import sys
 
-from arrival_access import ArrivalError, FRAME_LIMIT, Grant, arguments, peer_uid, private_file, unique_json
+from arrival_access import ArrivalError, FRAME_LIMIT, Grant, RouteNotAuthorized, arguments, peer_uid, private_file, unique_json
 from arrival_service import ArrivalService, Ledger
 
 PUBLIC_ERRORS = frozenset({"disabled", "invalid_request", "permission_denied", "case_or_route_not_ready",
@@ -72,6 +72,8 @@ class ArrivalHost:
                     arguments({"case_ref": case})
                     result = self.service.process(case, grant)
                     results.append({"case_ref": case, "status": result["status"]})
+                except RouteNotAuthorized:
+                    results.append({"case_ref": case, "status": "not_authorized"})
                 except PermissionError:
                     results.append({"case_ref": case, "status": "not_authorized"})
                     break
