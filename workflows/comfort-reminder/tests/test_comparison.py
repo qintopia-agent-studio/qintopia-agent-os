@@ -108,6 +108,27 @@ class ComparisonTests(unittest.TestCase):
         self.assertIsNone(hum["open_gap"])
         self.assertIsNone(ctx["last_mentioned"])
 
+    def test_quote_permission_does_not_trigger_or_reuse_the_other_rooms_last_reading(
+        self,
+    ):
+        bat = {
+            FIRE: source.Batch([(T - 1000, "temp_current", 20.8)], device=FIRE),
+            SUN: source.Batch([(T - 1000, "temp_current", 19.0)], device=SUN),
+        }
+        quiet = Mock(side_effect=AssertionError("报温门槛不能单独触发模型"))
+        self.review(T, bat, quiet)
+        quiet.assert_not_called()
+        later = {
+            FIRE: source.Batch([], device=FIRE),
+            SUN: source.Batch([(T + B - 1000, "temp_current", 25.3)], device=SUN),
+        }
+        wrong = {**mention(FIRE), "draft": "一楼壁炉区有20.8度，我想去坐会儿。"}
+        with self.assertRaisesRegex(ValueError, "候选"):
+            self.review(T + B, later, lambda _: wrong)
+        right = {**mention(SUN), "draft": "三楼晴窗山房窗边有25.3度，我想去看看山。"}
+        self.review(T + B, later, lambda _: right)
+        self.assertEqual(ledger.comparisons(self.db, "trial")[0]["decision"], right)
+
     def test_known_silence_and_replacement_do_not_carry_a_trend(self):
         for i in range(3):
             tick = T + i * B
@@ -216,10 +237,63 @@ class ComparisonTests(unittest.TestCase):
 
 
 class ResidentDraftTests(unittest.TestCase):
-    def test_rejects_wrong_target_numeric_comfort_and_unconfirmed_fire(self):
+    def test_temperature_is_optional_and_thresholds_are_strict_for_each_room(self):
+        for area, reading, wording, permitted in (
+            (FIRE, 19.9, "19.9℃", False),
+            (FIRE, 20, "20度", False),
+            (FIRE, 20.1, "20.1℃", True),
+            (FIRE, 20.8, "二十点八度", True),
+            (SUN, 23.9, "23.9度", False),
+            (SUN, 24, "二十四度", False),
+            (SUN, 24.1, "２４．１℃", True),
+            (SUN, 27, "二十七度", True),
+        ):
+            with self.subTest(area=area, reading=reading):
+                ctx = {
+                    "tick": T,
+                    "feedback": [],
+                    "candidates": {area: {"temperature": reading}},
+                }
+                self.assertEqual(
+                    judge.validate_comparison(ctx, mention(area)), mention(area)
+                )
+                draft = {
+                    **mention(area),
+                    "draft": f"{area}的温度计有{wording}了，我倒想坐会儿。",
+                }
+                if permitted:
+                    self.assertEqual(judge.validate_comparison(ctx, draft), draft)
+                else:
+                    with self.assertRaises(ValueError):
+                        judge.validate_comparison(ctx, draft)
+
+    def test_uses_selected_latest_temperature_even_when_both_rooms_qualify(self):
+        ctx = {
+            "tick": T,
+            "feedback": [],
+            "candidates": {
+                FIRE: {"temperature": 20.8, "humidity": 41.5},
+                SUN: {"temperature": 27.9},
+            },
+        }
+        for area, text in (
+            (FIRE, "一楼壁炉边有27.9℃了。"),
+            (SUN, "三楼晴窗山房有20.8℃了。"),
+            (FIRE, "一楼壁炉边已经20.8度了，湿度41.5%。"),
+            (FIRE, "一楼湿度20.8度。"),
+            (FIRE, "一楼壁炉边有−20.8℃。"),
+            (FIRE, "一楼刚回升了20.8度。"),
+            (FIRE, "一楼有20.8度的温差。"),
+            (SUN, "三楼晴窗山房整间房都到27.9℃了。"),
+            (SUN, "三楼晴窗山房人的体感有27.9度。"),
+        ):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                judge.validate_comparison(ctx, {**mention(area), "draft": text})
+
+    def test_rejects_wrong_target_other_measurements_and_unconfirmed_fire(self):
         ctx = {"tick": T, "feedback": [], "candidates": {FIRE: {"temperature": 25}}}
         for draft in (
-            "一楼壁炉边有25℃了。",
+            "一楼壁炉边有26℃了。",
             "一楼的湿度四十二。",
             "一楼湿度有四成。",
             "一楼有百分之四十的湿度。",

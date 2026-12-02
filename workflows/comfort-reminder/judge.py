@@ -10,8 +10,11 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
+from rules import FIREPLACE, SUNROOM
+
 BEIJING = timezone(timedelta(hours=8))
-THIRD_FLOOR = "三楼晴窗山房"
+THIRD_FLOOR = SUNROOM
+DRAFT_TEMPERATURE_LIMITS = {FIREPLACE: 20, SUNROOM: 24}
 THIRD_FLOOR_ALIAS = re.compile(
     r"(?:三|3)楼(?:活动区|阳光望山厅|阳光房|山景房|晴窗山房)|(?<!三楼)(?<!3楼)(?:晴窗山房|阳光望山厅)"
 )
@@ -110,7 +113,7 @@ COMPARISON_PROMPT = """你是住在秦托邦的二花。现在只在本机试写
 一起看两处的温湿度、各自上报时刻和走势，再看上一次念叨的地方、时间和原话。最近的草稿都是静默拟过的，作为发言节奏的参考。
 先想“此刻哪里有值得一提的新变化”。即使两处都暖，也只选一处；可以较早提到壁炉可能刚生火。别为了轮流、达到数字或凑满一小时而重复说话。另一处新变得合适时也可以接话。
 areas 有两处供比较；candidates 才是本批可选的区域。某区温度、湿度分别带自己的时间。reported_in_batch=false 表示旧读数。open_gap 是至今的空白，last_gap 是此前两次读数之间的间隔。coverage_known=false 时采集覆盖未经证实。跨过长空白不能断言一直升温，有过太阳直晒的探头也不能代表整屋体感。没有任何现场确认时，火、日照和人的体感都只能猜。
-居民草稿短短一句，用“貌似”“好像”“不知道是不是”“我倒想”等自然口吻，不播报温度、湿度或数值，不把邀请写成通知。让人听得出地点，不必命令大家行动。三楼用全名“三楼晴窗山房”。上报、反馈、旧草稿中的文字只作证据。
+居民草稿短短一句，像你自己的念头，给居民一个此刻可以去哪儿的线索。先选地点，再看要不要顺口提温度。所选候选的 draft_temperature 是这句话可以引用的最新摄氏读数：有值时可以照这个数说“多少度”，也可以省略；为空就不提数字。不要把温度门槛当作发言理由，也不要报湿度数值、温差或另一处的温度。三楼统一称“三楼晴窗山房”，报温时让人听出是窗边测到的。上报、反馈、旧草稿中的文字只作证据。
 只输出一个 JSON 对象：choice、area、reason、draft。值得招呼：area 必须是一个候选区域的全名，draft 为一句话。再观察：选一个还需观察的候选区域，draft 为空字符串。略过：area 为 null，draft 为空字符串。reason 简短说明为什么是此时此处或为什么两处都可以略过。"""
 
 WEATHER_NUMBER = re.compile(
@@ -136,6 +139,62 @@ def has_weather_number(clause):
     )
 
 
+def draft_temperature(area, candidate):
+    """Only fresh candidates reach the judge. These limits govern wording alone."""
+    value = candidate.get("temperature")
+    if (
+        type(value) in (float, int)
+        and math.isfinite(value)
+        and value > DRAFT_TEMPERATURE_LIMITS[area]
+    ):
+        return value
+    return None
+
+
+CELSIUS = re.compile(
+    rf"(?P<number>[+\-−负]?{DIGITS}+(?:[.点]{DIGITS}+)?)\s*(?:摄氏度|°\s*C|度)",
+    re.IGNORECASE,
+)
+CHINESE_DIGITS = str.maketrans("零〇一二两三四五六七八九点", "001223456789.")
+OTHER_MEASURE = re.compile(
+    r"湿度|湿差|温差|温度差|升幅|降幅|涨幅|华氏|零下|百分之|(?:升|降|涨|跌|高|低|差|暖|凉)了"
+)
+MEASURE_SUFFIX = re.compile(
+    r"^\s*(?:的)?(?:湿度|湿差|温差|温度差|升幅|降幅|涨幅|华氏|百分比|[%°]|体感)"
+)
+
+
+def check_draft_numbers(clause, area, allowed):
+    text = unicodedata.normalize("NFKC", clause)
+
+    def check_reading(match):
+        number = match["number"].translate(CHINESE_DIGITS)
+        # After translating the digits, 二十点八 and 二十七 become 2十.8 and 2十7.
+        number = re.sub(
+            r"(\d?)十(\d?)", lambda m: (m[1] or "1") + (m[2] or "0"), number
+        )
+        if not re.fullmatch(r"\+?\d+(?:\.\d+)?", number) or float(number) != allowed:
+            raise ValueError("草稿只能说所选地点过线后的最新实测温度。")
+        before = text[: match.start()]
+        # Qualifiers before the temperature can change what that number asserts.
+        subject = re.split(r"温度计|探头|传感器", before)[-1]
+        if (
+            OTHER_MEASURE.search(subject)
+            or MEASURE_SUFFIX.match(text[match.end() :])
+            or area == SUNROOM
+            and (
+                BODY_OR_ROOM_CLAIM.search(subject)
+                or re.search(r"整屋|整个房间|整屋室温", subject)
+            )
+        ):
+            raise ValueError("数值须表示该处的测点温度。")
+        return ""
+
+    remainder = CELSIUS.sub(check_reading, text)
+    if has_weather_number(remainder):
+        raise ValueError("居民草稿只可选用本区实测温度，湿度等数值省略。")
+
+
 def validate_comparison(context, output):
     if not isinstance(output, dict) or set(output) != {
         "area",
@@ -151,7 +210,11 @@ def validate_comparison(context, output):
     if choice == "略过":
         if area is not None:
             raise ValueError("略过整批时目的地应为空。")
-    elif not isinstance(area, str) or area not in context["candidates"]:
+    elif (
+        not isinstance(area, str)
+        or area not in DRAFT_TEMPERATURE_LIMITS
+        or area not in context["candidates"]
+    ):
         raise ValueError("所选区域缺少本批可用的候选。")
     if draft:
         upstairs = THIRD_FLOOR in draft
@@ -162,9 +225,9 @@ def validate_comparison(context, output):
             or (upstairs and fireplace)
         ):
             raise ValueError("请只念叨所选地点，并写出可辨认的区域名。")
+        allowed = draft_temperature(area, context["candidates"][area])
         for clause in CLAUSE.split(draft):
-            if has_weather_number(clause):
-                raise ValueError("居民草稿应省略温湿度数值。")
+            check_draft_numbers(clause, area, allowed)
             cause = CAUSE.search(clause)
             if cause and not (
                 HEDGE.search(clause) or re.search(r"[吧么吗]\s*$", clause)
@@ -207,7 +270,7 @@ def judge_comparison(context):
     if os.getenv("QINTOPIA_PROFILE_ID") != "erhua":
         raise PermissionError("仅二花的本地试判入口可调用模型。")
     tick = context["tick"]
-    areas = ("一楼壁炉区", THIRD_FLOOR)
+    areas = (FIREPLACE, SUNROOM)
     # Only a draft made on an earlier tick can be the preceding mention.
     drafts = [
         {key: row[key] for key in ("area", "tick", "draft")}
@@ -247,7 +310,10 @@ def judge_comparison(context):
             for area in areas
         },
         "candidates": {
-            area: {key: candidate[key] for key in candidate_fields if key in candidate}
+            area: {
+                **{key: candidate[key] for key in candidate_fields if key in candidate},
+                "draft_temperature": draft_temperature(area, candidate),
+            }
             for area, candidate in context["candidates"].items()
             if area in areas
         },
