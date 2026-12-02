@@ -11,7 +11,7 @@ import judge
 import rules
 import source
 
-MODEL_REPLAY = "model:comparison-v1"
+MODEL_REPLAY = "model:comparison-v2"
 
 
 def connect(path):
