@@ -1,9 +1,13 @@
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import ledger
 import resident_delivery as delivery
@@ -57,11 +61,42 @@ class ResidentDeliveryTests(unittest.TestCase):
             ("accepted", "71001"),
         )
 
+    def test_second_worker_sees_reservation_while_first_waits_for_receipt(self):
+        self.review()
+
+        def while_sending(room, draft):
+            with closing(ledger.connect(self.path)) as second:
+                self.assertEqual(
+                    second.execute("SELECT status FROM resident_attempts").fetchone()[
+                        0
+                    ],
+                    "unconfirmed",
+                )
+                other_send = Mock()
+                self.assertEqual(
+                    delivery.deliver(second, self.cfg, other_send, lambda: T + 60_001),
+                    "already-attempted",
+                )
+                other_send.assert_not_called()
+            return "71002"
+
+        self.transport.side_effect = while_sending
+        self.assertEqual(self.run_delivery(), "accepted")
+        self.transport.assert_called_once()
+        self.assertEqual(
+            tuple(
+                self.db.execute(
+                    "SELECT status,receipt FROM resident_attempts"
+                ).fetchone()
+            ),
+            ("accepted", "71002"),
+        )
+
     def test_timeout_does_not_replay_even_after_restart(self):
         self.review()
         self.transport.side_effect = subprocess.TimeoutExpired("send", 25)
         self.assertEqual(self.run_delivery(), "unconfirmed")
-        with ledger.connect(self.path) as reopened:
+        with closing(ledger.connect(self.path)) as reopened:
             self.assertEqual(
                 delivery.deliver(
                     reopened, self.cfg, self.transport, lambda: T + 120_000

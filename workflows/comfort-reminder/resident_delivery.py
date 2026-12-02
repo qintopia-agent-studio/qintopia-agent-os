@@ -185,10 +185,11 @@ def deliver(db, cfg, transport=send, clock=source.now_ms):
         receipt = None
     if not receipt:
         return "unconfirmed"
-    db.execute(
-        "UPDATE resident_attempts SET status='accepted',receipt=? WHERE tick=?",
-        (receipt, tick),
-    )
+    with ledger.transaction(db):
+        db.execute(
+            "UPDATE resident_attempts SET status='accepted',receipt=? WHERE tick=? AND status='unconfirmed'",
+            (receipt, tick),
+        )
     return "accepted"
 
 
