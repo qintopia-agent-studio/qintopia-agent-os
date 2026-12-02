@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 repository uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) when packages
 become versioned.
 
+## [0.3.15](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.14...v0.3.15) (2026-12-02)
+
+
+### Features
+
+* **workflows:** allow area-specific temperatures in comfort drafts ([#773](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/773)) ([c5d0940](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/c5d09405edfcf3c06d4c33708e2d142035ff717e))
+* **workflows:** compare both areas in Erhua comfort reviews ([#772](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/772)) ([fb7b772](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/fb7b772f943659b5800442e2636dbb19c4b97b31))
+
+
+### Bug Fixes
+
+* **welcome-card:** isolate service configuration mount ([#770](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/770)) ([215ed6d](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/215ed6de3dd36b36bfa490c1279738ee5f7c2cc1))
+
 ## [0.3.14](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.13...v0.3.14) (2026-12-01)
 
 
