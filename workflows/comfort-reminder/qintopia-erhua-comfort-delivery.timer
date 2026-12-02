@@ -1,0 +1,10 @@
+[Unit]
+Description=Check fresh Erhua comfort decisions for resident delivery
+
+[Timer]
+OnCalendar=*-*-* *:*:10
+AccuracySec=5s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
