@@ -104,8 +104,12 @@
           "timeout_seconds": 900,
           "required": true,
           "boundary": {
-            "real": ["注册工具、Unix鉴权、后台轮次、两栋路由及PostgreSQL账本"],
-            "simulated": ["可信网关上下文、飞书附件和渠道发送；不调用真实模型"]
+            "real": [
+              "注册工具、Unix 鉴权、静默单轮客户端、宿主进程重启、订单 GET 校验、两栋路由及 PostgreSQL 账本"
+            ],
+            "simulated": [
+              "调度触发、回环 PMS、网关会话、飞书附件和渠道接收器；不连接真实群"
+            ]
           }
         }
       ]

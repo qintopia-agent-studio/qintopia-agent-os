@@ -67,8 +67,9 @@ class Ledger:
 
 
 class ArrivalService:
-    def __init__(self, ledger, provider, sender, scratch_dir):
+    def __init__(self, ledger, provider, sender, scratch_dir, *, refresh_stale=False):
         self.ledger, self.provider, self.sender = ledger, provider, sender
+        self.refresh_stale = refresh_stale
         self.scratch = Path(scratch_dir)
         if not self.scratch.is_absolute() or not self.scratch.is_dir() or self.scratch.is_symlink():
             raise ArrivalError("incomplete_configuration")
@@ -93,8 +94,23 @@ class ArrivalService:
             raise ArrivalError("source_changed")
         return value
 
+    def reobserve(self, case_ref, grant):
+        route = self.ledger.step("refresh_route", profile=grant(), case_ref=case_ref)
+        profile = grant(route["building"], route["target"])
+        result = self.ledger.step("refresh", profile=profile, case_ref=case_ref, basis_hash=route["basis_hash"])
+        if result.get("refreshed") is not True:
+            raise ArrivalError("pms_refresh_required")
+        return self.context(case_ref, grant)
+
     def process(self, case_ref, grant):
-        current = self.context(case_ref, grant)
+        reobserved = False
+        try:
+            current = self.context(case_ref, grant)
+        except ArrivalError as error:
+            if error.code != "pms_refresh_required" or not self.refresh_stale:
+                raise
+            current = self.reobserve(case_ref, grant)
+            reobserved = True
         if any(s in ("sending", "unknown") for s in current["parts"].values()):
             return {"status": "unknown", "parts": current["parts"]}
         if all(current["parts"].get(p) == "sent" for p in ("text", "image")):
@@ -102,6 +118,10 @@ class ArrivalService:
         source = self.source(current)
         for part in ("image", "text"):
             current = self.context(case_ref, grant)
+            if (self.refresh_stale and not reobserved and part == "image" and current["card"] is not None
+                    and current["parts"].get("text") == "sent" and current["parts"].get("image") in (None, "prepared")):
+                current = self.reobserve(case_ref, grant)
+                reobserved = True
             if any(s in ("sending", "unknown") for s in current["parts"].values()):
                 return {"status": "unknown", "parts": current["parts"]}
             if current["parts"].get(part) == "sent" or (part == "image" and current["card"] is None):

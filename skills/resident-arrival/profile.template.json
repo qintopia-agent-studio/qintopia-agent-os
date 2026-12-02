@@ -4,6 +4,8 @@
       "capability": "resident_arrival.forward",
       "enabled": false,
       "worker_enabled": false,
+      "scheduler_uid": null,
+      "scheduler_token_sha256": null,
       "peer_uid": null,
       "token_sha256": null,
       "operators": [],

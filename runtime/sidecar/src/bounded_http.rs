@@ -143,7 +143,10 @@ impl std::fmt::Display for HttpRequestError {
 }
 
 impl HttpClient {
-    #[cfg(feature = "welcome-synthetic-driver")]
+    #[cfg(any(
+        feature = "welcome-synthetic-driver",
+        all(test, feature = "postgres-integration-tests")
+    ))]
     pub(crate) fn synthetic_loopback() -> Self {
         Self {
             tls_config: Arc::new(tls_config()),

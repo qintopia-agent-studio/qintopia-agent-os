@@ -1,0 +1,14 @@
+{
+  "name": "二花·排房预告与补卡",
+  "schedule": {
+    "kind": "cron",
+    "expr": "{{APPROVED_CRON_EXPR}}",
+    "display": "{{APPROVED_CRON_EXPR}}"
+  },
+  "no_agent": true,
+  "script": "qintopia_erhua_arrival_tick.sh",
+  "deliver": "local",
+  "origin": null,
+  "enabled": false,
+  "skills": []
+}

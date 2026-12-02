@@ -62,6 +62,13 @@ class Grant:
             if self.worker:
                 if value.get("worker_enabled") is not True:
                     raise PermissionError
+                if self.uid is not None:
+                    expected = value.get("scheduler_token_sha256")
+                    if (type(value.get("scheduler_uid")) is not int or self.uid != value["scheduler_uid"]
+                            or not self.digest or not isinstance(expected, str) or not hmac.compare_digest(expected, self.digest)
+                            or any(p.get("token_sha256") == expected for p in bindings.values())
+                            or any(p.get("scheduler_token_sha256") == expected for k, p in bindings.items() if k != self.profile)):
+                        raise PermissionError
             else:
                 if (type(value["peer_uid"]) is not int or value["peer_uid"] != self.uid
                         or not hmac.compare_digest(value["token_sha256"], self.digest)
@@ -83,10 +90,14 @@ class Grant:
 def request_host(data, profile, context, *, socket_path, server_uid, credential_file):
     arguments(data)
     turn(context)
+    return host_frame({"turn": context, "arguments": data}, profile, socket_path, server_uid, credential_file)
+
+
+def host_frame(body, profile, socket_path, server_uid, credential_file):
     token = private_file(credential_file, limit=65).decode("ascii").rstrip("\n")
     if not TOKEN.fullmatch(token) or not os.path.isabs(socket_path):
         raise ValueError("invalid_host_config")
-    request = {"version": 1, "profile": profile, "token": token, "turn": context, "arguments": data}
+    request = {**body, "version": 1, "profile": profile, "token": token}
     frame = json.dumps(request).encode() + b"\n"
     if len(frame) > FRAME_LIMIT:
         raise ValueError("invalid_arguments")

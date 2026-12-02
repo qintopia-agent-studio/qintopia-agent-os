@@ -1,5 +1,10 @@
 //! Independent arrival forwarding; never creates or mutates a welcome card.
 mod context;
+#[cfg(any(
+    feature = "welcome-synthetic-driver",
+    all(test, feature = "postgres-integration-tests")
+))]
+mod refresh;
 use super::store::audit;
 
 #[cfg(all(test, feature = "postgres-integration-tests"))]
@@ -15,6 +20,33 @@ pub(super) async fn fixture_request(
             mode: "synthetic".into(),
         },
         &serde_json::from_value(value)?,
+    )
+    .await
+}
+#[cfg(all(test, feature = "postgres-integration-tests"))]
+pub(super) async fn fixture_refresh(
+    pool: &sqlx::PgPool,
+    tenant: &str,
+    request: serde_json::Value,
+    root: String,
+) -> anyhow::Result<serde_json::Value> {
+    refresh::reobserve(
+        pool,
+        &Scope {
+            tenant: tenant.into(),
+            mode: "synthetic".into(),
+        },
+        &serde_json::from_value(request)?,
+        move |source, property, order| {
+            super::client::Client::synthetic(
+                &root,
+                "simulated-read-only".into(),
+                source,
+                property,
+                true,
+            )?
+            .order(&order)
+        },
     )
     .await
 }
@@ -126,6 +158,21 @@ async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b)),
         "invalid_request"
     );
+    #[cfg(feature = "welcome-synthetic-driver")]
+    if req.operation == "refresh" {
+        ensure!(scope.mode == "synthetic", "disabled");
+        return refresh::reobserve(pool, scope, req, |source, property, order| {
+            let client = super::client::Client::synthetic(
+                &std::env::var("QINTOPIA_WELCOME_SYNTHETIC_READ_ROOT")?,
+                std::env::var("QINTOPIA_WELCOME_SYNTHETIC_READ_TOKEN")?,
+                source,
+                property,
+                std::env::var("QINTOPIA_WELCOME_SYNTHETIC_ENABLE").as_deref() == Ok("1"),
+            )?;
+            client.order(&order)
+        })
+        .await;
+    }
     let mut tx = pool.begin().await?;
     if req.operation == "pending" {
         let rows = pending(&mut tx, scope, &req.profile).await?;
@@ -138,6 +185,14 @@ async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
         .execute(&mut *tx)
         .await?;
     let output = match req.operation.as_str() {
+        #[cfg(any(
+            feature = "welcome-synthetic-driver",
+            all(test, feature = "postgres-integration-tests")
+        ))]
+        "refresh_route" => {
+            let basis = context::resolve(&mut tx, scope, req, true).await?;
+            json!({"building":basis["destination"]["building"], "target":basis["destination"]["target"], "basis_hash":super::digest(&serde_json::to_vec(&basis)?)})
+        }
         "context" => context::current(&mut tx, scope, req).await?,
         "begin" => begin(&mut tx, scope, req).await?,
         "finish" => finish(&mut tx, scope, req).await?,

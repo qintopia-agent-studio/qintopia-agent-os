@@ -17,6 +17,15 @@ pub(super) async fn current(
     scope: &Scope,
     req: &Request,
 ) -> Result<Value> {
+    resolve(tx, scope, req, false).await
+}
+
+pub(super) async fn resolve(
+    tx: &mut Transaction<'_, Postgres>,
+    scope: &Scope,
+    req: &Request,
+    read_basis: bool,
+) -> Result<Value> {
     let case = req.case_ref.ok_or_else(|| anyhow!("invalid_request"))?;
     let rows = sqlx::query("SELECT c.*,a.revision AS application_revision,a.consent_version,a.field_hash,a.record_ref,
         v.projection,v.projection_hash,s.execution_epoch,t.id AS target,t.version AS target_version,t.building_code,t.namespace,t.conversation_ref,
@@ -66,7 +75,7 @@ pub(super) async fn current(
         "stay_not_applicable"
     );
     ensure!(
-        snapshot.observed_at >= Utc::now() - Duration::seconds(60)
+        (read_basis || snapshot.observed_at >= Utc::now() - Duration::seconds(60))
             && snapshot.observed_at <= Utc::now() + Duration::seconds(5),
         "pms_refresh_required"
     );
@@ -131,6 +140,20 @@ pub(super) async fn current(
             && publish.status == "autonomous",
         "direct_authority_required"
     );
+    if read_basis {
+        ensure!(
+            scope.mode == "synthetic"
+                && !parts
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .any(|v| v == "unknown" || v == "sending"),
+            "pms_refresh_required"
+        );
+        return Ok(
+            json!({"snapshot": snapshot, "destination":destination,"parts":parts,"field_hash":row.get::<String,_>("field_hash"),"consent_version":row.get::<i64,_>("consent_version"),"version":row.get::<i64,_>("version")}),
+        );
+    }
     let cards = sqlx::query("SELECT ar.id,ar.content_hash,right(u.storage_ref,64) AS token_hash
         FROM qintopia_agent_os.welcome_artifact_bindings b
         JOIN qintopia_agent_os.artifacts ar ON ar.id=b.artifact_id AND ar.artifact_type='welcome_card'

@@ -5,8 +5,11 @@ import hashlib
 import importlib.util
 import json
 import os
+import multiprocessing
 from pathlib import Path
 import socket
+import subprocess
+from pms_fixture import OrderSource
 import sys
 import tempfile
 import threading
@@ -85,12 +88,24 @@ class Sender:
         return "simulated-provider-receipt-" + attempt
 
 
+def restarted_host(root, path, contexts, calls, ready):
+    sender = Sender(contexts)
+    sender.calls = calls
+    service = ArrivalService(DatabaseLedger(path), Provider(contexts), sender, root, refresh_stale=True)
+    with Server(root / 'host.sock', ArrivalHost(root / 'grants.json', service)) as server:
+        ready.set()
+        server.serve_forever()
+
+
 def main():
     contexts = json.loads(sys.argv[2])
     ledger = DatabaseLedger(sys.argv[1])
-    with tempfile.TemporaryDirectory() as directory:
+    mp = multiprocessing.get_context('spawn')
+    with tempfile.TemporaryDirectory() as directory, mp.Manager() as manager:
         root = Path(directory)
         sender = Sender(contexts)
+        sender.calls = manager.list()
+        replacement = None
         grants = root / "grants.json"
         token = "c" * 64
         credentials = root / "credential"
@@ -105,8 +120,32 @@ def main():
         def save():
             grants.write_text(json.dumps(config))
             grants.chmod(0o600)
+        tick_token = 'd' * 64
+        config['profiles']['erhua'].update(scheduler_uid=os.geteuid(), scheduler_token_sha256=hashlib.sha256(tick_token.encode()).hexdigest())
         save()
-        service = ArrivalService(ledger, Provider(contexts), sender, root)
+        tick_key = root / 'tick-credential'
+        tick_key.write_text(tick_token)
+        tick_key.chmod(0o600)
+        tick_cfg = root / 'trigger.json'
+        tick_cfg.write_text(json.dumps({'enabled': True, 'server_uid': os.geteuid(), 'socket': str(root / 'host.sock'), 'credential_file': str(tick_key)}))
+        tick_cfg.chmod(0o600)
+
+        templates = ROOT / 'tests' / 'scheduler'
+        job = json.loads((templates / 'job.template.json').read_text())
+        assert job['enabled'] is False and job['no_agent'] is True and job['deliver'] == 'local' and job['origin'] is None
+        script = root / job['script']
+        script.write_text((templates / job['script']).read_text().replace('{{REVIEWED_CLIENT}}', str(ROOT / 'arrival_host.py')).replace('{{TRIGGER_CONFIG}}', str(tick_cfg)))
+        script.chmod(0o700)
+
+        def tick(expected=0):
+            result = subprocess.run([str(script)], capture_output=True, timeout=20)
+            assert result.returncode == expected and not result.stdout and not result.stderr, result
+
+        sources = [OrderSource(sys.argv[3], c['arrival_date'], c['building'], n) for n, c in enumerate(contexts)]
+        source = sources[0]
+        for n, src in enumerate(sources):
+            ledger.step(fixture='wire', wire=src.response(), root=src.root, index=n)
+        service = ArrivalService(ledger, Provider(contexts), sender, root, refresh_stale=True)
         host = ArrivalHost(grants, service)
         server = Server(root / "host.sock", host)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -133,12 +172,29 @@ def main():
                 plugin.register(mounted)
                 result = json.loads(mounted.tools["qintopia_resident_arrival"]({"case_ref": contexts[0]["case_ref"]}))
                 assert result.get("ok") and result["result"]["status"] == "awaiting_card", result
-                host.once()
+                tick()
                 assert [c[1] for c in sender.calls] == ["text", "text"]
-                host.once()
-                assert len(sender.calls) == 2
+                tick()
+                assert len(sender.calls) == 2 and not source.reads
                 ledger.step(fixture="card", index=0)
-                host.once()
+                source.mode = 'moved'
+                tick(expected=3)
+                assert source.reads == [('moved', True)] and len(sender.calls) == 2
+                ledger.step(fixture='expire')
+                for mode in ('unavailable', 'stale', 'moved', 'cancelled'):
+                    source.mode = mode
+                    tick(expected=3)
+                    assert len(sender.calls) == 2 and source.reads[-1] == (mode, True), (mode, sender.calls, source.reads)
+                source.mode = 'same'
+                server.shutdown()
+                server.server_close()
+                thread.join()
+                ready = mp.Event()
+                replacement = mp.Process(target=restarted_host, args=(root, sys.argv[1], contexts, sender.calls, ready))
+                replacement.start()
+                assert ready.wait(10), 'isolated host did not restart'
+                tick()
+                assert source.reads == [(mode, True) for mode in ('moved', 'unavailable', 'stale', 'moved', 'cancelled', 'same')]
                 assert sender.calls[-1][:2] == (contexts[0]["target"], "image")
                 ledger.step(fixture="card", index=0, replace=True)
                 host.once()
@@ -154,6 +210,7 @@ def main():
                     socket_path=str(root / "host.sock"), server_uid=os.geteuid(), credential_file=credentials)
                 assert revoked.get("error") == "not_authorized", revoked
                 ledger.step(fixture="card", index=1)
+                tick(expected=1)
                 assert host.once() == [] and len(sender.calls) == 3
                 config["profiles"]["erhua"]["enabled"] = True
                 save()
@@ -166,9 +223,15 @@ def main():
                 host.once()
                 assert len(sender.calls) == 4
         finally:
-            server.shutdown()
-            server.server_close()
-            thread.join()
+            if thread.is_alive():
+                server.shutdown()
+                server.server_close()
+                thread.join()
+            if replacement is not None:
+                replacement.terminate()
+                replacement.join(5)
+            for src in sources:
+                src.close()
         print(json.dumps({"sent_parts": [c[1] for c in sender.calls], "targets": [c["target"] for c in contexts],
                           "profile_lifecycle": "mount-unmount-remount"}))
 

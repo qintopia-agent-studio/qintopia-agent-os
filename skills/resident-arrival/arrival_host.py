@@ -1,5 +1,7 @@
 """Socket requests and bounded worker ticks share the same Profile authorization."""
 import argparse
+from collections import Counter
+from arrival_access import TOKEN, host_frame
 import json
 import os
 from pathlib import Path
@@ -20,6 +22,21 @@ class ArrivalHost:
         self.grants_file, self.service = grants_file, service
 
     def invoke(self, request, uid):
+        if isinstance(request, dict) and set(request) == {"version", "operation", "profile", "token"}:
+            if (type(request["version"]) is not int or request["version"] != 1 or request["operation"] != "tick"
+                    or type(uid) is not int or not isinstance(request["token"], str) or not TOKEN.fullmatch(request["token"])):
+                return {"ok": False, "error": "invalid_envelope"}
+            try:
+                grant = Grant(self.grants_file, request["profile"], uid, request["token"], worker=True)
+                grant()
+                results = self.once(grant)
+                grant()
+                counts = Counter(row["status"] for row in results)
+                return {"ok": True, "result": {"counts": dict(counts)}}
+            except PermissionError:
+                return {"ok": False, "error": "not_authorized"}
+            except Exception:
+                return {"ok": False, "error": "host_result_unconfirmed"}
         if (not isinstance(request, dict) or set(request) != {"version", "profile", "token", "turn", "arguments"}
                 or type(request["version"]) is not int or request["version"] != 1):
             return {"ok": False, "error": "invalid_envelope"}
@@ -38,11 +55,11 @@ class ArrivalHost:
         except Exception:
             return {"ok": False, "error": "host_result_unconfirmed"}
 
-    def once(self):
-        config = unique_json(private_file(self.grants_file))
+    def once(self, scheduled_grant=None):
+        profiles = [scheduled_grant()] if scheduled_grant else unique_json(private_file(self.grants_file))["profiles"]
         results = []
-        for profile in config["profiles"]:
-            grant = Grant(self.grants_file, profile, worker=True)
+        for profile in profiles:
+            grant = scheduled_grant or Grant(self.grants_file, profile, worker=True)
             try:
                 grant()
             except PermissionError:
@@ -113,8 +130,21 @@ def main():
     parser = argparse.ArgumentParser(description="办理受权的排房预告，不制作卡片")
     parser.add_argument("--config", required=True)
     parser.add_argument("--once", action="store_true", help="执行一次有界轮次，处理排房事项及已归档补卡")
+    parser.add_argument("--request-tick", action="store_true", help="仅请求受权二花后台一轮；不加载渠道配置")
     args = parser.parse_args()
     config = unique_json(private_file(args.config))
+    if args.request_tick:
+        if args.once or set(config) != {"enabled", "socket", "server_uid", "credential_file"}:
+            raise SystemExit(2)
+        if config["enabled"] is not True:
+            return
+        reply = host_frame({"operation": "tick"}, "erhua", config["socket"], config["server_uid"], config["credential_file"])
+        if reply.get("ok") is not True:
+            raise SystemExit(1)
+        counts = reply["result"]["counts"]
+        if set(counts) - {"complete", "awaiting_card"}:
+            raise SystemExit(3)
+        return
     if (config.get("enabled") is not True
             or config.get("ledger_environment", {}).get("QINTOPIA_RESIDENT_ARRIVAL_MODE") != "live"):
         raise ArrivalError("disabled")

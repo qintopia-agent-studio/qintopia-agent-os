@@ -245,6 +245,23 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(grant(), "erhua")
         self.assertEqual(worker(), "erhua")
 
+    def test_tick_identity_is_separate_and_revocable(self):
+        service = types.SimpleNamespace(ledger=ScriptedLedger([('pending', {'cases': []})]))
+        host = ArrivalHost(self.grants_path, service)
+        uid, token = os.geteuid(), 'd' * 64
+        req = {'version': 1, 'operation': 'tick', 'profile': 'erhua', 'token': token}
+        self.assertFalse(host.invoke(req, uid)['ok'])
+        entry = self.config['profiles']['erhua']
+        entry.update(scheduler_uid=uid, scheduler_token_sha256=digest(token.encode()))
+        self.save()
+        for value, caller in ((req, uid + 1), ({**req, 'profile': 'silaoshi'}, uid), ({**req, 'token': self.token}, uid), ({**req, 'target': TARGET}, uid)):
+            self.assertFalse(host.invoke(value, caller)['ok'])
+        self.assertEqual(host.invoke(req, uid), {'ok': True, 'result': {'counts': {}}})
+        entry['worker_enabled'] = False
+        self.save()
+        self.assertFalse(host.invoke(req, uid)['ok'])
+        self.assertEqual(len(service.ledger.calls), 1)
+
     def test_forged_profile_token_and_model_destinations_rejected(self):
         with self.assertRaises(PermissionError):
             Grant(self.grants_path, "silaoshi", os.geteuid(), self.token, TURN)()
