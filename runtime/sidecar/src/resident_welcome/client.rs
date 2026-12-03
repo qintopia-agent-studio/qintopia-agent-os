@@ -55,7 +55,10 @@ pub struct Client {
     http: crate::bounded_http::HttpClient,
 }
 impl Client {
-    #[cfg(feature = "welcome-synthetic-driver")]
+    #[cfg(any(
+        feature = "welcome-synthetic-driver",
+        all(test, feature = "postgres-integration-tests")
+    ))]
     pub(super) fn synthetic(
         root: &str,
         token: String,

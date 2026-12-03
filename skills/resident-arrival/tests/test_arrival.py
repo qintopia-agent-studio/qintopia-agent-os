@@ -245,6 +245,80 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(grant(), "erhua")
         self.assertEqual(worker(), "erhua")
 
+    def test_denied_first_building_does_not_skip_second(self):
+        second_case = str(UUID(int=5))
+        first = {**context(), "target": str(UUID(int=6))}
+        second = {**context(), "building": "二栋", "case_ref": second_case}
+        entry = self.config["profiles"]["erhua"]
+        entry["routes"] = {"二栋": TARGET}
+        self.save()
+        ledger = ScriptedLedger([("pending", {"cases": [CASE, second_case]}), ("context", first),
+            ("context", second), ("context", second), ("context", second),
+            ("begin", {"status": "started", "attempt": ATTEMPT}),
+            ("context", {**second, "parts": {"text": "sending"}}), ("finish", {"status": "sent"}),
+            ("context", {**second, "parts": {"text": "sent"}})])
+        sender = Sender()
+        host = ArrivalHost(self.grants_path, ArrivalService(ledger, Source(), sender, self.root))
+        result = host.once(Grant(self.grants_path, "erhua", worker=True))
+        self.assertEqual(result, [{"case_ref": CASE, "status": "not_authorized"},
+                                  {"case_ref": second_case, "status": "awaiting_card"}])
+        self.assertEqual([(target, part) for target, part, *_ in sender.calls], [(TARGET, "text")])
+        self.assertFalse(ledger.responses)
+
+    def test_worker_revoked_during_batch_stops_remaining_cases(self):
+        cases = [CASE, str(UUID(int=5))]
+        ledger = ScriptedLedger([('pending', {'cases': cases})])
+        attempted = []
+
+        def process(case, grant):
+            attempted.append(case)
+            self.config['profiles']['erhua']['worker_enabled'] = False
+            self.save()
+            grant('一栋', TARGET)
+            self.fail('revoked worker must not proceed')
+
+        host = ArrivalHost(self.grants_path, types.SimpleNamespace(ledger=ledger, process=process))
+        self.assertEqual(host.once(Grant(self.grants_path, 'erhua', worker=True)),
+                         [{'case_ref': CASE, 'status': 'not_authorized'}])
+        self.assertEqual(attempted, [CASE])
+
+    def test_tick_identity_is_separate_and_revocable(self):
+        service = types.SimpleNamespace(ledger=ScriptedLedger([('pending', {'cases': []})]))
+        host = ArrivalHost(self.grants_path, service)
+        uid, token = os.geteuid(), 'd' * 64
+        req = {'version': 1, 'operation': 'tick', 'profile': 'erhua', 'token': token}
+        self.assertFalse(host.invoke(req, uid)['ok'])
+        entry = self.config['profiles']['erhua']
+        entry.update(scheduler_uid=uid, scheduler_token_sha256=digest(token.encode()))
+        self.save()
+        for value, caller in ((req, uid + 1), ({**req, 'profile': 'silaoshi'}, uid), ({**req, 'token': self.token}, uid), ({**req, 'target': TARGET}, uid)):
+            self.assertFalse(host.invoke(value, caller)['ok'])
+        self.assertEqual(host.invoke(req, uid), {'ok': True, 'result': {'counts': {}}})
+        entry['worker_enabled'] = False
+        self.save()
+        self.assertFalse(host.invoke(req, uid)['ok'])
+        self.assertEqual(len(service.ledger.calls), 1)
+
+    def test_scheduler_rotation_stops_active_tick(self):
+        uid, token = os.geteuid(), 'd' * 64
+        entry = self.config['profiles']['erhua']
+        entry.update(scheduler_uid=uid, scheduler_token_sha256=digest(token.encode()))
+        self.save()
+        attempted = []
+
+        def process(case, grant):
+            attempted.append(case)
+            entry['scheduler_token_sha256'] = digest(b'replacement')
+            self.save()
+            grant('一栋', TARGET)
+            self.fail('rotated scheduler reached send')
+
+        ledger = ScriptedLedger([('pending', {'cases': [CASE, str(UUID(int=5))]})])
+        host = ArrivalHost(self.grants_path, types.SimpleNamespace(ledger=ledger, process=process))
+        reply = host.invoke({'version': 1, 'operation': 'tick', 'profile': 'erhua', 'token': token}, uid)
+        self.assertEqual(reply, {'ok': False, 'error': 'not_authorized'})
+        self.assertEqual(attempted, [CASE])
+
     def test_forged_profile_token_and_model_destinations_rejected(self):
         with self.assertRaises(PermissionError):
             Grant(self.grants_path, "silaoshi", os.geteuid(), self.token, TURN)()

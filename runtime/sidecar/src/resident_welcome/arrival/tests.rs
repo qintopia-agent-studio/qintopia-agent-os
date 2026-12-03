@@ -124,7 +124,7 @@ async fn card(f: &Fixture, n: usize, replace: bool) -> Result<Uuid> {
         "feishu-base://resident-welcome/{}/{}/{}",
         row.get::<Uuid, _>("application_id"),
         artifact,
-        digest(b"simulated-attachment")
+        digest(format!("simulated-recArrival{n}").as_bytes())
     );
     sqlx::query("INSERT INTO qintopia_agent_os.artifacts(id,work_item_id,artifact_type,created_by_agent,content_hash,artifact_uri,metadata) VALUES($1,$2,'welcome_card','silaoshi',$3,$4,$5)")
         .bind(artifact).bind(work).bind(digest(&png)).bind(&storage).bind(json!({"shared_archive_resource":"2".repeat(64)})).execute(&mut *tx).await?;
@@ -340,12 +340,15 @@ async fn resident_arrival_postgres_profile_journey() -> Result<()> {
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../skills/resident-arrival/tests/ledger_journey.py");
     let path = socket.clone();
+    let source = f.seed["source"].as_str().unwrap().to_owned();
+    let mut read_roots = std::collections::HashMap::new();
     let task = tokio::task::spawn_blocking(move || {
         std::process::Command::new("python3")
             .arg("-B")
             .arg(script)
             .arg(path)
             .arg(configs.to_string())
+            .arg(source)
             .env_remove("PYTHONPATH")
             .output()
     });
@@ -362,7 +365,24 @@ async fn resident_arrival_postgres_profile_journey() -> Result<()> {
                 reader.read_line(&mut line).await?;
                 ensure!(line.len()<=8192,"fixture_frame_limit");
                 let value:Value=serde_json::from_str(&line)?;
-                let result=if value["fixture"]=="card" {
+                let result=if value["fixture"]=="wire" {
+                    use crate::resident_welcome::projection;
+                    let source=f.seed["source"].as_str().unwrap();
+                    let n=value["index"].as_u64().unwrap() as usize;
+                    ensure!(n<2,"fixture_index");
+                    let wire=projection::order(&value["wire"],source,"fixture-property",Some(&format!("synthetic-order-{n}")))?;
+                    let snap=projection::normalize(&wire)?;
+                    let updated=sqlx::query("UPDATE qintopia_agent_os.welcome_source_versions SET projection=$2,projection_hash=$3 WHERE source_instance=$1 AND property_id='fixture-property' AND aggregate_type='order' AND aggregate_id=$5 AND revision=$4::numeric")
+                        .bind(source).bind(json!(snap)).bind(&snap.source_hash).bind(&snap.revision).bind(&snap.order).execute(&f.welcome.pool).await?;
+                    ensure!(updated.rows_affected()==1,"fixture_revision");
+                    read_roots.insert(case(&f,n),value["root"].as_str().unwrap().to_owned()); Ok(json!({}))
+                } else if value["fixture"]=="expire" {
+                    sqlx::query("UPDATE qintopia_agent_os.welcome_source_versions SET projection=jsonb_set(projection,'{observed_at}',to_jsonb(clock_timestamp()-interval '2 minutes')) WHERE source_instance=$1 AND aggregate_type='order' AND aggregate_id='synthetic-order-0'")
+                        .bind(f.seed["source"].as_str().unwrap()).execute(&f.welcome.pool).await?; Ok(json!({}))
+                } else if value["operation"]=="refresh" {
+                    let root=read_roots[&id(&value["case_ref"])].clone();
+                    crate::resident_welcome::arrival::fixture_refresh(&f.welcome.pool,&f.tenant,value,root).await
+                } else if value["fixture"]=="card" {
                     let n=value["index"].as_u64().unwrap() as usize;
                     ensure!(n<2,"fixture_index");
                     card(&f,n,value["replace"]==true).await.map(|v|json!({"artifact":v}))

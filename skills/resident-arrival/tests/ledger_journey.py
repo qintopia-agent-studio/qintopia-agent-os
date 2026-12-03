@@ -5,8 +5,11 @@ import hashlib
 import importlib.util
 import json
 import os
+import multiprocessing
 from pathlib import Path
 import socket
+import subprocess
+from pms_fixture import OrderSource
 import sys
 import tempfile
 import threading
@@ -18,6 +21,8 @@ sys.path.insert(0, str(ROOT))
 from arrival_access import ArrivalError, request_host
 from arrival_host import ArrivalHost, Server
 from arrival_service import ArrivalService
+sys.path.insert(0, str(ROOT.parent / "resident-welcome-card"))
+from adapters import FeishuWelcomeStore, RegisteredWeComSender
 
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+BhcAAAAAASUVORK5CYII=")
 
@@ -40,21 +45,26 @@ class DatabaseLedger:
         return reply["result"]
 
 
-class Provider:
+class Provider(FeishuWelcomeStore):
     def __init__(self, contexts):
         self.contexts = {item["record"]: item for item in contexts}
+        self.resource_sha256 = contexts[0]["resource_sha256"]
+        self.card_field = "fldSimulatedCard"
 
-    def arrival_material(self, record):
+    def _read_row(self, record):
         item = self.contexts[record]
-        return {"consent": True, "field_hash": item["field_hash"], "resource_sha256": item["resource_sha256"],
-                "material": {"花名": "模拟小禾", "自我介绍": "喜欢散步，期待认识朋友。", "手机号码": "13800138000"}}
+        fields = {"花名": "模拟" + record, "自我介绍": "喜欢散步，期待认识朋友。", "手机号码": "13800138000"}
+        return fields, {"valid": True, "consent_active": True, "field_hash": item["field_hash"]}
 
-    def reconcile(self, record, digest, output, token_hash):
-        assert record in self.contexts
-        assert digest == hashlib.sha256(PNG).hexdigest()
-        assert token_hash == hashlib.sha256(b"simulated-attachment").hexdigest()
-        output.write_bytes(PNG)
-        return "simulated-attachment"
+    def _field_files(self, record, field):
+        assert record in self.contexts and field == self.card_field
+        return [("simulated-" + record, len(PNG))]
+
+    def _download(self, record, token, directory):
+        assert token == "simulated-" + record
+        path = directory / "original.png"
+        path.write_bytes(PNG)
+        return path
 
     def render(self, *_):
         raise AssertionError("forwarding must not render")
@@ -63,34 +73,45 @@ class Provider:
         raise AssertionError("forwarding must not publish photos")
 
 
-class Sender:
+class Sender(RegisteredWeComSender):
     def __init__(self, contexts):
-        self.routes = {item["target"]: (item["namespace"], item["conversation"]) for item in contexts}
+        receiver = ROOT / "tests" / "simulated_receiver.py"
+        program = {"script": str(receiver), "sha256": hashlib.sha256(receiver.read_bytes()).hexdigest()}
+        targets = {item["target"]: {"namespace": item["namespace"], "conversation_ref": item["conversation"],
+                   "allowed_profiles": ["erhua"], "text": program, "image": program} for item in contexts}
+        self.residents = {item["target"]: "模拟" + item["record"] for item in contexts}
+        super().__init__({"python": sys.executable, "targets": targets})
         self.calls = []
 
-    def target_binding(self, target, profile):
-        return self.routes.get(target) if profile == "erhua" else None
-
-    def manual_route(self, _):
-        return None
-
     def __call__(self, target, part, content, attempt):
-        assert target in self.routes
         value = content if part == "text" else content.read_bytes()
         if part == "text":
-            assert "预计于" in value and "13800138000" not in value and "已入住" not in value
+            assert value.startswith(self.residents[target] + "预计于") and "13800138000" not in value and "已入住" not in value
         else:
             assert value == PNG
+        receipt = super().__call__(target, part, content, attempt)
         self.calls.append((target, part, attempt))
-        return "simulated-provider-receipt-" + attempt
+        return receipt
+
+
+def restarted_host(root, path, contexts, calls, ready):
+    sender = Sender(contexts)
+    sender.calls = calls
+    service = ArrivalService(DatabaseLedger(path), Provider(contexts), sender, root, refresh_stale=True)
+    with Server(root / 'host.sock', ArrivalHost(root / 'grants.json', service)) as server:
+        ready.set()
+        server.serve_forever()
 
 
 def main():
     contexts = json.loads(sys.argv[2])
     ledger = DatabaseLedger(sys.argv[1])
-    with tempfile.TemporaryDirectory() as directory:
+    mp = multiprocessing.get_context('spawn')
+    with tempfile.TemporaryDirectory() as directory, mp.Manager() as manager:
         root = Path(directory)
         sender = Sender(contexts)
+        sender.calls = manager.list()
+        replacement = None
         grants = root / "grants.json"
         token = "c" * 64
         credentials = root / "credential"
@@ -105,8 +126,32 @@ def main():
         def save():
             grants.write_text(json.dumps(config))
             grants.chmod(0o600)
+        tick_token = 'd' * 64
+        config['profiles']['erhua'].update(scheduler_uid=os.geteuid(), scheduler_token_sha256=hashlib.sha256(tick_token.encode()).hexdigest())
         save()
-        service = ArrivalService(ledger, Provider(contexts), sender, root)
+        tick_key = root / 'tick-credential'
+        tick_key.write_text(tick_token)
+        tick_key.chmod(0o600)
+        tick_cfg = root / 'trigger.json'
+        tick_cfg.write_text(json.dumps({'enabled': True, 'server_uid': os.geteuid(), 'socket': str(root / 'host.sock'), 'credential_file': str(tick_key)}))
+        tick_cfg.chmod(0o600)
+
+        templates = ROOT / 'tests' / 'scheduler'
+        job = json.loads((templates / 'job.template.json').read_text())
+        assert job['enabled'] is False and job['no_agent'] is True and job['deliver'] == 'local' and job['origin'] is None
+        script = root / job['script']
+        script.write_text((templates / job['script']).read_text().replace('{{REVIEWED_CLIENT}}', str(ROOT / 'arrival_host.py')).replace('{{TRIGGER_CONFIG}}', str(tick_cfg)))
+        script.chmod(0o700)
+
+        def tick(expected=0):
+            result = subprocess.run([str(script)], capture_output=True, timeout=20)
+            assert result.returncode == expected and not result.stdout and not result.stderr, result
+
+        sources = [OrderSource(sys.argv[3], c['arrival_date'], c['building'], n) for n, c in enumerate(contexts)]
+        source = sources[0]
+        for n, src in enumerate(sources):
+            ledger.step(fixture='wire', wire=src.response(), root=src.root, index=n)
+        service = ArrivalService(ledger, Provider(contexts), sender, root, refresh_stale=True)
         host = ArrivalHost(grants, service)
         server = Server(root / "host.sock", host)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -131,18 +176,46 @@ def main():
             with patch.dict(os.environ, env), patch.dict(sys.modules, {"gateway": gateway}):
                 mounted = Registry()
                 plugin.register(mounted)
+                routes = config['profiles']['erhua']['routes']
+                revoked_building = contexts[0]['building']
+                revoked_target = routes.pop(revoked_building)
+                save()
+                denied = json.loads(mounted.tools['qintopia_resident_arrival']({'case_ref': contexts[0]['case_ref']}))
+                assert denied == {'ok': False, 'error': 'not_authorized'}, denied
+                sources[1].mode = 'new_revision'
+                tick(expected=3)
+                assert not sender.calls and not source.reads
+                assert sources[1].reads == [('new_revision', True)]
+                sources[1].mode = 'same'
+                tick(expected=3)
+                tick(expected=3)
+                assert [call[:2] for call in sender.calls] == [(contexts[1]['target'], 'text')]
+                routes[revoked_building] = revoked_target
+                save()
                 result = json.loads(mounted.tools["qintopia_resident_arrival"]({"case_ref": contexts[0]["case_ref"]}))
                 assert result.get("ok") and result["result"]["status"] == "awaiting_card", result
-                host.once()
+                tick()
                 assert [c[1] for c in sender.calls] == ["text", "text"]
-                host.once()
-                assert len(sender.calls) == 2
+                tick()
+                assert len(sender.calls) == 2 and source.reads == [('same', True)]
+                source.reads.clear()
                 ledger.step(fixture="card", index=0)
-                host.once()
-                assert sender.calls[-1][:2] == (contexts[0]["target"], "image")
-                ledger.step(fixture="card", index=0, replace=True)
-                host.once()
-                assert len(sender.calls) == 3
+                source.mode = 'moved'
+                tick(expected=3)
+                assert source.reads == [('moved', True)] and len(sender.calls) == 2
+                ledger.step(fixture='expire')
+                for mode in ('unavailable', 'stale', 'new_revision', 'moved', 'cancelled'):
+                    source.mode = mode
+                    tick(expected=3)
+                    assert len(sender.calls) == 2 and source.reads[-1] == (mode, True), (mode, sender.calls, source.reads)
+                source.mode = 'same'
+                server.shutdown()
+                server.server_close()
+                thread.join()
+                ready = mp.Event()
+                replacement = mp.Process(target=restarted_host, args=(root, sys.argv[1], contexts, sender.calls, ready))
+                replacement.start()
+                assert ready.wait(10), 'isolated host did not restart'
                 config["profiles"]["erhua"]["enabled"] = False
                 save()
                 os.environ["QINTOPIA_RESIDENT_ARRIVAL_TOOL_ENABLE"] = "0"
@@ -154,21 +227,39 @@ def main():
                     socket_path=str(root / "host.sock"), server_uid=os.geteuid(), credential_file=credentials)
                 assert revoked.get("error") == "not_authorized", revoked
                 ledger.step(fixture="card", index=1)
-                assert host.once() == [] and len(sender.calls) == 3
+                tick(expected=1)
+                assert host.once() == [] and len(sender.calls) == 2
                 config["profiles"]["erhua"]["enabled"] = True
-                save()
                 os.environ["QINTOPIA_RESIDENT_ARRIVAL_TOOL_ENABLE"] = "1"
+                routes.pop(revoked_building)
+                save()
                 remounted = Registry()
                 plugin.register(remounted)
+                tick(expected=3)
+                tick(expected=3)
+                assert [call[:2] for call in sender.calls] == [(contexts[1]['target'], 'text'),
+                    (contexts[0]['target'], 'text'), (contexts[1]['target'], 'image')]
+                assert source.reads == [(mode, True) for mode in ('moved', 'unavailable', 'stale', 'new_revision', 'moved', 'cancelled')]
                 done = json.loads(remounted.tools["qintopia_resident_arrival"]({"case_ref": contexts[1]["case_ref"]}))
                 assert done.get("ok") and done["result"]["status"] == "complete", done
-                assert sender.calls[-1][:2] == (contexts[1]["target"], "image")
+                routes[revoked_building] = revoked_target
+                save()
+                tick()
+                assert source.reads[-1] == ('same', True)
+                assert sender.calls[-1][:2] == (contexts[0]['target'], 'image')
+                ledger.step(fixture='card', index=0, replace=True)
                 host.once()
                 assert len(sender.calls) == 4
         finally:
-            server.shutdown()
-            server.server_close()
-            thread.join()
+            if thread.is_alive():
+                server.shutdown()
+                server.server_close()
+                thread.join()
+            if replacement is not None:
+                replacement.terminate()
+                replacement.join(5)
+            for src in sources:
+                src.close()
         print(json.dumps({"sent_parts": [c[1] for c in sender.calls], "targets": [c["target"] for c in contexts],
                           "profile_lifecycle": "mount-unmount-remount"}))
 
