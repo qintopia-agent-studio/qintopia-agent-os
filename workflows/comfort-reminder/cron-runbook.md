@@ -73,3 +73,43 @@ python3 workflows/comfort-reminder/shadow.py \
 `python3 workflows/comfort-reminder/apply_cron.py disable`。如需撤销安装，再运行
 `python3 workflows/comfort-reminder/apply_cron.py remove`，用当前版本的脚本执行后再切回前一发布。回退保留账本、其他任务和 Profile 凭据。若提示锁正忙，等当前 Hermes
 tick 结束，回读任务状态后重试。快照同步失败时，先核对已写入的声明再重试该命令。
+
+## 秦托邦居民群投递
+
+投递使用二花自己的企微身份。运行用户在已发布的版本中操作，先验收模拟群，再只读核对二花默认群的实际 ID、企微显示名和负责人确认的目标。实际 ID 和消息回执只保存在宿主私有账本。以下命令在生产用户会话执行：
+
+```sh
+cd /home/ubuntu/qintopia-agent-os-releases/current/workflows/comfort-reminder
+/home/ubuntu/.hermes/hermes-agent/venv/bin/python resident_delivery.py enable
+systemctl --user link "$PWD/qintopia-erhua-comfort-delivery.service" "$PWD/qintopia-erhua-comfort-delivery.timer"
+systemctl --user daemon-reload
+systemctl --user enable --now qintopia-erhua-comfort-delivery.timer
+/home/ubuntu/.hermes/hermes-agent/venv/bin/python resident_delivery.py status
+```
+
+每分钟读取当前刻钟已经判完的结果。检查定时器下次运行和服务退出状态，使用 status 查看实际尝试及回执。
+
+启用本身不发消息。现场验收等待自然出现符合条件的新温度，再以同一批次的企微回执核对。撤回授权时先停止定时器和正在运行的服务，再执行 disable。已开始的尝试即使没有回执也保留：
+
+```sh
+systemctl --user disable --now qintopia-erhua-comfort-delivery.timer
+systemctl --user stop qintopia-erhua-comfort-delivery.service
+/home/ubuntu/.hermes/hermes-agent/venv/bin/python resident_delivery.py disable
+```
+
+回退发布前先撤回授权并解除两个专用单元的链接。原来的静默试判和本地记录可继续使用。
+
+## 管理者私聊配置
+
+在已审核发布中，为二花 Profile 设置 `QINTOPIA_ERHUA_COMFORT_PRIVATE_ADMIN=1`
+并按 Profile 的既有流程重载。入口要求已认证的企微回调、同一二花账号和私聊文本。所有回复回到发起人的私聊。
+
+首次绑定由操作员从已核实的身份记录取得企微账号，将它通过标准输入交给
+`python3 comfort_settings.py bind-owner`。如果身份记录不足，让负责人私聊“申请绑定舒适区负责人”，在原配置会话核对其返回的编号，再通过标准输入执行
+`python3 comfort_settings.py bind-request`。绑定只接受当前已核实的居民群，重复绑定同一身份可重试。编号不进入 Git 或群聊。
+
+同事私聊“申请管理舒适区提醒”。负责人说“查看提醒申请”，核对申请人后回复“批准申请 编号”。查看“谁能改提醒”后可回复“撤销权限 编号”。名单只列一个人时，也可以接着说“同意刚才这条申请”或“取消他的权限”。
+
+管理员私聊“把一楼的舒适范围改为22到28度，每小时提醒一次”或“把三楼改成每两小时提醒一次”，核对预览后按回复中的编号确认。并发修改使旧预览过期。
+
+规则、授权、确认和发送记录保存在私有账本。普通居民可私聊“居民群提醒开了吗”查看状态。撤下私聊入口时关闭 Profile 开关，保留已确认的提醒规则。

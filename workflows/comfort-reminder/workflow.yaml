@@ -1,18 +1,20 @@
 id: workflows/comfort-reminder
 type: workflow
-name: 二花舒适区域静默提醒
+name: 二花舒适区域提醒
 owner: PatrickLiveCool
 status: draft
 risk_level: medium
 description:
-  Read archived environmental reports, detect warming and ask Erhua to review a local
-  draft with contemporaneous evidence.
+  Compare both rooms' temperature, humidity, report gaps and previous mentions so Erhua
+  can choose one destination or skip the quarter. Store text drafts in the local
+  journal. An independently enabled sender delivers fresh invitations to the approved
+  resident group.
 source:
   path: workflows/comfort-reminder/shadow.py
   reference: area environment history and owner-reviewed November 28 and 29 replays
   disposition: adopt
 production_boundary:
-  external_sends: false
+  external_sends: true # separately enabled, one pinned resident group
   database_writes: true # local workflow ledger only
   runtime_profile: true
   secrets: true
@@ -24,4 +26,4 @@ dependencies:
   - mcp/qintopia-sensors
   - skills/qintopia-tuya-sensors
 next_actions:
-  - Confirm quiet hours and verify fresh shadow evidence after the manual release.
+  - Verify joint decisions on fresh reports after the manual release.

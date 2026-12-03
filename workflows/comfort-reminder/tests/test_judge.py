@@ -82,7 +82,8 @@ class ModelProtocol(unittest.TestCase):
         self.requests = []
         self.response_status = 200
         self.response_text = json.dumps(
-            answer("三楼活动区暖起来了。"), ensure_ascii=False
+            dict(answer("三楼活动区暖起来了。"), area="三楼晴窗山房"),
+            ensure_ascii=False,
         )
 
         class Handler(BaseHTTPRequestHandler):
@@ -134,6 +135,27 @@ class ModelProtocol(unittest.TestCase):
             "private_id": "omitted",
         }
 
+    def decide(self, notes):
+        areas = {
+            area: {
+                "coverage": "complete",
+                "temperature": {},
+                "humidity": {},
+                "device_id": "private",
+            }
+            for area in ("一楼壁炉区", "三楼晴窗山房")
+        }
+        context = {
+            "tick": 1000,
+            "areas": areas,
+            "candidates": {"三楼晴窗山房": self.candidate},
+            "feedback": [],
+            "drafts": [],
+            "last_mentioned": None,
+            **notes,
+        }
+        return judge.validate_comparison(context, judge.judge_comparison(context))
+
     def feedback(self, tick=900, **changes):
         return {
             "area": "三楼晴窗山房",
@@ -163,9 +185,7 @@ class ModelProtocol(unittest.TestCase):
                 {"tick": 1001, "area": "一楼壁炉区", "draft": "未来。"},
             ],
         }
-        self.assertEqual(
-            judge.judge(self.candidate, context)["draft"], "三楼晴窗山房暖起来了。"
-        )
+        self.assertEqual(self.decide(context)["draft"], "三楼晴窗山房暖起来了。")
         ((path, auth, body),) = self.requests
         self.assertEqual(
             (path, auth, body["model"]),
@@ -173,20 +193,39 @@ class ModelProtocol(unittest.TestCase):
         )
         self.assertNotIn("tools", body)
         inputs = json.loads(body["messages"][1]["content"])
-        self.assertEqual(inputs["feedback"], [self.feedback()])
-        self.assertEqual(inputs["drafts"], context["drafts"][:3])
-        self.assertNotIn("private_id", inputs["candidate"])
+        self.assertEqual(
+            [f["area"] for f in inputs["feedback"]], ["三楼晴窗山房", "一楼壁炉区"]
+        )
+        self.assertEqual(
+            [d["draft"] for d in inputs["drafts"]], ["早先暖过。", "别处。"]
+        )
+        self.assertEqual(inputs["last_mentioned"], inputs["drafts"][-1])
+        self.assertEqual(set(inputs["areas"]), {"一楼壁炉区", "三楼晴窗山房"})
+        self.assertNotIn("device_id", inputs["areas"]["一楼壁炉区"])
+        self.assertNotIn("private_id", inputs["candidates"]["三楼晴窗山房"])
+        self.assertIsNone(inputs["candidates"]["三楼晴窗山房"]["draft_temperature"])
+
+    def test_model_can_quote_a_fresh_sunroom_reading_above_its_limit(self):
+        self.candidate["temperature"] = 24.2
+        draft = "三楼晴窗山房窗边都有24.2度了，我倒想去翻会儿书。"
+        self.response_text = json.dumps(
+            {**answer(draft), "area": "三楼晴窗山房"}, ensure_ascii=False
+        )
+        self.assertEqual(self.decide({})["draft"], draft)
+        payload = json.loads(self.requests[0][2]["messages"][1]["content"])
+        self.assertEqual(
+            payload["candidates"]["三楼晴窗山房"]["draft_temperature"], 24.2
+        )
 
     def test_uncertain_cause_and_invalid_response(self):
         self.response_text = json.dumps(
-            answer("三楼晴窗山房这会儿的阳光正好。"), ensure_ascii=False
+            dict(answer("三楼晴窗山房这会儿的阳光正好。"), area="三楼晴窗山房"),
+            ensure_ascii=False,
         )
         with self.assertRaisesRegex(ValueError, "原因"):
-            judge.judge(self.candidate, {"feedback": [self.feedback()]})
+            self.decide({"feedback": [self.feedback()]})
         self.assertEqual(
-            judge.judge(self.candidate, {"feedback": [self.feedback(tick=1000)]})[
-                "choice"
-            ],
+            self.decide({"feedback": [self.feedback(tick=1000)]})["choice"],
             "值得招呼",
         )
         for invalid in (
@@ -196,14 +235,14 @@ class ModelProtocol(unittest.TestCase):
         ):
             self.response_text = invalid
             with self.assertRaises(ValueError):
-                judge.judge(self.candidate, {})
+                self.decide({})
 
     def test_model_failure_leaves_no_substitute_decision_or_redirect(self):
         with (
             patch.dict(os.environ, {"QINTOPIA_PROFILE_ID": "silaoshi"}),
             self.assertRaises(PermissionError),
         ):
-            judge.judge(self.candidate, {})
+            self.decide({})
         with (
             patch.dict(
                 os.environ,
@@ -211,17 +250,17 @@ class ModelProtocol(unittest.TestCase):
             ),
             self.assertRaisesRegex(ValueError, "HTTPS"),
         ):
-            judge.judge(self.candidate, {})
+            self.decide({})
         self.assertEqual(self.requests, [])
         self.response_status = 307
         with self.assertRaisesRegex(RuntimeError, "307"):
-            judge.judge(self.candidate, {})
+            self.decide({})
         self.assertEqual(len(self.requests), 1)
         with (
             patch("judge.http.client.HTTPConnection.connect", side_effect=TimeoutError),
             self.assertRaisesRegex(RuntimeError, "未得到判断"),
         ):
-            judge.judge(self.candidate, {})
+            self.decide({})
 
 
 if __name__ == "__main__":

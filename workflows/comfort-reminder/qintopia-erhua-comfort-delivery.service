@@ -1,0 +1,9 @@
+[Unit]
+Description=Erhua comfort invitations for the approved Qintopia resident group
+
+[Service]
+Type=oneshot
+UMask=0077
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/home/ubuntu/.hermes/hermes-agent/venv/bin/python -B /home/ubuntu/qintopia-agent-os-releases/current/workflows/comfort-reminder/resident_delivery.py run
+TimeoutStartSec=55

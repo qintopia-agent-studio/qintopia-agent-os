@@ -6,9 +6,13 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
+import comfort_settings
+import comparison
 import judge
 import rules
 import source
+
+MODEL_REPLAY = "model:comparison-v2"
 
 
 def connect(path):
@@ -31,6 +35,9 @@ def connect(path):
             device TEXT, state TEXT NOT NULL, candidate TEXT, context TEXT, decision TEXT,
             PRIMARY KEY(run_id,tick,area));
         CREATE INDEX IF NOT EXISTS area_history ON batches(run_id,area,tick);
+        CREATE TABLE IF NOT EXISTS comparisons (
+            run_id TEXT REFERENCES runs, tick INTEGER, status TEXT NOT NULL,
+            context TEXT NOT NULL, decision TEXT, PRIMARY KEY(run_id,tick));
         CREATE TABLE IF NOT EXISTS feedback (
             id INTEGER PRIMARY KEY, run_id TEXT REFERENCES runs, area TEXT NOT NULL,
             tick INTEGER NOT NULL, recorded_at INTEGER NOT NULL, kind TEXT NOT NULL,
@@ -55,30 +62,46 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
-def _context(db, run_id, area, tick):
+def _feedback(db, run_id, area, tick):
     notes = db.execute(
         """SELECT area,tick,recorded_at,kind,fact,timing,note FROM feedback
            WHERE run_id=? AND area=? AND recorded_at<=? AND tick<=?
            ORDER BY recorded_at DESC,id DESC LIMIT 8""",
         (run_id, area, tick, tick),
     )
+    return [dict(row) for row in notes][::-1]
+
+
+def _drafts(db, run_id, tick):
     drafts = db.execute(
         """SELECT area,tick,decision FROM batches WHERE run_id=?
-           AND tick<? AND decision IS NOT NULL ORDER BY tick DESC,rowid DESC""",
+           AND tick<? AND decision IS NOT NULL AND json_extract(decision,'$.choice')='值得招呼'
+           ORDER BY tick DESC,rowid DESC LIMIT 4""",
         (run_id, tick),
     )
-    previous = []
-    for row in drafts:
-        draft = json.loads(row["decision"])["draft"]
-        if draft:
-            previous.append({"area": row["area"], "tick": row["tick"], "draft": draft})
-            if len(previous) == 4:
-                break
-    return {"feedback": [dict(row) for row in notes][::-1], "drafts": previous[::-1]}
+    return [
+        {
+            "area": row["area"],
+            "tick": row["tick"],
+            "draft": json.loads(row["decision"])["draft"],
+        }
+        for row in drafts
+    ][::-1]
 
 
-def _prepare(db, run_id, tick, area, batch, previous, quiet):
+def _context(db, run_id, area, tick):
+    return {
+        "feedback": _feedback(db, run_id, area, tick),
+        "drafts": _drafts(db, run_id, tick),
+    }
+
+
+def _prepare(db, run_id, tick, area, batch, previous, quiet, joint, cycle=None):
     state = json.loads(previous["state"]) if previous else {}
+    visible = None
+    if joint:
+        contiguous = previous is not None and previous["tick"] == tick - source.BATCH_MS
+        visible = comparison.snapshot(state, batch, tick, contiguous)
     if previous and (
         previous["tick"] != tick - source.BATCH_MS
         or previous["device"] != batch.device
@@ -90,11 +113,18 @@ def _prepare(db, run_id, tick, area, batch, previous, quiet):
         rules.break_continuity(state)
         status = batch.status
     else:
-        candidate = rules.evaluate(state, area, tick, batch.rows, quiet=quiet)
+        candidate = rules.evaluate(
+            state, area, tick, batch.rows, quiet=quiet, cycle=cycle
+        )
         status = "quiet" if batch.rows else "empty"
+        if joint and batch.rows and not rules.in_local_window(tick, quiet):
+            status = "no_candidate"
         if candidate is not None:
             status = "ready"
-            context = _context(db, run_id, area, tick)
+            if not joint:
+                context = _context(db, run_id, area, tick)
+    if joint:
+        context = {"evidence": visible}
     db.execute(
         """INSERT OR REPLACE INTO batches
         (run_id,tick,area,status,device,state,candidate,context,decision)
@@ -112,7 +142,7 @@ def _prepare(db, run_id, tick, area, batch, previous, quiet):
     )
 
 
-def _stage(db, run_id, tick, batches, quiet, mode, judge_source):
+def _stage(db, run_id, tick, batches, quiet, mode, judge_source, joint):
     config = encode(list(quiet))
     created = db.execute(
         "INSERT OR IGNORE INTO runs VALUES (?,?,?)", (run_id, mode, config)
@@ -160,6 +190,10 @@ def _stage(db, run_id, tick, batches, quiet, mode, judge_source):
             "UPDATE batches SET status='expired' WHERE run_id=? AND tick<? AND status IN ('ready','pending')",
             (run_id, tick),
         )
+        db.execute(
+            "UPDATE comparisons SET status='expired' WHERE run_id=? AND tick<? AND status='pending'",
+            (run_id, tick),
+        )
         # A retry of an incomplete current tick can still need the previous state.
         # Historical reports retain evidence and decisions but do not duplicate the
         # rolling raw-temperature buffer in every quarter-hour entry.
@@ -168,6 +202,10 @@ def _stage(db, run_id, tick, batches, quiet, mode, judge_source):
                SELECT MAX(tick) FROM batches WHERE run_id=? AND tick<?)""",
             (run_id, run_id, last),
         )
+    if db.execute(
+        "SELECT 1 FROM comparisons WHERE run_id=? AND tick=?", (run_id, tick)
+    ).fetchone():
+        return
     for area in source.AREAS:
         existing = db.execute(
             "SELECT status FROM batches WHERE run_id=? AND tick=? AND area=?",
@@ -184,7 +222,15 @@ def _stage(db, run_id, tick, batches, quiet, mode, judge_source):
                WHERE run_id=? AND tick<? AND area=? ORDER BY tick DESC LIMIT 1""",
             (run_id, tick, area),
         ).fetchone()
-        _prepare(db, run_id, tick, area, batches[area], previous, quiet)
+        cycle = None
+        if (
+            joint
+            and mode == "shadow"
+            and run_id == "shadow"
+            and comfort_settings.binding(db)
+        ):
+            cycle = comfort_settings.cycle(db, area, tick)
+        _prepare(db, run_id, tick, area, batches[area], previous, quiet, joint, cycle)
 
 
 def _freeze_group_context(db, run_id, tick, area):
@@ -214,9 +260,9 @@ def _freeze_group_context(db, run_id, tick, area):
         )
 
 
-def _suppression(candidate, mode, quiet):
-    if mode == "shadow":
-        now = source.now_ms()
+def _suppression(candidate, mode, quiet, as_of=None):
+    if mode == "shadow" or as_of is not None:
+        now = source.now_ms() if mode == "shadow" else as_of
         if rules.in_local_window(now, quiet):
             return "quiet"
         if (
@@ -227,8 +273,146 @@ def _suppression(candidate, mode, quiet):
     return None
 
 
+def _freeze_comparison(db, run_id, tick, mode, quiet, as_of):
+    key = (run_id, tick)
+    if db.execute(
+        "SELECT 1 FROM comparisons WHERE run_id=? AND tick=?", key
+    ).fetchone():
+        return
+    rows = db.execute(
+        "SELECT area,status,context,candidate FROM batches WHERE run_id=? AND tick=?",
+        key,
+    ).fetchall()
+    # A tick written by the previous version may already have an area decision.
+    # Preserve it and never create a second draft during an upgrade.
+    if not all("evidence" in json.loads(row["context"] or "{}") for row in rows):
+        db.execute(
+            "UPDATE batches SET status='expired' WHERE run_id=? AND tick=? AND status IN ('ready','pending')",
+            key,
+        )
+        return
+    areas, candidates = {}, {}
+    for row in rows:
+        area = row["area"]
+        areas[area] = json.loads(row["context"])["evidence"]
+        if row["status"] != "ready":
+            continue
+        candidate = json.loads(row["candidate"])
+        status = _suppression(candidate, mode, quiet, as_of)
+        if status is None:
+            candidates[area] = candidate
+        db.execute(
+            "UPDATE batches SET status=? WHERE run_id=? AND tick=? AND area=?",
+            (status or "pending", *key, area),
+        )
+    if not candidates:
+        return
+    if any(c.get("cycle") for c in candidates.values()):
+        drafts = [
+            dict(row)
+            for row in db.execute(
+                """
+            SELECT a.area,a.tick,json_extract(c.decision,'$.draft') AS draft
+            FROM resident_attempts a JOIN comparisons c ON c.tick=a.tick AND c.run_id=?
+            WHERE a.status='accepted' AND a.receipt IS NOT NULL AND a.tick<?
+            ORDER BY a.tick DESC LIMIT 4""",
+                (run_id, tick),
+            )
+        ][::-1]
+    else:
+        drafts = _drafts(db, run_id, tick)
+    feedback = [
+        f
+        for area in source.AREAS
+        for f in _feedback(db, run_id, area, tick)
+        if f["fact"] in ("确认", "否认") or f["timing"] != "未知"
+    ]
+    context = {
+        "tick": tick,
+        "snapshot_ms": as_of if mode == "replay" else source.now_ms(),
+        "areas": areas,
+        "candidates": candidates,
+        "last_mentioned": drafts[-1] if drafts else None,
+        "drafts": drafts,
+        "feedback": sorted(feedback, key=lambda f: f["recorded_at"]),
+    }
+    db.execute(
+        "INSERT INTO comparisons VALUES (?,?,'pending',?,NULL)", (*key, encode(context))
+    )
+
+
+def _review_comparison(db, run_id, tick, decide, mode, quiet):
+    key = (run_id, tick)
+    with transaction(db):
+        row = db.execute(
+            "SELECT context FROM comparisons WHERE run_id=? AND tick=? AND status='pending'",
+            key,
+        ).fetchone()
+        if row is None:
+            return
+        context = json.loads(row["context"])
+        as_of = context.get("snapshot_ms")
+        candidates = context["candidates"]
+        status = next(
+            (
+                s
+                for c in candidates.values()
+                if (s := _suppression(c, mode, quiet, as_of))
+            ),
+            None,
+        )
+        decision = None
+        if status is None:
+            output = judge.validate_comparison(context, decide(context))
+            target = output["area"]
+            relevant = [candidates[target]] if target else candidates.values()
+            status = next(
+                (s for c in relevant if (s := _suppression(c, mode, quiet, as_of))),
+                None,
+            )
+            if status is None:
+                decision = output
+        for area, candidate in candidates.items():
+            state = json.loads(
+                db.execute(
+                    "SELECT state FROM batches WHERE run_id=? AND tick=? AND area=?",
+                    (*key, area),
+                ).fetchone()[0]
+            )
+            selected = decision is not None and decision["area"] == area
+            if decision is not None:
+                rules.apply_decision(
+                    state, candidate, decision if selected else {"choice": "略过"}
+                )
+            elif status == "quiet":
+                state.pop("pending", None)
+            db.execute(
+                "UPDATE batches SET state=?,status=?,decision=? WHERE run_id=? AND tick=? AND area=?",
+                (
+                    encode(state),
+                    status or ("decided" if selected else "compared"),
+                    encode(decision) if selected else None,
+                    *key,
+                    area,
+                ),
+            )
+        db.execute(
+            "UPDATE comparisons SET status=?,decision=? WHERE run_id=? AND tick=?",
+            (status or "decided", encode(decision) if decision else None, *key),
+        )
+
+
 def run_tick(
-    db, run_id, tick, batches, *, quiet, decide, mode="replay", judge_source="model"
+    db,
+    run_id,
+    tick,
+    batches,
+    *,
+    quiet,
+    decide=None,
+    group_decide=None,
+    mode="replay",
+    judge_source="model",
 ):
     """Freeze evidence, then commit each review once. A failed review remains retryable."""
     if (
@@ -239,9 +423,15 @@ def run_tick(
         or tick <= 0
         or tick % source.BATCH_MS
         or mode not in ("replay", "shadow")
+        or (decide is None) == (group_decide is None)
         or not isinstance(judge_source, str)
         or not (
             judge_source == "model"
+            or (
+                mode == "replay"
+                and group_decide is not None
+                and judge_source == MODEL_REPLAY
+            )
             or (
                 mode == "replay"
                 and re.fullmatch(r"reviewed:[0-9a-f]{64}", judge_source)
@@ -255,8 +445,15 @@ def run_tick(
         raise ValueError("无效的运行标识、批次、区域或静默时段。")
     if mode == "shadow" and tick != source.current_tick():
         raise ValueError("当前静默运行不能回放过时批次。")
+    joint = group_decide is not None
+    as_of = batches[source.AREAS[0]].as_of_ms
     with transaction(db):
-        _stage(db, run_id, tick, batches, quiet, mode, judge_source)
+        _stage(db, run_id, tick, batches, quiet, mode, judge_source, joint)
+        if joint:
+            _freeze_comparison(db, run_id, tick, mode, quiet, as_of)
+    if joint:
+        _review_comparison(db, run_id, tick, group_decide, mode, quiet)
+        return records(db, run_id, tick=tick)
     for area in source.AREAS:
         _freeze_group_context(db, run_id, tick, area)
         with transaction(db):
@@ -334,6 +531,25 @@ def records(db, run_id, *, tick=None):
             },
         )
         for r in rows
+    ]
+
+
+def comparisons(db, run_id, tick=None):
+    sql = "SELECT tick,status,context,decision FROM comparisons WHERE run_id=?"
+    params = [run_id]
+    if tick is not None:
+        sql += " AND tick=?"
+        params.append(tick)
+    return [
+        {
+            "tick": tick_ms,
+            "status": status,
+            "context": json.loads(context),
+            "decision": json.loads(decision) if decision else None,
+        }
+        for tick_ms, status, context, decision in db.execute(
+            sql + " ORDER BY tick", params
+        )
     ]
 
 

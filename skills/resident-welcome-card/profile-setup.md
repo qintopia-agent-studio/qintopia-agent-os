@@ -22,6 +22,9 @@ python3 -B skills/resident-welcome-card/welcome_host.py --config /etc/qintopia/w
 
 服务管理器创建服务进程拥有的运行目录，仅允许该进程写入。socket 权限为 0660，所属 Unix 组允许网关连接。
 
+服务进程看到的 `/etc/qintopia` 仅包含只读挂载的 `welcome-card`
+子目录。管理员在宿主的专用目录原子替换授权文件，进程在下次请求时读取新文件。配置中的飞书、渲染及渠道依赖路径须在该服务的视图内可访问。[首次安装预检](../../docs/reports/2026-12-02-welcome-card-config-mount.md)
+
 配置、授权及凭据通过受保护的根目录或服务账户私有目录交付。文件权限为 0600 或 0400，各级路径不得经过软链接。将后台数据库和飞书身份与网关的文件工具、终端及子进程隔离。
 
 主机配置包含以下字段。

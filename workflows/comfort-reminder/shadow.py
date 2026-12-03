@@ -110,6 +110,7 @@ def main(argv=None):
             return {
                 "run": ledger.run_info(db, args.run),
                 "records": ledger.records(db, args.run),
+                "comparisons": ledger.comparisons(db, args.run),
                 "feedback": ledger.feedbacks(db, args.run),
             }
         if args.action == "feedback":
@@ -127,11 +128,13 @@ def main(argv=None):
 
         expected = {}
         judge_source = "model"
-        decide = judge.judge
+        decide = None
         if args.action == "replay":
             if args.end <= args.start or args.end > source.current_tick():
                 raise ValueError("需要截止于最后一个完整批次或更早的正向时段")
             ticks = range(args.start + source.BATCH_MS, args.end + 1, source.BATCH_MS)
+            if args.model:
+                judge_source = ledger.MODEL_REPLAY
             if args.decisions:
                 decide, expected, judge_source = recorded_judge(
                     args.decisions, args.start, args.end
@@ -146,7 +149,9 @@ def main(argv=None):
                 batches = source.read_batch(
                     pg,
                     tick,
-                    mode=args.action,
+                    mode="as_of"
+                    if args.action == "replay" and args.model
+                    else args.action,
                     devices=devices,
                     wait_seconds=60 if args.action == "shadow" else 0,
                 )
@@ -157,6 +162,7 @@ def main(argv=None):
                     batches,
                     quiet=args.quiet,
                     decide=decide,
+                    group_decide=judge.judge_comparison if decide is None else None,
                     mode=args.action,
                     judge_source=judge_source,
                 )
@@ -170,8 +176,12 @@ def main(argv=None):
                     key = tick, r["area"]
                     if key in expected and r["decision"] == expected[key]:
                         matched.add(key)
-                    summary["judgments"] += 1
+                    if decide is not None:
+                        summary["judgments"] += 1
                     summary["drafts"] += r["decision"]["choice"] == "值得招呼"
+                if decide is None:
+                    review = ledger.comparisons(db, args.run, tick)
+                    summary["judgments"] += bool(review and review[0]["decision"])
         missing = expected.keys() - matched
         if missing:
             raise ValueError(
