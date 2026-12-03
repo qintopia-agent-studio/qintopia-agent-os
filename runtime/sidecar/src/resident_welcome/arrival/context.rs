@@ -142,12 +142,11 @@ pub(super) async fn resolve(
     );
     if read_basis {
         ensure!(
-            scope.mode == "synthetic"
-                && !parts
-                    .as_object()
-                    .unwrap()
-                    .values()
-                    .any(|v| v == "unknown" || v == "sending"),
+            !parts
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|v| v == "unknown" || v == "sending"),
             "pms_refresh_required"
         );
         return Ok(

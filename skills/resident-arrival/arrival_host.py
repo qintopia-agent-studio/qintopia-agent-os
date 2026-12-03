@@ -156,7 +156,7 @@ def main():
     from adapters import FeishuWelcomeStore, RegisteredWeComSender
     provider = FeishuWelcomeStore(config["adapters"]["feishu"])
     sender = RegisteredWeComSender(config["adapters"]["wecom"])
-    service = ArrivalService(Ledger(config["sidecar_binary"], config["ledger_environment"]), provider, sender, config["scratch_dir"])
+    service = ArrivalService(Ledger(config["sidecar_binary"], config["ledger_environment"]), provider, sender, config["scratch_dir"], refresh_stale=True)
     host = ArrivalHost(config["grants_file"], service)
     if args.once:
         print(json.dumps({"results": host.once()}, ensure_ascii=False))

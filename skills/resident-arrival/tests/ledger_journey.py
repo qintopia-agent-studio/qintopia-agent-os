@@ -21,6 +21,8 @@ sys.path.insert(0, str(ROOT))
 from arrival_access import ArrivalError, request_host
 from arrival_host import ArrivalHost, Server
 from arrival_service import ArrivalService
+sys.path.insert(0, str(ROOT.parent / "resident-welcome-card"))
+from adapters import FeishuWelcomeStore, RegisteredWeComSender
 
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+BhcAAAAAASUVORK5CYII=")
 
@@ -43,21 +45,26 @@ class DatabaseLedger:
         return reply["result"]
 
 
-class Provider:
+class Provider(FeishuWelcomeStore):
     def __init__(self, contexts):
         self.contexts = {item["record"]: item for item in contexts}
+        self.resource_sha256 = contexts[0]["resource_sha256"]
+        self.card_field = "fldSimulatedCard"
 
-    def arrival_material(self, record):
+    def _read_row(self, record):
         item = self.contexts[record]
-        return {"consent": True, "field_hash": item["field_hash"], "resource_sha256": item["resource_sha256"],
-                "material": {"花名": "模拟小禾", "自我介绍": "喜欢散步，期待认识朋友。", "手机号码": "13800138000"}}
+        fields = {"花名": "模拟" + record, "自我介绍": "喜欢散步，期待认识朋友。", "手机号码": "13800138000"}
+        return fields, {"valid": True, "consent_active": True, "field_hash": item["field_hash"]}
 
-    def reconcile(self, record, digest, output, token_hash):
-        assert record in self.contexts
-        assert digest == hashlib.sha256(PNG).hexdigest()
-        assert token_hash == hashlib.sha256(b"simulated-attachment").hexdigest()
-        output.write_bytes(PNG)
-        return "simulated-attachment"
+    def _field_files(self, record, field):
+        assert record in self.contexts and field == self.card_field
+        return [("simulated-" + record, len(PNG))]
+
+    def _download(self, record, token, directory):
+        assert token == "simulated-" + record
+        path = directory / "original.png"
+        path.write_bytes(PNG)
+        return path
 
     def render(self, *_):
         raise AssertionError("forwarding must not render")
@@ -66,26 +73,25 @@ class Provider:
         raise AssertionError("forwarding must not publish photos")
 
 
-class Sender:
+class Sender(RegisteredWeComSender):
     def __init__(self, contexts):
-        self.routes = {item["target"]: (item["namespace"], item["conversation"]) for item in contexts}
+        receiver = ROOT / "tests" / "simulated_receiver.py"
+        program = {"script": str(receiver), "sha256": hashlib.sha256(receiver.read_bytes()).hexdigest()}
+        targets = {item["target"]: {"namespace": item["namespace"], "conversation_ref": item["conversation"],
+                   "allowed_profiles": ["erhua"], "text": program, "image": program} for item in contexts}
+        self.residents = {item["target"]: "模拟" + item["record"] for item in contexts}
+        super().__init__({"python": sys.executable, "targets": targets})
         self.calls = []
 
-    def target_binding(self, target, profile):
-        return self.routes.get(target) if profile == "erhua" else None
-
-    def manual_route(self, _):
-        return None
-
     def __call__(self, target, part, content, attempt):
-        assert target in self.routes
         value = content if part == "text" else content.read_bytes()
         if part == "text":
-            assert "预计于" in value and "13800138000" not in value and "已入住" not in value
+            assert value.startswith(self.residents[target] + "预计于") and "13800138000" not in value and "已入住" not in value
         else:
             assert value == PNG
+        receipt = super().__call__(target, part, content, attempt)
         self.calls.append((target, part, attempt))
-        return "simulated-provider-receipt-" + attempt
+        return receipt
 
 
 def restarted_host(root, path, contexts, calls, ready):
@@ -176,6 +182,11 @@ def main():
                 save()
                 denied = json.loads(mounted.tools['qintopia_resident_arrival']({'case_ref': contexts[0]['case_ref']}))
                 assert denied == {'ok': False, 'error': 'not_authorized'}, denied
+                sources[1].mode = 'new_revision'
+                tick(expected=3)
+                assert not sender.calls and not source.reads
+                assert sources[1].reads == [('new_revision', True)]
+                sources[1].mode = 'same'
                 tick(expected=3)
                 tick(expected=3)
                 assert [call[:2] for call in sender.calls] == [(contexts[1]['target'], 'text')]
@@ -186,13 +197,14 @@ def main():
                 tick()
                 assert [c[1] for c in sender.calls] == ["text", "text"]
                 tick()
-                assert len(sender.calls) == 2 and not source.reads
+                assert len(sender.calls) == 2 and source.reads == [('same', True)]
+                source.reads.clear()
                 ledger.step(fixture="card", index=0)
                 source.mode = 'moved'
                 tick(expected=3)
                 assert source.reads == [('moved', True)] and len(sender.calls) == 2
                 ledger.step(fixture='expire')
-                for mode in ('unavailable', 'stale', 'moved', 'cancelled'):
+                for mode in ('unavailable', 'stale', 'new_revision', 'moved', 'cancelled'):
                     source.mode = mode
                     tick(expected=3)
                     assert len(sender.calls) == 2 and source.reads[-1] == (mode, True), (mode, sender.calls, source.reads)
@@ -227,7 +239,7 @@ def main():
                 tick(expected=3)
                 assert [call[:2] for call in sender.calls] == [(contexts[1]['target'], 'text'),
                     (contexts[0]['target'], 'text'), (contexts[1]['target'], 'image')]
-                assert source.reads == [(mode, True) for mode in ('moved', 'unavailable', 'stale', 'moved', 'cancelled')]
+                assert source.reads == [(mode, True) for mode in ('moved', 'unavailable', 'stale', 'new_revision', 'moved', 'cancelled')]
                 done = json.loads(remounted.tools["qintopia_resident_arrival"]({"case_ref": contexts[1]["case_ref"]}))
                 assert done.get("ok") and done["result"]["status"] == "complete", done
                 routes[revoked_building] = revoked_target

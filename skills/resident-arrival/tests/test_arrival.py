@@ -299,6 +299,26 @@ class ProfileTests(unittest.TestCase):
         self.assertFalse(host.invoke(req, uid)['ok'])
         self.assertEqual(len(service.ledger.calls), 1)
 
+    def test_scheduler_rotation_stops_active_tick(self):
+        uid, token = os.geteuid(), 'd' * 64
+        entry = self.config['profiles']['erhua']
+        entry.update(scheduler_uid=uid, scheduler_token_sha256=digest(token.encode()))
+        self.save()
+        attempted = []
+
+        def process(case, grant):
+            attempted.append(case)
+            entry['scheduler_token_sha256'] = digest(b'replacement')
+            self.save()
+            grant('一栋', TARGET)
+            self.fail('rotated scheduler reached send')
+
+        ledger = ScriptedLedger([('pending', {'cases': [CASE, str(UUID(int=5))]})])
+        host = ArrivalHost(self.grants_path, types.SimpleNamespace(ledger=ledger, process=process))
+        reply = host.invoke({'version': 1, 'operation': 'tick', 'profile': 'erhua', 'token': token}, uid)
+        self.assertEqual(reply, {'ok': False, 'error': 'not_authorized'})
+        self.assertEqual(attempted, [CASE])
+
     def test_forged_profile_token_and_model_destinations_rejected(self):
         with self.assertRaises(PermissionError):
             Grant(self.grants_path, "silaoshi", os.geteuid(), self.token, TURN)()

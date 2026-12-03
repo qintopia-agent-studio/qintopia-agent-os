@@ -1,9 +1,5 @@
 //! Independent arrival forwarding; never creates or mutates a welcome card.
 mod context;
-#[cfg(any(
-    feature = "welcome-synthetic-driver",
-    all(test, feature = "postgres-integration-tests")
-))]
 mod refresh;
 use super::store::audit;
 
@@ -158,6 +154,23 @@ async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b)),
         "invalid_request"
     );
+    if req.operation == "refresh" && scope.mode == "live" {
+        return refresh::reobserve(pool, scope, req, |source, property, order| {
+            ensure!(
+                source == std::env::var("QINTOPIA_RESIDENT_ARRIVAL_SOURCE")?
+                    && property == std::env::var("QINTOPIA_RESIDENT_ARRIVAL_PROPERTY")?,
+                "permission_denied"
+            );
+            super::client::Client::new(
+                "https://pms.qintopia.cn/",
+                std::env::var("QINTOPIA_RESIDENT_ARRIVAL_READ_TOKEN")?,
+                source,
+                property,
+            )?
+            .order(&order)
+        })
+        .await;
+    }
     #[cfg(feature = "welcome-synthetic-driver")]
     if req.operation == "refresh" {
         ensure!(scope.mode == "synthetic", "disabled");
@@ -185,10 +198,6 @@ async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
         .execute(&mut *tx)
         .await?;
     let output = match req.operation.as_str() {
-        #[cfg(any(
-            feature = "welcome-synthetic-driver",
-            all(test, feature = "postgres-integration-tests")
-        ))]
         "refresh_route" => {
             let basis = context::resolve(&mut tx, scope, req, true).await?;
             json!({"building":basis["destination"]["building"], "target":basis["destination"]["target"], "basis_hash":super::digest(&serde_json::to_vec(&basis)?)})

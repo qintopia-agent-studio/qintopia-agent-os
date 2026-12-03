@@ -100,7 +100,10 @@ class ArrivalService:
         result = self.ledger.step("refresh", profile=profile, case_ref=case_ref, basis_hash=route["basis_hash"])
         if result.get("refreshed") is not True:
             raise ArrivalError("pms_refresh_required")
-        return self.context(case_ref, grant)
+        current = self.context(case_ref, grant)
+        if current["basis_hash"] != result.get("basis_hash"):
+            raise ArrivalError("source_changed")
+        return current
 
     def process(self, case_ref, grant):
         reobserved = False
@@ -115,13 +118,20 @@ class ArrivalService:
             return {"status": "unknown", "parts": current["parts"]}
         if all(current["parts"].get(p) == "sent" for p in ("text", "image")):
             return {"status": "complete", "parts": current["parts"]}
+        if self.refresh_stale and not reobserved and current["parts"].get("text") != "sent":
+            current = self.reobserve(case_ref, grant)
+            reobserved = True
+        verified_basis = current["basis_hash"] if reobserved else None
         source = self.source(current)
         for part in ("image", "text"):
             current = self.context(case_ref, grant)
             if (self.refresh_stale and not reobserved and part == "image" and current["card"] is not None
                     and current["parts"].get("text") == "sent" and current["parts"].get("image") in (None, "prepared")):
                 current = self.reobserve(case_ref, grant)
+                verified_basis = current["basis_hash"]
                 reobserved = True
+            if verified_basis is not None and current["basis_hash"] != verified_basis:
+                raise ArrivalError("source_changed")
             if any(s in ("sending", "unknown") for s in current["parts"].values()):
                 return {"status": "unknown", "parts": current["parts"]}
             if current["parts"].get(part) == "sent" or (part == "image" and current["card"] is None):

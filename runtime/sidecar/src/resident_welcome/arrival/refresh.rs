@@ -15,7 +15,6 @@ pub(super) async fn reobserve<F>(
 where
     F: FnOnce(String, String, String) -> Result<Value> + Send + 'static,
 {
-    ensure!(scope.mode == "synthetic", "disabled");
     let mut tx = pool.begin().await?;
     let basis = context::resolve(&mut tx, scope, req, true).await?;
     ensure!(
@@ -27,7 +26,6 @@ where
     );
     tx.commit().await?;
     let old: Snapshot = serde_json::from_value(basis["snapshot"].clone())?;
-    ensure!(old.source.starts_with("synthetic-"), "disabled");
     let (source, property, order) = (old.source.clone(), old.property.clone(), old.order.clone());
     let raw = tokio::task::spawn_blocking(move || get(source, property, order))
         .await?
@@ -48,7 +46,7 @@ where
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
         .bind(format!(
-            "arrival-read/{}/{}/{}",
+            "welcome-order/{}/{}/{}",
             old.source, old.property, old.order
         ))
         .execute(&mut *tx)
@@ -60,7 +58,7 @@ where
     let updated = sqlx::query("UPDATE qintopia_agent_os.welcome_source_versions SET projection=$4 WHERE source_instance=$1 AND property_id=$2 AND aggregate_type='order' AND aggregate_id=$3 AND revision=$5::numeric AND projection_hash=$6 AND NOT invalidated AND NOT conflicted")
         .bind(&old.source).bind(&old.property).bind(&old.order).bind(expected).bind(&fresh.revision).bind(&fresh.source_hash).execute(&mut *tx).await?;
     ensure!(updated.rows_affected() == 1, "source_changed");
-    context::current(&mut tx, scope, req).await?;
+    let current = context::current(&mut tx, scope, req).await?;
     tx.commit().await?;
-    Ok(json!({"refreshed":true}))
+    Ok(json!({"refreshed":true,"basis_hash":current["basis_hash"]}))
 }

@@ -1,5 +1,7 @@
 # Reports
 
+- [2026-12-03 二花排房预告隔离验收](2026-12-03-resident-arrival.md)
+
 - [2026-12-02 v0.3.14 发版说明草案与只读预检](2026-12-02-release-preflight.md)
 - [2026-12-02 欢迎卡专用配置挂载与原身份回读](2026-12-02-welcome-card-config-mount.md)
 

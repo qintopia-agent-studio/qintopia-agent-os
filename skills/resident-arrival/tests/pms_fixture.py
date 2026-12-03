@@ -48,6 +48,8 @@ class OrderSource:
         value = copy.deepcopy(self.wire)
         now = datetime.now(timezone.utc)
         value['observed_at'] = (now - timedelta(minutes=2) if self.mode == 'stale' else now).isoformat()
+        if self.mode == 'new_revision':
+            value['order_revision'] = str(int(value['order_revision']) + 1)
         if self.mode == 'moved':
             value['effective_arrangement']['intervals'][0]['building_code'] = '二栋'
         if self.mode == 'cancelled':

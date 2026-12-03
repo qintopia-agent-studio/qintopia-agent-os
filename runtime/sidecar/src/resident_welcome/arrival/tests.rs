@@ -124,7 +124,7 @@ async fn card(f: &Fixture, n: usize, replace: bool) -> Result<Uuid> {
         "feishu-base://resident-welcome/{}/{}/{}",
         row.get::<Uuid, _>("application_id"),
         artifact,
-        digest(b"simulated-attachment")
+        digest(format!("simulated-recArrival{n}").as_bytes())
     );
     sqlx::query("INSERT INTO qintopia_agent_os.artifacts(id,work_item_id,artifact_type,created_by_agent,content_hash,artifact_uri,metadata) VALUES($1,$2,'welcome_card','silaoshi',$3,$4,$5)")
         .bind(artifact).bind(work).bind(digest(&png)).bind(&storage).bind(json!({"shared_archive_resource":"2".repeat(64)})).execute(&mut *tx).await?;
