@@ -209,3 +209,9 @@ Paths below are repository-relative; Sidecar subsections use `runtime/sidecar/`.
 
 本地欢迎的脚本测试替身位于
 `fixtures/agents/erhua/welcome_runtime.py`，不代表真实 Hermes 接线或正式制卡能力。
+
+## 壁炉报警专用通知
+
+[报警工作流](../../workflows/fireplace-alarm/README.md)为二花登记独立、默认未挂载的固定群能力，仅限「秦托邦的小伙伴（新）」。管理员通过
+`control.py unmount erhua`
+停用，不改变其他权限。这不是通用发送工具。共享环境查询本身不授予群发权。

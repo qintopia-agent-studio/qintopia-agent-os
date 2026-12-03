@@ -12,6 +12,11 @@ import state
 import subscription
 
 
+def on_report(db, points, clock=state.now_ms):
+    received = clock()
+    state.apply(db, points, received)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--listen", action="store_true", help="join the configured Tuya subscription")
@@ -21,7 +26,7 @@ def main():
     db = state.connect(create=True)
     try:
         state.initialize(db, state.now_ms())
-        subscription.consume(device_id, lambda points: state.apply(db, points, state.now_ms()))
+        subscription.consume(device_id, lambda points: on_report(db, points))
     finally:
         db.close()
 
