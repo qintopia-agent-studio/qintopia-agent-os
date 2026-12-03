@@ -8,6 +8,7 @@ import os
 import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from rules import FIREPLACE, SUNROOM
@@ -216,6 +217,14 @@ def validate_comparison(context, output):
         or area not in context["candidates"]
     ):
         raise ValueError("所选区域缺少本批可用的候选。")
+    due = repeat_area(context)
+    if due and (area != due or choice != "值得招呼"):
+        raise ValueError("请为已到期且仍舒适的地点写一句新的邀请")
+    if draft and any(c.get("cycle") for c in context["candidates"].values()):
+        if re.search(r"上楼|下楼|上去|下去", draft):
+            raise ValueError("只说目的地，不预设居民所在楼层")
+        if any(draft == row.get("draft") for row in context.get("drafts", [])):
+            raise ValueError("请按二花的人格换一种说法")
     if draft:
         upstairs = THIRD_FLOOR in draft
         fireplace = "壁炉" in draft or "一楼" in draft
@@ -264,6 +273,34 @@ def _local_times(value):
                 converted[key] = _local_times(item)
         return converted
     return value
+
+
+def profile_voice(path):
+    # Select only the author's voice guidance; private identity or operations
+    # sections from the live Profile must never enter this workflow's model input.
+    selected, parts = False, []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if re.match(r"^#{1,2}(?:\s|$)", line):
+            selected = line.strip() in {"## 说话方式", "## 回复风格示例"}
+        elif selected and line.strip():
+            parts.append(line.strip())
+    if not parts:
+        raise ValueError("二花 Profile 缺少说话方式或回复风格示例")
+    return "\n".join(parts)
+
+
+def repeat_area(context):
+    candidates = context["candidates"]
+    due = [area for area, c in candidates.items() if c.get("kind") == "repeat"]
+    if not due:
+        return None
+    return min(
+        due,
+        key=lambda area: (
+            candidates[area]["cycle"]["last"]
+            + candidates[area]["cycle"]["minutes"] * 60_000
+        ),
+    )
 
 
 def judge_comparison(context):
@@ -321,10 +358,25 @@ def judge_comparison(context):
         "drafts": drafts,
         "feedback": feedback,
     }
+    prompt = COMPARISON_PROMPT
+    if any(c.get("cycle") for c in context["candidates"].values()):
+        prompt = prompt.replace(
+            "最近的草稿都是静默拟过的，作为发言节奏的参考。",
+            "最近几条记录都有群发送回执，请避免重复原话。",
+        )
+        voice = profile_voice(Path.home() / ".hermes/profiles/erhua/SOUL.md")
+        prompt += "\n所有区域都用二花的口吻，幽默而自然，换角度，避免复述。只说目的地，不预设居民要上楼或下楼。三楼说窗边。\n"
+        prompt += (
+            "以下是二花 Profile 的说话方式和风格参考，事实和输出规则仍按以上契约：\n"
+            + voice
+        )
+        if due := repeat_area(context):
+            visible["due_invitation"] = due
+            prompt += "\n本批 due_invitation 已到续提醒时间且仍舒适，选择该地点和值得招呼，即使温度平稳也邀请一次。"
     return _post(
         {
             "messages": [
-                {"role": "system", "content": COMPARISON_PROMPT},
+                {"role": "system", "content": prompt},
                 {
                     "role": "user",
                     "content": json.dumps(
