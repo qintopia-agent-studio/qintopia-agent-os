@@ -13,7 +13,7 @@ source:
   disposition: adopt
 production_boundary:
   external_sends: true
-  database_writes: false
+  database_writes: true # opt-in comfort reminder administration writes its private local ledger
   runtime_profile: true
   secrets: true
 validation:

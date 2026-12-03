@@ -10,6 +10,7 @@ import os
 import re
 import shlex
 import stat
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -169,6 +170,7 @@ DEFAULT_CONTACT_GUARD_MAX_PAGES = 20
 DEFAULT_IDENTITY_CACHE_TTL_SECONDS = 86_400
 MAX_ROOM_DISPLAY_NAME_CHARS = 200
 DEFAULT_RECENT_MESSAGE_REF_TTL_SECONDS = 600
+COMFORT_PRIVATE_WORKER = Path("/home/ubuntu/qintopia-agent-os-releases/current/workflows/comfort-reminder/comfort_settings.py")
 DEFAULT_ANSWER_CONTEXT_MCP_COMMAND = "/home/ubuntu/qintopia-agent-os-releases/current/deploy/sidecar/scripts/hermes/qintopia-context-mcp"
 DEFAULT_SPACE_TURN_POLICY_TIMEOUT_SECONDS = 0.4
 QIWE_NORMAL_FRIEND_CONTACT_TYPE = 2057
@@ -2854,10 +2856,61 @@ class QiWeAdapter(BasePlatformAdapter):
         self._auditor.record(parsed, decision="dispatch_scheduled")
         if ingress_auth_verified:
             self._chart_replies.remember(parsed.message_id, parsed.chat_id, parsed.conversation_type)
-        task = asyncio.create_task(self._dispatch_message_safe(parsed))
+        if ingress_auth_verified and self._is_comfort_private_request(parsed):
+            task = asyncio.create_task(self._reply_comfort_private(parsed))
+        else:
+            task = asyncio.create_task(self._dispatch_message_safe(parsed))
         self._dispatch_tasks.add(task)
         task.add_done_callback(self._dispatch_tasks.discard)
         return {"ok": True, "accepted": True, "triggered": True, "message_id": parsed.message_id}
+
+    def _is_comfort_private_request(self, parsed: ParsedQiWeMessage) -> bool:
+        if not (
+            os.getenv("QINTOPIA_ERHUA_COMFORT_PRIVATE_ADMIN") == "1"
+            and Path(os.getenv("HERMES_HOME", "")) == Path.home() / ".hermes/profiles/erhua"
+            and parsed.conversation_type == "direct"
+            and parsed.message_kind == "text"
+            and parsed.sender_id and parsed.guid and parsed.guid == self.qiwe.guid
+            and parsed.sender_id != os.getenv("QIWE_HOME_GROUP")
+            and not self._is_configured_group_chat(parsed.sender_id)
+        ):
+            return False
+        text = parsed.text.strip()
+        return bool(
+            re.search(r"(?:舒适区|舒适区域|秦托邦居民群|居民群|温度).{0,8}(?:提醒|管理|引导)", text)
+            or re.match(r"^(?:确认提醒|批准申请|同意申请|撤销权限|取消权限)\s*[0-9a-f]{8}[。！!]?\s*$", text)
+            or re.fullmatch(r"(?:现在|目前)?(?:是不是|是|在)?静默时段(?:吗|么|了么)?[。？！?!]?", text)
+            or re.search(r"(?:上次|上一次|最近一次).{0,5}(?:群提醒|舒适区提醒|温度提醒).{0,8}(?:发|成功|回执)", text)
+            or text.rstrip("。？！?!") in ("谁能改提醒", "查看提醒管理员", "查看提醒申请", "申请管理舒适区",
+                                          "同意刚才这条申请", "取消他的权限", "申请绑定舒适区负责人", "群提醒开了吗")
+            or (re.search(r"(?:一楼|三楼|[13]楼|壁炉区|晴窗山房)", text)
+                and re.search(r"(?:调整|改成|改为|改到|设置|设为|设成)", text)
+                and re.search(r"提醒|舒适|小时|分钟|度|℃", text))
+        )
+
+    async def _reply_comfort_private(self, parsed: ParsedQiWeMessage) -> None:
+        event = {"actor": parsed.sender_id, "guid": parsed.guid, "event": parsed.message_id,
+                 "label": parsed.sender_name, "text": parsed.text}
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, "-B", str(COMFORT_PRIVATE_WORKER), "private-chat",
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(json.dumps(event).encode()), timeout=20)
+            reply = stdout.decode().strip() if proc.returncode == 0 else ""
+        except (OSError, UnicodeError, asyncio.TimeoutError):
+            reply = ""
+        finally:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+        await self.send(parsed.sender_id, reply or "暂时读不到办理结果，请先查询当前设置。",
+                        metadata={"conversation_type": "direct", "guid": parsed.guid})
 
     def _schedule_nats_capture(
         self,

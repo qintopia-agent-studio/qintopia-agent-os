@@ -801,3 +801,5 @@ Rolling back requires a drained process and no pending transaction; older code m
 resume unknown delivery states without reconciliation. Do not restore an old ledger over
 newer send outcomes. No live enablement, resend, configuration change or production
 deployment is authorized merely by these tests passing.
+
+二花可单独启用舒适区管理私聊入口。经认证的直接消息绑定到发起人，申请、明确确认和撤权使用居民群提醒自己的授权记录。[管理与回退](../../workflows/comfort-reminder/cron-runbook.md#管理者私聊配置)

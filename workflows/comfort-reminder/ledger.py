@@ -6,6 +6,7 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
+import comfort_settings
 import comparison
 import judge
 import rules
@@ -95,7 +96,7 @@ def _context(db, run_id, area, tick):
     }
 
 
-def _prepare(db, run_id, tick, area, batch, previous, quiet, joint):
+def _prepare(db, run_id, tick, area, batch, previous, quiet, joint, cycle=None):
     state = json.loads(previous["state"]) if previous else {}
     visible = None
     if joint:
@@ -112,7 +113,9 @@ def _prepare(db, run_id, tick, area, batch, previous, quiet, joint):
         rules.break_continuity(state)
         status = batch.status
     else:
-        candidate = rules.evaluate(state, area, tick, batch.rows, quiet=quiet)
+        candidate = rules.evaluate(
+            state, area, tick, batch.rows, quiet=quiet, cycle=cycle
+        )
         status = "quiet" if batch.rows else "empty"
         if joint and batch.rows and not rules.in_local_window(tick, quiet):
             status = "no_candidate"
@@ -219,7 +222,15 @@ def _stage(db, run_id, tick, batches, quiet, mode, judge_source, joint):
                WHERE run_id=? AND tick<? AND area=? ORDER BY tick DESC LIMIT 1""",
             (run_id, tick, area),
         ).fetchone()
-        _prepare(db, run_id, tick, area, batches[area], previous, quiet, joint)
+        cycle = None
+        if (
+            joint
+            and mode == "shadow"
+            and run_id == "shadow"
+            and comfort_settings.binding(db)
+        ):
+            cycle = comfort_settings.cycle(db, area, tick)
+        _prepare(db, run_id, tick, area, batches[area], previous, quiet, joint, cycle)
 
 
 def _freeze_group_context(db, run_id, tick, area):
@@ -296,7 +307,20 @@ def _freeze_comparison(db, run_id, tick, mode, quiet, as_of):
         )
     if not candidates:
         return
-    drafts = _drafts(db, run_id, tick)
+    if any(c.get("cycle") for c in candidates.values()):
+        drafts = [
+            dict(row)
+            for row in db.execute(
+                """
+            SELECT a.area,a.tick,json_extract(c.decision,'$.draft') AS draft
+            FROM resident_attempts a JOIN comparisons c ON c.tick=a.tick AND c.run_id=?
+            WHERE a.status='accepted' AND a.receipt IS NOT NULL AND a.tick<?
+            ORDER BY a.tick DESC LIMIT 4""",
+                (run_id, tick),
+            )
+        ][::-1]
+    else:
+        drafts = _drafts(db, run_id, tick)
     feedback = [
         f
         for area in source.AREAS

@@ -97,7 +97,7 @@ def break_continuity(state):
         state.pop(key, None)
 
 
-def evaluate(state, area, tick, rows, *, quiet, daylight=(480, 1020)):
+def evaluate(state, area, tick, rows, *, quiet, daylight=(480, 1020), cycle=None):
     """Advance one area through [tick-15m, tick), returning at most one candidate.
 
     All state fits in JSON. The caller commits it with the candidate and the batch
@@ -136,7 +136,9 @@ def evaluate(state, area, tick, rows, *, quiet, daylight=(480, 1020)):
     signal = update_temperatures(state, area, sorted(temps.items()), daylight)
     reported_ms, temperature = state["recent"][-1]
     last_draft = state.get("last_draft_tick")
-    if quiet_now or (last_draft is not None and tick - last_draft < HOUR):
+    if quiet_now or (
+        cycle is None and last_draft is not None and tick - last_draft < HOUR
+    ):
         return None
 
     pending = state.get("pending")
@@ -149,7 +151,14 @@ def evaluate(state, area, tick, rows, *, quiet, daylight=(480, 1020)):
     if pending and pending["signal"] is None and temperature < 22:
         state.pop("pending")
         pending = None
-    if signal:
+    if cycle and cycle["last"] is not None:
+        # Check the exact wall-clock interval again at delivery. Preparing the draft
+        # in this quarter lets the timer send when the interval actually elapses.
+        due = cycle["last"] + cycle["minutes"] * MINUTE
+        if due >= tick + BATCH or not cycle["low"] <= temperature <= cycle["high"]:
+            return None
+        kind = "repeat"
+    elif signal:
         kind = signal["kind"]
     elif pending:
         kind = "observe"
@@ -171,6 +180,7 @@ def evaluate(state, area, tick, rows, *, quiet, daylight=(480, 1020)):
         "humidity": humidities.get(humidity_ms),
         "humidity_reported_ms": humidity_ms,
         "last_draft_tick": last_draft,
+        **({"cycle": cycle} if cycle else {}),
         "trend": {
             "start_ms": recent[0][0],
             "start_temperature": recent[0][1],

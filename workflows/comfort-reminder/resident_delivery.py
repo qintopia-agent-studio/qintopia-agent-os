@@ -12,6 +12,7 @@ from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import comfort_settings
 import ledger
 import rules
 import source
@@ -172,7 +173,20 @@ def deliver(db, cfg, transport=send, clock=source.now_ms):
         last = db.execute(
             "SELECT MAX(attempted_ms) FROM resident_attempts WHERE area=?", (area,)
         ).fetchone()[0]
-        if last is not None and now - last < rules.HOUR:
+        interval = rules.HOUR
+        if comfort_settings.configured_binding(db) or candidate.get("cycle"):
+            if not comfort_settings.binding(db):
+                return "settings-changed"
+            active = comfort_settings.cycle(db, area, tick)
+            if candidate.get("cycle") != active:
+                return "settings-changed"
+            interval = active["minutes"] * rules.MINUTE
+            if (
+                active["last"] is not None
+                and not active["low"] <= candidate["temperature"] <= active["high"]
+            ):
+                return "outside-range"
+        if last is not None and now - last < interval:
             return "cooldown"
         db.execute(
             "INSERT INTO resident_attempts(tick,area,attempted_ms) VALUES (?,?,?)",
