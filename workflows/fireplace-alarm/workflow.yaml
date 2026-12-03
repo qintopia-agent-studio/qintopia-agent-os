@@ -4,7 +4,7 @@ name: 壁炉区烟雾与一氧化碳报警
 owner: PatrickLiveCool
 status: draft
 risk_level: high
-description:
+description: >-
   Dispatch new device-reported smoke and CO alerts to two fixed audiences: Erhua sends
   directly with bounded reminders and recovery; Anan queues a no-agent Hermes cron
   occurrence once per new hazard.
