@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 repository uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) when packages
 become versioned.
 
+## [0.3.17](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.16...v0.3.17) (2026-12-03)
+
+
+### Features
+
+* **erhua:** manage comfort reminders from private chat ([#776](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/776)) ([eb18bbc](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/eb18bbc27711c56957e05403a06844e8c5b87f32))
+* **resident-arrival:** 接通 Green PMS 排房事件与二花楼栋预告 ([#779](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/779)) ([0a1f70d](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/0a1f70d983bb8f107440749fa554fe6b35706675))
+* 新烟雾与一氧化碳报警分群通知，岸岸每次仅触发一次 ([#778](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/778)) ([9838ffb](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/9838ffb85cf2ec3efa442f3caa5ca72fc3becc6b))
+
 ## [0.3.16](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.15...v0.3.16) (2026-12-02)
 
 
