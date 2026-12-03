@@ -12,7 +12,7 @@ import judge
 import rules
 import source
 
-MODEL_REPLAY = "model:comparison-v2"
+MODEL_REPLAY = "model:comparison-v3"
 
 
 def connect(path):
