@@ -37,7 +37,9 @@ def mention(area):
         "choice": "值得招呼",
         "area": area,
         "reason": "另一处也有了新变化。",
-        "draft": f"{area}这会儿好像挺适合窝着看书呀。",
+        "draft": f"{area}窗边25℃，适合翻书。"
+        if area == SUN
+        else f"{area}23℃，适合翻书。",
     }
 
 
@@ -237,16 +239,18 @@ class ComparisonTests(unittest.TestCase):
 
 
 class ResidentDraftTests(unittest.TestCase):
-    def test_temperature_is_optional_and_thresholds_are_strict_for_each_room(self):
-        for area, reading, wording, permitted in (
-            (FIRE, 19.9, "19.9℃", False),
-            (FIRE, 20, "20度", False),
-            (FIRE, 20.1, "20.1℃", True),
-            (FIRE, 20.8, "二十点八度", True),
-            (SUN, 23.9, "23.9度", False),
-            (SUN, 24, "二十四度", False),
-            (SUN, 24.1, "２４．１℃", True),
-            (SUN, 27, "二十七度", True),
+    def test_current_comfort_range_requires_exact_temperature_including_endpoints(self):
+        for area, reading, wording, permitted, required in (
+            (FIRE, 20, "20度", False, False),
+            (FIRE, 20.8, "二十点八度", True, False),
+            (FIRE, 22, "22℃", True, True),
+            (FIRE, 28, "28度", True, True),
+            (FIRE, 28.1, "28.1℃", True, False),
+            (SUN, 23.9, "23.9度", False, False),
+            (SUN, 24, "二十四度", True, True),
+            (SUN, 24.1, "２４．１℃", True, True),
+            (SUN, 30, "30℃", True, True),
+            (SUN, 30.1, "30.1℃", True, False),
         ):
             with self.subTest(area=area, reading=reading):
                 ctx = {
@@ -254,18 +258,48 @@ class ResidentDraftTests(unittest.TestCase):
                     "feedback": [],
                     "candidates": {area: {"temperature": reading}},
                 }
-                self.assertEqual(
-                    judge.validate_comparison(ctx, mention(area)), mention(area)
-                )
-                draft = {
-                    **mention(area),
-                    "draft": f"{area}的温度计有{wording}了，我倒想坐会儿。",
+                place = area + ("窗边" if area == SUN else "")
+                plain = {**mention(area), "draft": f"{place}适合窝着看书。"}
+                numbered = {
+                    **plain,
+                    "draft": f"{place}的温度计有{wording}了，我倒想坐会儿。",
                 }
-                if permitted:
-                    self.assertEqual(judge.validate_comparison(ctx, draft), draft)
-                else:
-                    with self.assertRaises(ValueError):
-                        judge.validate_comparison(ctx, draft)
+                for decision, valid in ((plain, not required), (numbered, permitted)):
+                    if valid:
+                        self.assertEqual(
+                            judge.validate_comparison(ctx, decision), decision
+                        )
+                    else:
+                        with self.assertRaises(ValueError):
+                            judge.validate_comparison(ctx, decision)
+
+    def test_custom_range_overrides_default_and_window_location_is_required(self):
+        ctx = {
+            "tick": T,
+            "feedback": [],
+            "candidates": {SUN: {"temperature": 23, "cycle": {"low": 23, "high": 27}}},
+        }
+        draft = {
+            **mention(SUN),
+            "draft": "三楼晴窗山房窗边23℃，书带上，读不读都算有备而来。",
+        }
+        self.assertEqual(judge.validate_comparison(ctx, draft), draft)
+        for text in (
+            draft["draft"].replace("窗边", ""),
+            draft["draft"].replace("23℃", "24℃"),
+            draft["draft"].replace("23℃", ""),
+        ):
+            with self.assertRaises(ValueError):
+                judge.validate_comparison(ctx, {**draft, "draft": text})
+        ctx["candidates"][SUN]["temperature"] = 28
+        plain = {**draft, "draft": "三楼晴窗山房窗边刚刚回暖。"}
+        self.assertEqual(judge.validate_comparison(ctx, plain), plain)
+
+    def test_signed_reading_uses_confirmed_custom_range(self):
+        candidate = {"temperature": -0.5, "cycle": {"low": -1, "high": 1}}
+        ctx = {"tick": T, "feedback": [], "candidates": {SUN: candidate}}
+        draft = {**mention(SUN), "draft": "三楼晴窗山房窗边现在是−0.5℃。"}
+        self.assertEqual(judge.validate_comparison(ctx, draft), draft)
 
     def test_uses_selected_latest_temperature_even_when_both_rooms_qualify(self):
         ctx = {
@@ -291,7 +325,7 @@ class ResidentDraftTests(unittest.TestCase):
                 judge.validate_comparison(ctx, {**mention(area), "draft": text})
 
     def test_rejects_wrong_target_other_measurements_and_unconfirmed_fire(self):
-        ctx = {"tick": T, "feedback": [], "candidates": {FIRE: {"temperature": 25}}}
+        ctx = {"tick": T, "feedback": [], "candidates": {FIRE: {"temperature": 23}}}
         for draft in (
             "一楼壁炉边有26℃了。",
             "一楼的湿度四十二。",
@@ -315,6 +349,6 @@ class ResidentDraftTests(unittest.TestCase):
         self.assertEqual(judge.validate_comparison(ctx, SKIP), SKIP)
         counts = {
             **mention(FIRE),
-            "draft": "一楼壁炉边好像刚好够我坐二十分钟，翻几页书。",
+            "draft": "一楼壁炉边23℃，刚好够我坐二十分钟，翻几页书。",
         }
         self.assertEqual(judge.validate_comparison(ctx, counts), counts)

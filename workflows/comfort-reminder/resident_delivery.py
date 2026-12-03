@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import comfort_settings
+import judge
 import ledger
 import rules
 import source
@@ -169,6 +170,11 @@ def deliver(db, cfg, transport=send, clock=source.now_ms):
         if not draft.strip() or re.search(
             r"MEDIA\s*:|@|<|>|[\x00-\x1f]", draft, re.IGNORECASE
         ):
+            return "unsafe-text"
+        # A still-fresh draft may have been written by the previous release.
+        try:
+            judge.validate_comparison(reviews[0]["context"], decision)
+        except ValueError:
             return "unsafe-text"
         last = db.execute(
             "SELECT MAX(attempted_ms) FROM resident_attempts WHERE area=?", (area,)
