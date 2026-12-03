@@ -183,6 +183,7 @@ rules:
       Shared sidecar, database, MCP, deploy, QiWe, context, and operations runtime.
     paths:
       - "workflows/resident-welcome/**"
+      - "skills/resident-arrival/systemd/*.service"
       - "skills/resident-arrival/arrival_host.py"
       - "skills/resident-arrival/arrival_service.py"
       - "skills/resident-arrival/arrival_access.py"

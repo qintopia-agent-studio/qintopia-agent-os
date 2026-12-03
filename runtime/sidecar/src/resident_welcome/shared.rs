@@ -303,10 +303,7 @@ async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
     .await?;
     ensure!(current_identity.is_some(), "case_not_ready");
     let case: Uuid = basis.get("case_id");
-    ensure!(
-        evaluate_tx(&mut tx, case).await?.card_ready,
-        "case_not_ready"
-    );
+    require_card_readiness(&mut tx, &scope.tenant, case, &req.operation).await?;
     let version: i64 = basis.get("version");
     let revision: i64 = basis.get("revision");
     let key = format!(
@@ -464,6 +461,27 @@ async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
     };
     tx.commit().await?;
     Ok(output)
+}
+
+pub(super) async fn require_card_readiness(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant: &str,
+    case: Uuid,
+    operation: &str,
+) -> Result<()> {
+    let readiness = evaluate_tx(tx, case).await?;
+    if readiness.card_ready {
+        return Ok(());
+    }
+    ensure!(
+        readiness.reasons == ["not_admitted"]
+            && matches!(
+                operation,
+                "open" | "register" | "begin_upload" | "finish_upload"
+            ),
+        "case_not_ready"
+    );
+    super::arrival::require_archive_basis(tx, tenant, case).await
 }
 
 async fn begin_send(

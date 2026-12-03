@@ -2,32 +2,29 @@ use super::{
     protocol::{self, SigningKey},
     store::Store,
 };
+use crate::local_http::Request;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
 
 pub struct Response {
     pub status: u16,
     pub body: Value,
 }
 
-/// Mountable receiver core: ACK only after the database transaction commits. This
-/// module is not mounted on a production listener in this local development slice.
-pub async fn receive(
+/// ACK only after the signed event has committed to the selected source mode.
+pub(super) async fn receive(
     store: &Store,
-    method: &str,
-    path: &str,
-    headers: &BTreeMap<String, String>,
-    raw: &[u8],
+    request: &Request,
     keys: &[SigningKey],
     now: i64,
+    live: bool,
 ) -> Response {
-    if method != "POST" || path != protocol::PATH {
+    if request.method != "POST" || request.path != protocol::PATH {
         return Response {
             status: 404,
             body: json!({"code":"not_found"}),
         };
     }
-    let event = match protocol::verify(raw, headers, keys, now) {
+    let event = match protocol::verify(&request.body, &request.headers, keys, now) {
         Ok(e) => e,
         Err(e) => {
             return Response {
@@ -36,7 +33,7 @@ pub async fn receive(
             }
         }
     };
-    match store.accept(&event).await {
+    match store.accept_for(&event, live).await {
         Ok(ack) => Response {
             status: if ack.status == "accepted" { 202 } else { 200 },
             body: serde_json::to_value(ack).unwrap(),

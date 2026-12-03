@@ -1,0 +1,22 @@
+[Unit]
+Description=Qintopia resident arrival PMS receiver and readback worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=qintopia-arrival-ingress
+Group=qintopia-arrival-ingress
+UMask=0077
+EnvironmentFile=/etc/qintopia/resident-arrival-ingress/receiver.env
+ExecStart=/opt/qintopia/resident-arrival/release/sidecar/qintopia-message-sidecar resident-arrival-ingress --port ${QINTOPIA_RESIDENT_ARRIVAL_PORT}
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+InaccessiblePaths=-/etc/qintopia/resident-arrival -/etc/qintopia/resident-arrival-trigger
+
+[Install]
+WantedBy=multi-user.target

@@ -1,4 +1,4 @@
-//! Governed resident welcome. No live entrypoint is installed by this module.
+//! Governed resident welcome. Arrival ingress is an independently gated CLI entry point.
 pub mod arrival;
 pub mod artifact;
 pub mod channels;

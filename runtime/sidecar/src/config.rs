@@ -434,6 +434,11 @@ pub enum Command {
     /// Execute one private shared welcome-card ledger transaction from stdin.
     SharedWelcomeCardLedger,
     ResidentArrivalLedger,
+    /// Receive signed PMS allocation events for the configured property.
+    ResidentArrivalIngress {
+        #[arg(long)]
+        port: u16,
+    },
     /// Serve the synthetic welcome workbench/receiver on literal loopback only.
     RunWelcomeLocal {
         #[arg(long, default_value_t = 18870)]

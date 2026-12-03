@@ -24,6 +24,7 @@ pub struct Claim {
     pub work_item_id: Uuid,
     pub worker: Uuid,
     pub fence: i64,
+    live_epoch: Option<i64>,
 }
 
 impl Store {
@@ -34,8 +35,12 @@ impl Store {
     }
 
     pub async fn accept(&self, event: &VerifiedEvent) -> Result<Ack> {
+        self.accept_for(event, false).await
+    }
+
+    pub(super) async fn accept_for(&self, event: &VerifiedEvent, live: bool) -> Result<Ack> {
         let mut tx = self.pool.begin().await?;
-        let ack = accept_tx(&mut tx, event).await?;
+        let ack = accept_tx(&mut tx, event, live).await?;
         tx.commit().await?;
         Ok(ack)
     }
@@ -66,7 +71,7 @@ impl Store {
                 event.envelope.source_instance == source && event.envelope.property_id == property,
                 "page_scope_mismatch"
             );
-            accept_tx(&mut tx, event).await?;
+            accept_tx(&mut tx, event, false).await?;
         }
         sqlx::query("UPDATE qintopia_agent_os.welcome_sources SET cursor=$3 WHERE source_instance=$1 AND property_id=$2")
             .bind(source).bind(property).bind(next).execute(&mut *tx).await?;
@@ -87,11 +92,22 @@ impl Store {
     }
 
     pub async fn claim(&self, source: &str, property: &str, worker: Uuid) -> Result<Option<Claim>> {
+        self.claim_for(source, property, worker, false).await
+    }
+
+    pub(super) async fn claim_for(
+        &self,
+        source: &str,
+        property: &str,
+        worker: Uuid,
+        live: bool,
+    ) -> Result<Option<Claim>> {
         let mut tx = self.pool.begin().await?;
-        let row = sqlx::query("SELECT i.id,i.work_item_id,i.fence FROM qintopia_agent_os.welcome_inbox i JOIN qintopia_agent_os.work_items w ON w.id=i.work_item_id WHERE i.source_instance=$1 AND i.property_id=$2 AND ((i.status='queued' AND w.available_at<=now()) OR (i.status='processing' AND w.claim_expires_at<=now())) ORDER BY i.received_at FOR UPDATE OF i,w SKIP LOCKED LIMIT 1")
-            .bind(source).bind(property).fetch_optional(&mut *tx).await?;
+        let row = sqlx::query("SELECT i.id,i.work_item_id,i.fence,s.execution_epoch FROM qintopia_agent_os.welcome_inbox i JOIN qintopia_agent_os.work_items w ON w.id=i.work_item_id JOIN qintopia_agent_os.welcome_sources s ON s.source_instance=i.source_instance AND s.property_id=i.property_id WHERE i.source_instance=$1 AND i.property_id=$2 AND ((NOT $3 AND s.mode<>'live') OR ($3 AND s.mode='live' AND s.enabled AND NOT s.rebuilding AND s.admission_after IS NOT NULL AND s.execution_epoch>0)) AND ((i.status='queued' AND w.available_at<=now()) OR (i.status='processing' AND w.claim_expires_at<=now())) ORDER BY i.received_at FOR UPDATE OF i,w SKIP LOCKED FOR SHARE OF s LIMIT 1")
+            .bind(source).bind(property).bind(live).fetch_optional(&mut *tx).await?;
         let Some(row) = row else { return Ok(None) };
         let claim = Claim {
+            live_epoch: live.then(|| row.get("execution_epoch")),
             inbox_id: row.get("id"),
             work_item_id: row.get("work_item_id"),
             worker,
@@ -186,12 +202,23 @@ pub(super) async fn create_profile_work(
     }
 }
 
-async fn accept_tx(tx: &mut Transaction<'_, Postgres>, event: &VerifiedEvent) -> Result<Ack> {
+async fn accept_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    event: &VerifiedEvent,
+    live: bool,
+) -> Result<Ack> {
     let e = &event.envelope;
-    let mode: String = sqlx::query_scalar("SELECT mode FROM qintopia_agent_os.welcome_sources WHERE source_instance=$1 AND property_id=$2")
+    let source = sqlx::query("SELECT mode, enabled AND NOT rebuilding AND execution_epoch>0 AND admission_after IS NOT NULL AS active FROM qintopia_agent_os.welcome_sources WHERE source_instance=$1 AND property_id=$2 FOR SHARE")
         .bind(&e.source_instance).bind(&e.property_id).fetch_optional(&mut **tx).await?
         .ok_or_else(|| reject(403,"unregistered_source"))?;
-    ensure!(mode != "live", "live_ingress_not_activated");
+    let mode = source.get::<String, _>("mode");
+    if live {
+        if mode != "live" || !source.get::<bool, _>("active") {
+            return Err(reject(503, "arrival_source_inactive").into());
+        }
+    } else {
+        ensure!(mode != "live", "live_ingress_not_activated");
+    }
     let receipt = Uuid::new_v4();
     let inserted = sqlx::query("INSERT INTO qintopia_agent_os.welcome_inbox(id,source_instance,property_id,event_id,body_hash,envelope) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (source_instance,event_id) DO NOTHING")
         .bind(receipt).bind(&e.source_instance).bind(&e.property_id).bind(&e.event_id)
@@ -223,6 +250,11 @@ async fn accept_tx(tx: &mut Transaction<'_, Postgres>, event: &VerifiedEvent) ->
 }
 
 pub(crate) async fn fence_tx(tx: &mut Transaction<'_, Postgres>, claim: &Claim) -> Result<()> {
+    if let Some(epoch) = claim.live_epoch {
+        let active = sqlx::query("SELECT 1 FROM qintopia_agent_os.welcome_sources s JOIN qintopia_agent_os.welcome_inbox i USING(source_instance,property_id) WHERE i.id=$1 AND s.mode='live' AND s.enabled AND NOT s.rebuilding AND s.execution_epoch=$2 AND s.admission_after IS NOT NULL FOR SHARE OF s")
+            .bind(claim.inbox_id).bind(epoch).fetch_optional(&mut **tx).await?;
+        ensure!(active.is_some(), "arrival_source_changed");
+    }
     let ok: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_inbox i JOIN qintopia_agent_os.work_items w ON w.id=i.work_item_id WHERE i.id=$1 AND w.id=$2 AND i.fence=$3 AND i.status='processing' AND w.status='processing' AND w.claimed_by=$4 AND w.claim_expires_at>now() FOR UPDATE OF i,w)")
         .bind(claim.inbox_id).bind(claim.work_item_id).bind(claim.fence).bind(claim.worker.to_string()).fetch_one(&mut **tx).await?;
     ensure!(ok, "stale_claim");

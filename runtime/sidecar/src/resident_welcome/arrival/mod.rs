@@ -1,7 +1,9 @@
 //! Independent arrival forwarding; never creates or mutates a welcome card.
 mod context;
+pub(super) mod receiver;
 mod refresh;
 use super::store::audit;
+pub use receiver::run_ingress;
 
 #[cfg(all(test, feature = "postgres-integration-tests"))]
 pub(super) async fn fixture_request(
@@ -53,7 +55,7 @@ use sqlx::{postgres::PgPoolOptions, PgPool, Postgres, Row, Transaction};
 use std::io::{self, Read};
 use uuid::Uuid;
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
     operation: String,
@@ -67,9 +69,9 @@ struct Request {
     outcome: Option<String>,
     receipt: Option<String>,
 }
-struct Scope {
-    tenant: String,
-    mode: String,
+pub(super) struct Scope {
+    pub(super) tenant: String,
+    pub(super) mode: String,
 }
 fn sha(v: &str) -> bool {
     v.len() == 64
@@ -106,6 +108,41 @@ pub async fn run() -> Result<()> {
     Ok(())
 }
 
+/// A confirmed arrival can use the original card host for archive-only work.
+/// The caller separately verifies its own application assignment and material.
+pub(super) async fn require_archive_basis(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant: &str,
+    case: Uuid,
+) -> Result<()> {
+    let scope = Scope {
+        tenant: tenant.into(),
+        mode: "live".into(),
+    };
+    let req = Request {
+        profile: "erhua".into(),
+        case_ref: Some(case),
+        ..Default::default()
+    };
+    context::resolve(tx, &scope, &req, true).await?;
+    Ok(())
+}
+
+async fn live_pool(database: &str) -> Result<PgPool> {
+    let url = url::Url::parse(database)?;
+    ensure!(
+        matches!(url.scheme(), "postgres" | "postgresql")
+            && url.host_str().is_some()
+            && !matches!(url.path(), "" | "/" | "/qintopia_test")
+            && url.fragment().is_none(),
+        "disabled"
+    );
+    Ok(PgPoolOptions::new()
+        .max_connections(2)
+        .connect(database)
+        .await?)
+}
+
 async fn host_request() -> Result<Value> {
     ensure!(
         std::env::var("QINTOPIA_RESIDENT_ARRIVAL_ENABLE").as_deref() == Ok("1"),
@@ -123,18 +160,7 @@ async fn host_request() -> Result<Value> {
     let pool = if scope.mode == "synthetic" {
         super::connect_local(&database).await?
     } else {
-        let url = url::Url::parse(&database)?;
-        ensure!(
-            matches!(url.scheme(), "postgres" | "postgresql")
-                && url.host_str().is_some()
-                && !matches!(url.path(), "" | "/" | "/qintopia_test")
-                && url.fragment().is_none(),
-            "disabled"
-        );
-        PgPoolOptions::new()
-            .max_connections(2)
-            .connect(&database)
-            .await?
+        live_pool(&database).await?
     };
     let mut bytes = Vec::new();
     io::stdin().take(8193).read_to_end(&mut bytes)?;
@@ -211,7 +237,7 @@ async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
     Ok(output)
 }
 
-async fn pending(
+pub(super) async fn pending(
     tx: &mut Transaction<'_, Postgres>,
     scope: &Scope,
     profile: &str,

@@ -7,10 +7,10 @@ use std::collections::BTreeMap;
 #[cfg(feature = "postgres-integration-tests")]
 use uuid::Uuid;
 
-fn raw_event(source: &str, id: &str, revision: &str, event_type: &str) -> Vec<u8> {
+pub(super) fn raw_event(source: &str, id: &str, revision: &str, event_type: &str) -> Vec<u8> {
     serde_json::to_vec(&json!({"schema_version":"pms.events.v1","event_id":id,"source_instance":source,"property_id":"fixture-property","event_type":event_type,"aggregate_type":"order","aggregate_id":"fixture-order","aggregate_revision":revision,"recorded_at":Utc::now(),"effective_at":null,"source_fact_ref":"command:fixture","publish_seq":revision,"refs":{"order_id":"fixture-order"},"origin":"live"})).unwrap()
 }
-fn key(source: &str) -> protocol::SigningKey {
+pub(super) fn key(source: &str) -> protocol::SigningKey {
     protocol::SigningKey {
         key_id: "fixture-key".into(),
         secret: zeroize::Zeroizing::new(vec![0x42; 32]),
@@ -18,7 +18,11 @@ fn key(source: &str) -> protocol::SigningKey {
         properties: ["fixture-property".into()].into_iter().collect(),
     }
 }
-fn headers(raw: &[u8], now: i64, key: &protocol::SigningKey) -> BTreeMap<String, String> {
+pub(super) fn headers(
+    raw: &[u8],
+    now: i64,
+    key: &protocol::SigningKey,
+) -> BTreeMap<String, String> {
     let mut mac = Hmac::<Sha256>::new_from_slice(&key.secret).unwrap();
     mac.update(
         format!(

@@ -411,3 +411,138 @@ async fn resident_arrival_postgres_profile_journey() -> Result<()> {
     assert_ne!(id(&report["targets"][0]), id(&report["targets"][1]));
     Ok(())
 }
+
+// Optional joint acceptance. Green PMS creates the booking through its normal API;
+// only the transport origin, identity evidence and group are isolated fixtures.
+#[tokio::test]
+#[ignore = "requires Green PMS joint fixture and disposable PostgreSQL"]
+async fn arrival_green_pms_booking() -> Result<()> {
+    use crate::resident_welcome::{
+        arrival::receiver, channels::ApplicationRevision, client::Client, protocol::SigningKey,
+        store::Actor,
+    };
+    use std::sync::Arc;
+    let source = "synthetic-pms-joint-20260911";
+    let property = "prop_qintopia_demo";
+    let order = std::env::var("ARRIVAL_JOINT_ORDER")?;
+    let f = configured(false).await?;
+    let store = &f.welcome;
+    sqlx::query("INSERT INTO qintopia_agent_os.welcome_sources(source_instance,property_id,mode,enabled,rebuilding,execution_epoch,admission_after) VALUES($1,$2,'live',true,false,1,now()-interval '1 hour')")
+        .bind(source).bind(property).execute(&store.pool).await?;
+    let key = SigningKey {
+        key_id: "local-synthetic".into(),
+        source_instance: source.into(),
+        properties: [property.into()].into_iter().collect(),
+        secret: zeroize::Zeroizing::new(std::env::var("ARRIVAL_JOINT_SIGNING_KEY")?.into_bytes()),
+    };
+    let reader = Arc::new(Client::synthetic(
+        "http://127.0.0.1:18442/",
+        std::env::var("ARRIVAL_JOINT_READ_TOKEN")?,
+        source.into(),
+        property.into(),
+        true,
+    )?);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 18872)).await?;
+    let ready = async {
+        loop {
+            if !store
+                .consume_for(source, property, reader.clone(), true)
+                .await?
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            let case = sqlx::query("SELECT c.id,c.occupant_id,v.projection->>'building' AS building FROM qintopia_agent_os.welcome_cases c JOIN qintopia_agent_os.welcome_source_versions v ON v.source_instance=c.source_instance AND v.property_id=c.property_id AND v.aggregate_type='order' AND v.aggregate_id=c.order_id WHERE c.source_instance=$1 AND c.property_id=$2 AND c.order_id=$3 AND NOT c.manual_hold")
+                .bind(source).bind(property).bind(&order).fetch_optional(&store.pool).await?;
+            if let Some(row) = case {
+                return Ok::<_, anyhow::Error>(row);
+            }
+        }
+    };
+    let row = tokio::select! {
+        result=receiver::listen(listener,store,&key)=>return result,
+        result=tokio::time::timeout(std::time::Duration::from_secs(60),ready)=>result??,
+    };
+    let case: Uuid = row.get("id");
+    let building: String = row.get("building");
+    ensure!(!building.is_empty(), "missing_pms_building");
+    let person = f.stewards[0];
+    let actor = Actor {
+        person,
+        source: source.into(),
+        property: property.into(),
+        expires: Utc::now() + Duration::minutes(5),
+    };
+    sqlx::query("INSERT INTO qintopia_agent_os.welcome_grants(person_id,source_instance,property_id,action,expires_at,appointed_by) VALUES($1,$2,$3,'identity',now()+interval '1 hour',$1)")
+        .bind(person).bind(source).bind(property).execute(&store.pool).await?;
+    let link=sqlx::query_scalar("SELECT id FROM qintopia_identity.source_identity_links WHERE namespace=$1 AND subject_type='pms_occupant' AND source_ref=$2")
+        .bind(format!("pms/{source}/{property}/occupant")).bind(row.get::<String,_>("occupant_id")).fetch_one(&store.pool).await?;
+    store
+        .change_identity(
+            &actor,
+            Uuid::new_v4(),
+            link,
+            person,
+            1,
+            Uuid::new_v4(),
+            false,
+        )
+        .await?;
+    let app = store
+        .application_from_readback(
+            &ApplicationRevision {
+                source: source.into(),
+                resource: "synthetic-application-base".into(),
+                record: "recJoint".into(),
+                person: Some(person),
+                revision: 1,
+                valid: true,
+                consent_version: 1,
+                consent_active: true,
+                field_hash: digest(b"joint"),
+            },
+            "synthetic-application-base",
+        )
+        .await?;
+    store
+        .bind_case(&actor, Uuid::new_v4(), case, link, app, 1)
+        .await?;
+    sqlx::query("UPDATE qintopia_agent_os.welcome_targets SET source_instance=$2,property_id=$3,building_code=$4 WHERE id=$1")
+        .bind(target(&f,0)).bind(source).bind(property).bind(&building).execute(&store.pool).await?;
+    sqlx::query("UPDATE qintopia_agent_os.resident_arrival_routes SET activated_at=now()-interval '1 hour' WHERE target_id=$1")
+        .bind(target(&f,0)).execute(&store.pool).await?;
+    sqlx::query(
+        "UPDATE qintopia_agent_os.collaboration_tenants SET mode='live' WHERE tenant_key=$1",
+    )
+    .bind(&f.tenant)
+    .execute(&store.pool)
+    .await?;
+    let mut tx = store.pool.begin().await?;
+    let queue = crate::resident_welcome::arrival::pending(
+        &mut tx,
+        &crate::resident_welcome::arrival::Scope {
+            tenant: f.tenant.clone(),
+            mode: "live".into(),
+        },
+        "erhua",
+    )
+    .await?;
+    assert_eq!(queue, vec![case]);
+    use crate::resident_welcome::shared::require_card_readiness;
+    require_card_readiness(&mut tx, &f.tenant, case, "register").await?;
+    assert!(
+        require_card_readiness(&mut tx, &f.tenant, case, "begin_send")
+            .await
+            .is_err()
+    );
+    sqlx::query(
+        "UPDATE qintopia_agent_os.resident_arrival_routes SET enabled=false WHERE target_id=$1",
+    )
+    .bind(target(&f, 0))
+    .execute(&mut *tx)
+    .await?;
+    assert!(require_card_readiness(&mut tx, &f.tenant, case, "register")
+        .await
+        .is_err());
+    tx.commit().await?;
+    Ok(())
+}

@@ -8,6 +8,7 @@ import os
 import multiprocessing
 from pathlib import Path
 import socket
+import shlex
 import subprocess
 from pms_fixture import OrderSource
 import sys
@@ -136,11 +137,11 @@ def main():
         tick_cfg.write_text(json.dumps({'enabled': True, 'server_uid': os.geteuid(), 'socket': str(root / 'host.sock'), 'credential_file': str(tick_key)}))
         tick_cfg.chmod(0o600)
 
-        templates = ROOT / 'tests' / 'scheduler'
-        job = json.loads((templates / 'job.template.json').read_text())
+        hermes = ROOT.parents[1] / 'runtime' / 'hermes'
+        job = json.loads((hermes / 'cron/erhua/resident-arrival.job.json').read_text())
         assert job['enabled'] is False and job['no_agent'] is True and job['deliver'] == 'local' and job['origin'] is None
         script = root / job['script']
-        script.write_text((templates / job['script']).read_text().replace('{{REVIEWED_CLIENT}}', str(ROOT / 'arrival_host.py')).replace('{{TRIGGER_CONFIG}}', str(tick_cfg)))
+        script.write_text((hermes / 'scripts' / job['script']).read_text().replace('/opt/qintopia/resident-arrival/release/skills/resident-arrival/arrival_host.py', shlex.quote(str(ROOT / 'arrival_host.py'))).replace('/etc/qintopia/resident-arrival-trigger/client.json', shlex.quote(str(tick_cfg))))
         script.chmod(0o700)
 
         def tick(expected=0):

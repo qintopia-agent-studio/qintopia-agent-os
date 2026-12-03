@@ -178,6 +178,9 @@ async fn main() -> Result<()> {
             person_collaboration::bootstrap_production_account(person, &username).await
         }
         Command::SharedWelcomeCardLedger => resident_welcome::shared::run().await,
+        Command::ResidentArrivalIngress { port } => {
+            resident_welcome::arrival::run_ingress(port).await
+        }
         Command::ResidentArrivalLedger => resident_welcome::arrival::run().await,
         Command::RunWelcomeLocal { port } => resident_welcome::local_server::run(port).await,
         Command::Check => health::check(&cli).await,
