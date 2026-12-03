@@ -13,6 +13,8 @@ from unittest.mock import MagicMock, Mock, patch
 
 WORKFLOW = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(WORKFLOW))
+import binding
+import control
 import dispatch
 import listen
 import state
@@ -39,19 +41,34 @@ class FireplaceAlarm(unittest.TestCase):
         self.db = state.connect(self.path, create=True)
         self.addCleanup(self.db.close)
         state.initialize(self.db, START)
+        for role in state.PROFILES:
+            self.admin("mount", role)
+            self.admin("grant", role)
 
-    def push(self, points, at=START, device="test-fireplace"):
+    def admin(self, *args, at=START):
+        control.main(args, path=self.path, clock=lambda: at, resolve=self.resolve)
+
+    @staticmethod
+    def resolve(profile, now):
+        return "proof-" + profile, START + 1_000_000, ("qiwe:community" if profile == "erhua" else "wecom:work")
+
+    def send(self, job, *, at=START, **kwargs):
+        return dispatch.deliver(self.db, job, TEXT, resolve=self.resolve, clock=lambda: at, **kwargs)
+
+    def push(self, points, at=None, device="test-fireplace"):
+        if at is None:
+            at = max([START] + [point["time"] for point in points])
         consumer = Mock()
         event = report(points, device)
         listen.subscription.process(consumer, event, None, "test-fireplace",
-                                    lambda rows: state.apply(self.db, rows, at),
+                                    lambda rows: listen.on_report(self.db, rows, lambda: at),
                                     decrypt=lambda payload, _: payload)
         consumer.acknowledge.assert_called_once_with(event)
 
     def claim(self, at, profile="erhua"):
-        job = state.claim(self.db, profile, at)
+        job = state.claim(self.db, profile, at, verify_late=lambda: [])
         if job:
-            state.finish(self.db, job, "accepted", "simulated")
+            self.send(job, at=at, launch=Mock(), collect=lambda *_: ("accepted", "simulated"))
         return job
 
     def shadow(self, *points):
@@ -62,6 +79,22 @@ class FireplaceAlarm(unittest.TestCase):
         rc = int(any(row["status"] != "ok" for row in readings))
         result = SimpleNamespace(returncode=rc, stdout=json.dumps({"devices": [device]}))
         return lambda: dispatch.read_shadow(run=Mock(return_value=result))
+
+    def test_cutover_ignores_late_old_smoke_but_delivers_fresh_co(self):
+        self.assertNotEqual(state.DATABASE.name, 'state.db')
+        self.push([dp(SMOKE, 'alarm', START - 1)], at=START + 5)
+        for role in state.PROFILES:
+            self.assertIsNone(self.claim(START + 5, role))
+        self.push([dp(CO, 'alarm', START + 7)], at=START + 8)
+        for role in state.PROFILES:
+            self.assertEqual(self.claim(START + 8, role)['hazards'], state.SIGNALS[CO])
+
+    def test_contradictory_shadow_cannot_confirm_clear(self):
+        for alarm_time in (START - 2, START - 1):
+            batch = [dp(SMOKE, 'normal', START), dp(CO, 'normal', START - 2), dp(CO, 'alarm', alarm_time)]
+            for points in (batch, list(reversed(batch))):
+                self.assertFalse(state.verified_normal(self.db, points, START))
+        self.assertTrue(state.verified_normal(self.db, [dp(CO, 'alarm', START - 2), dp(CO, 'normal', START - 1), dp(SMOKE, 'normal', START)], START))
 
     def test_button_self_test_and_link_alarm_are_silent(self):
         # Property values and millisecond ordering from the three real button-test reports.
@@ -87,7 +120,7 @@ class FireplaceAlarm(unittest.TestCase):
                 self.assertIn("120", text)
                 self.assertIn(f"第 {ordinal}/3 次", text)
                 self.assertIn("2026-11-27 18:38:41", text)
-                self.assertEqual("当班同事" in text, profile == "silaoshi")
+                self.assertEqual("当班同事" in text, profile == "anan")
         now = START + 100_000
         self.push([dp(CO, "normal", now)], now)
         for profile in state.PROFILES:
@@ -104,8 +137,11 @@ class FireplaceAlarm(unittest.TestCase):
         self.push([dp(CO, "alarm", START + 2000)], START + 2000)
         combined = self.claim(START + 2000)
         self.assertEqual((combined["hazards"], combined["ordinal"]), (3, 2))
-        self.assertIn("同时报警", dispatch.render(combined, TEXT))
-        self.assertEqual(self.claim(START + 2000, "silaoshi")["ordinal"], 1)
+        text = dispatch.render(combined, TEXT)
+        self.assertNotIn("同时报警", text)
+        self.assertIn("烟雾 2026-11-27 18:38:41.000", text)
+        self.assertIn("一氧化碳 2026-11-27 18:38:43.000", text)
+        self.assertEqual(self.claim(START + 2000, "anan")["ordinal"], 1)
         self.push([dp(SMOKE, "normal", START + 4000)], START + 4000)
         self.assertIsNone(self.claim(START + 30_000))
         last = self.claim(START + 60_000)
@@ -121,7 +157,7 @@ class FireplaceAlarm(unittest.TestCase):
             self.push([dp(SMOKE, "normal", START + 750)], START + 751)
         job = self.claim(START + 751)
         self.assertEqual((job["kind"], job["hazards"]), ("recovery", 3))
-        self.assertIsNone(self.claim(START + 751, "silaoshi"))
+        self.assertIsNone(self.claim(START + 751, "anan"))
         self.assertIsNone(self.claim(START + 60_000))
         self.push([dp(SMOKE, "alarm", START + 80_000)], START + 80_000)
         self.assertEqual(self.claim(START + 80_000)["ordinal"], 1)
@@ -149,7 +185,7 @@ class FireplaceAlarm(unittest.TestCase):
         state.initialize(self.db, START + 1000)
         self.assertIsNone(self.claim(START + 1000))
         self.assertEqual(self.claim(START + 30_000)["ordinal"], 2)
-        self.assertEqual(self.claim(START + 30_000, "silaoshi")["ordinal"], 1)
+        self.assertEqual(self.claim(START + 30_000, "anan")["ordinal"], 1)
 
     def test_old_pending_recovery_is_superseded_by_new_incident(self):
         self.push([dp(SMOKE, "alarm", START)])
@@ -166,7 +202,7 @@ class FireplaceAlarm(unittest.TestCase):
         self.assertEqual(first["kind"], "alarm")
         verify.assert_called_once_with()
         verify.return_value = [dp(SMOKE, "normal", START + 70_000)]
-        self.assertIsNone(state.claim(self.db, "silaoshi", START + 91_000, verify_late=verify))
+        self.assertIsNone(state.claim(self.db, "anan", START + 91_000, verify_late=verify))
 
     def test_shadow_returns_both_hazards_from_legacy_iso_timestamps(self):
         rows = [{"code": SMOKE, "status": "ok", "value": "normal", "reported_at": "2026-11-27T18:38:42+08:00"},
@@ -207,7 +243,7 @@ class FireplaceAlarm(unittest.TestCase):
         self.push([dp(CO, "normal", START + 126_000)], START + 127_000)
         job = self.claim(START + 127_000)
         self.assertEqual((job["kind"], job["reported_at"]), ("recovery", START + 126_000))
-        self.assertIsNone(self.claim(START + 127_000, "silaoshi"))
+        self.assertIsNone(self.claim(START + 127_000, "anan"))
 
     def test_stale_cloud_alarm_cannot_override_a_later_subscribed_normal(self):
         self.push([dp(SMOKE, "alarm", START)])
@@ -236,7 +272,7 @@ class FireplaceAlarm(unittest.TestCase):
         self.push([dp(SMOKE, "normal", START + 97_000)], START + 97_000)
         job = self.claim(START + 97_000)
         self.assertEqual((job["kind"], job["hazards"], job["reported_at"]), ("recovery", 3, START + 97_000))
-        self.assertIsNone(self.claim(START + 98_000, "silaoshi"))
+        self.assertIsNone(self.claim(START + 98_000, "anan"))
 
     def test_shadow_query_started_before_a_new_incident_cannot_clear_it(self):
         self.push([dp(SMOKE, "alarm", START)])
@@ -270,11 +306,11 @@ class FireplaceAlarm(unittest.TestCase):
             self.claim(START, role)
         self.push([dp(SMOKE, "normal", START + 1000)], START + 1000)
         self.push([dp(CO, "alarm", START + 1050)], START + 1050)
-        self.claim(START + 1100, "silaoshi")
+        self.claim(START + 1100, "anan")
         uncertain = state.claim(self.db, "erhua", START + 1100)
-        state.finish(self.db, uncertain, "unknown", "timeout")
+        self.send(uncertain, at=START+1100, launch=Mock(), collect=lambda *_: ("unknown", "timeout"))
         self.push([dp(CO, "normal", START + 1500)], START + 1500)
-        for role, incident, hazards in [("silaoshi", 2, 2), ("erhua", 1, 3)]:
+        for role, incident, hazards in [("anan", 2, 2), ("erhua", 1, 3)]:
             recovery = self.claim(START + 1600, role)
             self.assertEqual((recovery["kind"], recovery["incident"], recovery["hazards"]),
                              ("recovery", incident, hazards))
@@ -299,25 +335,24 @@ class FireplaceAlarm(unittest.TestCase):
     def test_prelaunch_failure_retries_same_warning_and_same_recovery(self):
         self.push([dp(CO, "alarm", START)])
         first = state.claim(self.db, "erhua", START)
-        with patch.object(subprocess, "Popen", side_effect=BlockingIOError(errno.EAGAIN, "simulated")):
-            status, receipt = dispatch.send(first, "qiwe:fixture", TEXT)
-        self.assertEqual(status, "failed")
-        state.finish(self.db, first, status, receipt, START)
-        self.assertEqual(self.claim(START, "silaoshi")["ordinal"], 1)
+        with patch.object(binding, "fixed_community", return_value=True), patch.object(
+                subprocess, "Popen", side_effect=BlockingIOError(errno.EAGAIN, "simulated")):
+            self.assertEqual(self.send(first), "failed")
+        self.assertEqual(self.claim(START, "anan")["ordinal"], 1)
         self.assertIsNone(self.claim(START + 4999))
         with closing(state.connect(self.path)) as restarted:
             retry = state.claim(restarted, "erhua", START + 5000)
             self.assertEqual((retry["ordinal"], retry["attempt"]), (1, 2))
             # A delayed duplicate completion for attempt 1 cannot overwrite the new reservation.
             state.finish(restarted, first, "failed", "late", START + 5100)
-            state.finish(restarted, retry, "accepted", "mock-1")
+            self.send(retry, at=START+5000, launch=Mock(), collect=lambda *_: ("accepted", "mock-1"))
         for ordinal, offset in [(2, 35_000), (3, 65_000)]:
             self.assertIsNone(self.claim(START + offset - 1))
             self.assertEqual(self.claim(START + offset)["ordinal"], ordinal)
         self.push([dp(CO, "normal", START + 70_000)], START + 70_000)
         recovery = state.claim(self.db, "erhua", START + 70_000)
         state.finish(self.db, recovery, "failed", "prelaunch", START + 70_000)
-        self.assertEqual(self.claim(START + 70_000, "silaoshi")["kind"], "recovery")
+        self.assertEqual(self.claim(START + 70_000, "anan")["kind"], "recovery")
         self.assertIsNone(self.claim(START + 74_999))
         retry = self.claim(START + 75_000)
         self.assertEqual((retry["kind"], retry["ordinal"], retry["attempt"]), ("recovery", 4, 2))
@@ -328,10 +363,10 @@ class FireplaceAlarm(unittest.TestCase):
         for attempt, offset in enumerate((0, 5000, 30_000, 60_000, 120_000), 1):
             if offset:
                 self.assertIsNone(self.claim(START + offset - 1))
-            job = state.claim(self.db, "erhua", START + offset)
+            job = state.claim(self.db, "erhua", START + offset, verify_late=lambda: [])
             self.assertEqual((job["ordinal"], job["attempt"]), (1, attempt))
             state.finish(self.db, job, "failed", "prelaunch", START + offset)
-        self.assertEqual(self.claim(START + 125_000, "silaoshi")["ordinal"], 1)
+        self.assertEqual(self.claim(START + 125_000, "anan")["ordinal"], 1)
         self.assertIsNone(self.claim(START + 179_999))
         for ordinal, offset in [(1, 180_000), (2, 210_000), (3, 240_000)]:
             self.assertEqual(self.claim(START + offset)["ordinal"], ordinal)
@@ -363,15 +398,10 @@ class FireplaceAlarm(unittest.TestCase):
         self.claim(START)
         self.push([dp(CO, "normal", START + 1000)], START + 1000)
         recovery = state.claim(self.db, "erhua", START + 1000)
-        with patch.object(subprocess, "Popen", side_effect=OSError(errno.EIO, "unknown spawn outcome")):
-            self.assertEqual(dispatch.send(recovery, "qiwe:fixture", TEXT)[0], "unknown")
         child = MagicMock()
         child.communicate.side_effect = OSError("lost the output pipe")
-        with patch.object(subprocess, "Popen", return_value=child):
-            status, receipt = dispatch.send(recovery, "qiwe:fixture", TEXT)
-        self.assertEqual(status, "unknown")
+        self.assertEqual(self.send(recovery, at=START + 1000, launch=Mock(return_value=child)), "unknown")
         child.kill.assert_called_once_with()
-        state.finish(self.db, recovery, status, receipt, START + 2000)
         self.assertIsNone(self.claim(START + 100_000))
 
     def test_upgrade_preserves_legacy_arm_time_receipts_and_consumed_slots(self):
@@ -399,39 +429,40 @@ class FireplaceAlarm(unittest.TestCase):
             for _ in range(2):
                 state.initialize(legacy, START + 55_000)
             self.assertEqual(legacy.execute("SELECT armed_at FROM installation").fetchone()[0], START)
-            self.assertIsNone(state.claim(legacy, "silaoshi", START + 29_999))
-            self.assertEqual(state.claim(legacy, "silaoshi", START + 30_000)["ordinal"], 2)
-            self.assertIsNone(state.claim(legacy, "erhua", START + 59_999))
-            third = state.claim(legacy, "erhua", START + 60_000)
-            self.assertEqual((third["ordinal"], third["attempt"]), (3, 1))
-            state.finish(legacy, third, "accepted", "new receipt")
+            for role in state.PROFILES:
+                state.change_mount(legacy, role, "mount", START + 55_000)
+                state.change_mount(legacy, role, "grant", START + 55_000, "proof", START + 500_000)
+                self.assertIsNone(state.claim(legacy, role, START + 60_000))
+            self.assertIsNone(state.claim(legacy, "silaoshi", START + 60_000))
+            self.assertEqual([tuple(r) for r in legacy.execute("SELECT profile,status,receipt FROM deliveries ORDER BY profile,ordinal")],
+                             [("erhua", "accepted", "old receipt"), ("erhua", "unknown", "old receipt"),
+                              ("silaoshi", "failed", "legacy")])
             state.apply(legacy, [dp(SMOKE, "normal", START + 61_000)], START + 61_000)
-            self.assertEqual(state.claim(legacy, "erhua", START + 61_000)["kind"], "recovery")
+            state.apply(legacy, [dp(CO, "alarm", START + 62_000)], START + 62_000)
+            for role in state.PROFILES:
+                self.assertEqual(state.claim(legacy, role, START + 62_000)["ordinal"], 1)
             self.assertEqual(legacy.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_platform_receipts_and_uncertain_delivery_are_independent(self):
         self.push([dp(SMOKE, "alarm", START)])
-        role, group = "silaoshi", "work-example"
-        job = state.claim(self.db, role, START)
-        run = Mock(return_value=SimpleNamespace(returncode=0, stdout=json.dumps({
-            "success": True, "message_id": "accepted-1", "platform": "wecom", "chat_id": group})))
-        self.assertEqual(dispatch.send(job, "wecom:" + group, TEXT, run), ("accepted", "accepted-1"))
-        argv = run.call_args.args[0]
-        self.assertEqual(argv[1:-1], ["-p", role, "send", "--json", "--to", "wecom:" + group])
-        self.assertIn("请当班同事", argv[-1])
-        self.assertEqual(dispatch.send(job, "wecom:different", TEXT, run)[0], "unknown")
-        state.finish(self.db, job, "accepted", "accepted-1")
+        job = state.claim(self.db, "anan", START)
+        child = MagicMock(returncode=0)
+        child.communicate.return_value = (json.dumps({"success": True, "platform": "wecom", "chat_id": "work",
+                                                     "message_id": "accepted-1"}), None)
+        launch = Mock(return_value=child)
+        self.assertEqual(self.send(job, launch=launch), "accepted")
+        profile, target, text = launch.call_args.args
+        self.assertEqual((profile, target), ("anan", "wecom:work"))
+        self.assertIn("请当班同事", text)
+        self.assertEqual(dispatch._receipt(profile, "wecom:other", child.communicate.return_value[0], 0)[0], "unknown")
         other = state.claim(self.db, "erhua", START)
-        run.return_value.stdout = json.dumps({"success": True, "raw_response": {"code": 0,
-            "data": {"isSendSuccess": 1, "msgServerId": 42}}})
-        self.assertEqual(dispatch.send(other, "qiwe:community-example", TEXT, run), ("accepted", "42"))
-        run.side_effect = subprocess.TimeoutExpired("hermes", 24)
-        status, evidence = dispatch.send(other, "qiwe:community-example", TEXT, run)
-        self.assertEqual(status, "unknown")
-        state.finish(self.db, other, status, evidence)
+        reply = {"success": True, "raw_response": {"code": 0, "data": {"isSendSuccess": 1, "msgServerId": 42}}}
+        self.assertEqual(dispatch._receipt("erhua", "qiwe:community", json.dumps(reply), 0), ("accepted", "42"))
+        child.communicate.side_effect = subprocess.TimeoutExpired("hermes", 24)
+        self.assertEqual(self.send(other, launch=launch), "unknown")
         self.push([dp(SMOKE, "normal", START + 1000)], START + 1000)
         self.assertIsNone(self.claim(START + 1000))
-        self.assertEqual(self.claim(START + 1000, "silaoshi")["kind"], "recovery")
+        self.assertEqual(self.claim(START + 1000, "anan")["kind"], "recovery")
 
     def test_only_acknowledge_after_commit(self):
         consumer = Mock()

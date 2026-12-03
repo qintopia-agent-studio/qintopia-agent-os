@@ -24,6 +24,7 @@ validation:
     - pnpm registry:check
     - python3 -m unittest discover -s skills/pms-operations/tests -v
 dependencies:
+  - workflows/fireplace-alarm
   - skills/pms-operations
   - skills/resident-welcome-card
   - skills/person-foundation

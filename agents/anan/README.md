@@ -51,3 +51,9 @@ pnpm test:business -- --feature person-foundation
 ```
 
 发布接管、生产验收与回退步骤见[上线计划](../../docs/plans/active/anan-production-rollout.md)。
+
+## 壁炉报警专用通知
+
+[报警工作流](../../workflows/fireplace-alarm/README.md)为岸岸登记独立、默认未挂载的固定群能力，仅限「全村人运营团队」。管理员通过
+`control.py unmount anan`
+停用，不改变其他权限。这不是通用发送工具。新烟雾/CO 事件只创建一条现在到期、仅执行一次的无模型 Hermes 任务，由既有调度器投递固定文案。建单不是收件证明；未部署，真实群收件待上线后验收。

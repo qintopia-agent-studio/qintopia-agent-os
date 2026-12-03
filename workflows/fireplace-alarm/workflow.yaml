@@ -5,8 +5,9 @@ owner: PatrickLiveCool
 status: draft
 risk_level: high
 description:
-  Dispatch new device-reported smoke and CO alerts to two fixed audiences with bounded
-  reminders and recovery.
+  Dispatch new device-reported smoke and CO alerts to two fixed audiences: Erhua sends
+  directly with bounded reminders and recovery; Anan queues a no-agent Hermes cron
+  occurrence once per new hazard.
 source:
   path: workflows/fireplace-alarm
   reference:
@@ -19,11 +20,9 @@ production_boundary:
   secrets: true
 validation:
   commands:
-    - python3 -B -m unittest discover -s workflows/fireplace-alarm/tests -v
+    - python3.12 -B -m unittest discover -s workflows/fireplace-alarm/tests -v
 dependencies:
   - skills/qintopia-tuya-sensors
-  - agents/silaoshi
-  - agents/erhua
 next_actions:
   - Review immutable release ownership and a separate opt-in cutover before starting any
     sender.
