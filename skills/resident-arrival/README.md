@@ -1,6 +1,6 @@
 # 排房入住预告
 
-Owner: PatrickLiveCool。状态：draft，本地开发；风险：high。
+Owner: PatrickLiveCool。状态：隔离验收，待发布；风险：high。
 
 二花在排房成功后向对应楼栋群转发现成欢迎卡和带入住日期的介绍。无卡先发文字，原流程归档卡片后仅补卡。这是独立可挂卸能力，不制作卡片、不单发照片、不改变四老师和岸岸的制卡授权。
 
@@ -24,13 +24,13 @@ Owner: PatrickLiveCool。状态：draft，本地开发；风险：high。
 候选 v0.3.14 不含本节改动。隔离路径只使用模拟来源、回环测试库和无外发的记录器。订单、物业与来源由受权事项决定，不从模型或调度调用方接收。首次预告、观测超过 60 秒或准备补发晚到原图时，每事项每轮至多读一次；来源拒绝、快照仍旧、版本／人员／楼栋改变、同意或授权失效，都不得使用旧目标。不能拿本机当前时间给旧事实续期。
 
 复用同一个宿主、分项回执和
-`--once`。受管调用只跑指定 Profile 的一轮，不新建循环、业务账本或等待时限；未开 worker 授权则不办理。Hermes 静默脚本只取得触发权，不取得 PMS、数据库或渠道凭据。隔离声明默认关，不安装到真实
-`jobs.json`，正式频率和宿主身份绑定另批。停用先停止触发并撤 worker 授权；恢复后保留已发和 unknown 记录。
+`--once`。受管调用只跑指定 Profile 的一轮，不新建循环、业务账本或等待时限；未开 worker 授权则不办理。Hermes 静默脚本只取得触发权，不取得 PMS、数据库或渠道凭据。
+
+随包的 Hermes 声明默认关闭，每 15 分钟一轮。正式安装、启用及身份绑定另批。停用先停止触发并撤 worker 授权；恢复后保留已发和 unknown 记录。
 
 同一轮内，某栋的宿主路由被撤下或目标不匹配时，该事项记为未授权并跳过，继续核对下一事项自己的授权。不得向撤权栋发送，也不以另一栋的授权替代。若 Profile、worker 或调度身份整体失效，停止该 Profile 本轮剩余事项。隔离验收要让撤权栋排在有效栋之前，并核对模拟接收器：撤权期间该栋零投递，有效栋先收文字，原卡就绪后只补一次图。
 
-隔离声明和包装脚本见
-[tests/scheduler](tests/scheduler/job.template.json)。声明不在生产注册表中，周期占位符不是可安装频率。验收时模拟调度触发已渲染的静默脚本，调用
+[二花调度声明](../../runtime/hermes/cron/erhua/resident-arrival.job.json)及[触发脚本](../../runtime/hermes/scripts/qintopia_erhua_arrival_tick.sh)进入发布包。隔离验收使用相同的声明和脚本，将客户端和配置定位到本轮专用目录。触发脚本执行
 `arrival_host.py --request-tick --config`；客户端配置只含
 `enabled`、宿主 socket、宿主 UID、独立触发凭据文件路径。不要使用宿主配置或插件调用凭据。退出 0 表示关闭、空轮或本轮无阻塞，1 表示未获受理，3 表示有事项待核查，均不能证明送达。不得因非零退出自动重放。上线前须另审频率、注册、凭据归属及安装方式。
 
@@ -66,3 +66,39 @@ socket，不称为真实模型或真实群验收。
 PMS 事件门禁，也不扩大飞书或企微权限。生产需要另行核验事件接入、当前排房投影、申请身份关联、两栋真实群、独立发布权限和固定发送器。后台有界轮次由既有调度器调用，不约定新的业务等待时间。
 
 撤下本能力时同时关闭相应宿主 Profile 授权和工具开关，停止本能力的后台轮次；不撤销原制卡插件。保留事项及已发／unknown 回执，不删除表，不重置准入边界。重新挂载仍使用原记录，未决外发先核对回执。CI／部署归属的新增规则需独立批准，本期不自行修改门禁。
+
+## 排房事件接收与消费
+
+Sidecar 的 `resident-arrival-ingress --port PORT` 只监听回环地址。Green
+PMS 排房发布 Worker 向独立的 HTTPS 入口投递，反向代理原样保留请求体和签名头，将 Host 设为对应的回环地址及端口。保留支付事件原有入口。服务只记录验签且属于已启用西安来源、物业的事件，并用只读订单、入住人及库存投影推进账本。接收回执只证明事件已入库。每轮发送仍由二花的既有授权和分项回执决定；原申请和入住人的关联沿用现有确认流程，待确认事项保持待办前状态。
+
+运行需在服务私有环境提供 `QINTOPIA_RESIDENT_ARRIVAL_INGRESS_ENABLE=1`、
+`QINTOPIA_RESIDENT_ARRIVAL_MODE=live`
+以及同前的 DATABASE_URL、SOURCE、PROPERTY、READ_TOKEN。签名凭据由同前缀的 `KEY_ID` 和
+`SIGNING_KEY`
+提供，与只读凭据独立。来源须已登记为 live，启用且完成基线，设置准入时间及正的执行代次。撤销或切换来源后停止消费；早于准入时间的排房不能触发预告。停止该服务即停止接收与读取，重启会继续消费已收事件。部署和正式启用须另行批准。
+
+## 安装与核验
+
+1. 已审不可变发布挂载到 `/opt/qintopia/resident-arrival/release`。
+   [事件服务](systemd/qintopia-resident-arrival-ingress.service)使用独立 Unix 身份，端口由私有
+   `receiver.env` 中的 `QINTOPIA_RESIDENT_ARRIVAL_PORT`
+   指定。PMS 的排房订阅需显式启用，支付订阅沿用原配置。
+2. [二花宿主服务](systemd/qintopia-resident-arrival.service)使用另一独立身份。宿主专有 0600 的
+   `host.json`
+   指定 enabled、sidecar_binary、ledger_environment、socket、grants_file、scratch_dir 和既有飞书、企微适配器。服务账号拥有 0700 工作目录和受控 socket 父目录。
+   [制卡宿主的适配器约定](../resident-welcome-card/cutover.md)说明如何核对原行、附件和发送器。宿主传给账本的环境使用
+   `QINTOPIA_RESIDENT_ARRIVAL_`
+   前缀，设置 ENABLE=1、MODE=live、TENANT、DATABASE_URL、SOURCE、PROPERTY 和 READ_TOKEN。配置时按 PMS 返回的 building_code 登记路由键，并核对群目标引用。模板中的中文楼栋名称仅作示例。
+3. 在二花的 Hermes 环境挂载本包插件、工具和 Skill，设置
+   `QINTOPIA_RESIDENT_ARRIVAL_TOOL_ENABLE`、`QINTOPIA_RESIDENT_ARRIVAL_SOCKET`、
+   `QINTOPIA_RESIDENT_ARRIVAL_SERVER_UID` 和
+   `QINTOPIA_RESIDENT_ARRIVAL_CREDENTIAL_FILE`。授权文件从
+   [Profile 模板](profile.template.json)
+   起步，逐栋绑定接收器和发布授权。由运营人员从每个楼栋群分别提供可核实的群会话，交管理员对照发送器的会话引用、核准发布范围。
+4. 调度客户端私有文件为
+   `/etc/qintopia/resident-arrival-trigger/client.json`。安装到实际 Hermes 前须完成 cron 登记、凭据与权限核验，保留既有任务和运行记录。
+
+   先停触发和逐栋发布，再停服务。切换发布保留原账本，对 unknown 逐笔查原始回执。
+
+5. 原制卡宿主仍核对原申请、调用者和制卡授权。对已通过排房确认的事项，它可办理建档、登记和上传；原制卡外发继续使用原准入条件。二花只转发同申请同修订的已登记原卡。

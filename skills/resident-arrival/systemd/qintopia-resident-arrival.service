@@ -1,0 +1,27 @@
+[Unit]
+Description=Qintopia resident arrival host
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=qintopia-resident-arrival
+Group=qintopia-resident-arrival-clients
+UMask=0077
+Environment=HOME=/var/lib/qintopia-resident-arrival
+ExecStart=/usr/bin/python3 -B /opt/qintopia/resident-arrival/release/skills/resident-arrival/arrival_host.py --config /etc/qintopia/resident-arrival/host.json
+Restart=on-failure
+RestartSec=5s
+RuntimeDirectory=qintopia-resident-arrival
+RuntimeDirectoryMode=0750
+StateDirectory=qintopia-resident-arrival
+StateDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+TemporaryFileSystem=/etc/qintopia:ro,mode=0755
+BindReadOnlyPaths=/etc/qintopia/resident-arrival
+
+[Install]
+WantedBy=multi-user.target

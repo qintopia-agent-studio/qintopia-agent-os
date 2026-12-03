@@ -228,7 +228,20 @@ impl Store {
         property: &str,
         reader: Arc<dyn ReadSource>,
     ) -> Result<bool> {
-        let Some(claim) = self.claim(source, property, Uuid::new_v4()).await? else {
+        self.consume_for(source, property, reader, false).await
+    }
+
+    pub(super) async fn consume_for(
+        &self,
+        source: &str,
+        property: &str,
+        reader: Arc<dyn ReadSource>,
+        live: bool,
+    ) -> Result<bool> {
+        let Some(claim) = self
+            .claim_for(source, property, Uuid::new_v4(), live)
+            .await?
+        else {
             return Ok(false);
         };
         let value: Value =
