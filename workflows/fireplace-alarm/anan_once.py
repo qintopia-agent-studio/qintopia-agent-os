@@ -4,6 +4,7 @@ import logging
 import os
 import pwd
 import re
+import signal
 import socket
 import stat
 import struct
@@ -57,20 +58,30 @@ def create_next(db):
             child = subprocess.Popen(['/usr/local/bin/hermes', '-p', 'anan', 'cron', 'create', instant,
                 '--name', 'fireplace-' + token, '--repeat', '1', '--deliver', target, '--failure-deliver', 'local',
                 '--script', binding.WRAPPER, '--no-agent', '--workdir', str(cwd)], stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=binding.HOME,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=binding.HOME, start_new_session=True,
                 env={'HOME': str(binding.HOME), 'PATH': '/usr/local/bin:/usr/bin:/bin', 'NO_COLOR': '1'})
         except OSError:
             child = None
     if child is not None:
-        with child:
+        # Popen.__exit__ waits without a deadline; do not use it in this worker.
+        try:
+            out, _ = child.communicate(timeout=24)
+            ids = re.findall(rb'^Created job: ([a-zA-Z0-9_-]{1,128})\s*$', out, re.M)
+            if child.returncode == 0 and len(ids) == 1:
+                phase, identity = 'created', ids[0].decode('ascii')
+        except (OSError, subprocess.TimeoutExpired):
             try:
-                out, _ = child.communicate(timeout=24)
-                ids = re.findall(rb'^Created job: ([a-zA-Z0-9_-]{1,128})\s*$', out, re.M)
-                if child.returncode == 0 and len(ids) == 1:
-                    phase, identity = 'created', ids[0].decode('ascii')
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError as exc:
+                logging.warning('anan cron cleanup signal failed: %s', type(exc).__name__)
+            try:
+                child.wait(timeout=1)
             except (OSError, subprocess.TimeoutExpired):
-                child.kill()
-                child.wait()
+                logging.warning('anan cron cleanup not confirmed; not retrying this ticket')
+        finally:
+            child.stdout.close()
     db.execute("""UPDATE anan_once SET phase=CASE WHEN phase='creating' THEN ? ELSE phase END,
                job_id=COALESCE(job_id,?) WHERE token=?""", (phase, identity, token))
     logging.info('anan cron create push=%s outcome=%s', row['push_id'], phase)
