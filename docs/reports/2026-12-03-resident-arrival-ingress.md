@@ -19,7 +19,7 @@ API 的订单投影。既有流程确认入住人、申请与楼栋后，二花�
 验收脚本在 Green PMS 根目录使用其 Node
 22 和 tsx 运行。先由测试人员准备系统临时目录下私有的 `arr.XXXXXX`，在其 `pms` 和 `agent`
 子目录分别用 PostgreSQL
-18 初始化独立集群，仅监听 127.0.0.1 的 55442 与 5432。前者由测试角色 qintopia 建立空的 qintopia 库，后者由 postgres 建立 qintopia_test。
+18 初始化独立集群，仅监听 127.0.0.1 的 55442 与 55443。前者由测试角色 qintopia 建立空的 qintopia 库，后者由 postgres 建立 qintopia_test。
 
 脚本会核对两个集群目录和新 PMS 业务库尚不存在。令 ARRIVAL_JOINT_DIR 指向该临时目录，运行
 `node --import tsx <Agent OS工作树>/skills/resident-arrival/tests/green-pms-joint.mjs`。

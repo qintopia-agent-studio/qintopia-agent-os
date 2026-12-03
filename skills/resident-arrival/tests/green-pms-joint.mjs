@@ -42,7 +42,7 @@ async function verifyCluster(port, user, directory, db) {
   }
 }
 await verifyCluster(55442, "qintopia", "pms", "qintopia_joint_test");
-await verifyCluster(5432, "postgres", "agent");
+await verifyCluster(55443, "postgres", "agent");
 let pms, proxy, receiver, finished;
 try {
   pms = await preparePms();
@@ -62,7 +62,7 @@ try {
       "--manifest-path",
       "runtime/sidecar/Cargo.toml",
       "--features",
-      "postgres-integration-tests",
+      "postgres-integration-tests,welcome-synthetic-driver",
       "resident_welcome::foundation_tests::arrival_tests::arrival_green_pms_booking",
       "--",
       "--ignored",
@@ -80,7 +80,7 @@ try {
         ARRIVAL_JOINT_READ_TOKEN: pms.readToken,
         QINTOPIA_COLLABORATION_TEST_ENABLE: "1",
         QINTOPIA_COLLABORATION_TEST_DATABASE_URL:
-          "postgres://postgres@127.0.0.1:5432/qintopia_test",
+          "postgres://postgres@127.0.0.1:55443/qintopia_test",
       },
       stdio: ["ignore", "pipe", "inherit"],
     }

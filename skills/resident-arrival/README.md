@@ -87,7 +87,9 @@ PMS 排房发布 Worker 向独立的 HTTPS 入口投递，反向代理原样保�
 2. [二花宿主服务](systemd/qintopia-resident-arrival.service)使用另一独立身份。宿主专有 0600 的
    `host.json`
    指定 enabled、sidecar_binary、ledger_environment、socket、grants_file、scratch_dir 和既有飞书、企微适配器。服务账号拥有 0700 工作目录和受控 socket 父目录。
-   [制卡宿主的适配器约定](../resident-welcome-card/cutover.md)说明如何核对原行、附件和发送器。
+   [制卡宿主的适配器约定](../resident-welcome-card/cutover.md)说明如何核对原行、附件和发送器。宿主传给账本的环境使用
+   `QINTOPIA_RESIDENT_ARRIVAL_`
+   前缀，设置 ENABLE=1、MODE=live、TENANT、DATABASE_URL、SOURCE、PROPERTY 和 READ_TOKEN。配置时按 PMS 返回的 building_code 登记路由键，并核对群目标引用。模板中的中文楼栋名称仅作示例。
 3. 在二花的 Hermes 环境挂载本包插件、工具和 Skill，设置
    `QINTOPIA_RESIDENT_ARRIVAL_TOOL_ENABLE`、`QINTOPIA_RESIDENT_ARRIVAL_SOCKET`、
    `QINTOPIA_RESIDENT_ARRIVAL_SERVER_UID` 和

@@ -414,6 +414,7 @@ async fn resident_arrival_postgres_profile_journey() -> Result<()> {
 
 // Optional joint acceptance. Green PMS creates the booking through its normal API;
 // only the transport origin, identity evidence and group are isolated fixtures.
+#[cfg(feature = "welcome-synthetic-driver")]
 #[tokio::test]
 #[ignore = "requires Green PMS joint fixture and disposable PostgreSQL"]
 async fn arrival_green_pms_booking() -> Result<()> {
