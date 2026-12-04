@@ -78,6 +78,9 @@ class Validation(unittest.TestCase):
 
 class ModelProtocol(unittest.TestCase):
     def setUp(self):
+        voice = patch.object(judge, "profile_voice", return_value="模拟二花说话风格")
+        voice.start()
+        self.addCleanup(voice.stop)
         testcase = self
         self.requests = []
         self.response_status = 200
@@ -205,17 +208,16 @@ class ModelProtocol(unittest.TestCase):
         self.assertNotIn("private_id", inputs["candidates"]["三楼晴窗山房"])
         self.assertIsNone(inputs["candidates"]["三楼晴窗山房"]["draft_temperature"])
 
-    def test_model_can_quote_a_fresh_sunroom_reading_above_its_limit(self):
-        self.candidate["temperature"] = 24.2
-        draft = "三楼晴窗山房窗边都有24.2度了，我倒想去翻会儿书。"
+    def test_model_requires_the_window_temperature_at_its_inclusive_lower_limit(self):
+        self.candidate["temperature"] = 24
+        draft = "三楼晴窗山房窗边都有24度了，我倒想去翻会儿书。"
         self.response_text = json.dumps(
             {**answer(draft), "area": "三楼晴窗山房"}, ensure_ascii=False
         )
         self.assertEqual(self.decide({})["draft"], draft)
         payload = json.loads(self.requests[0][2]["messages"][1]["content"])
-        self.assertEqual(
-            payload["candidates"]["三楼晴窗山房"]["draft_temperature"], 24.2
-        )
+        self.assertTrue(payload["candidates"]["三楼晴窗山房"]["temperature_required"])
+        self.assertEqual(payload["candidates"]["三楼晴窗山房"]["draft_temperature"], 24)
 
     def test_uncertain_cause_and_invalid_response(self):
         self.response_text = json.dumps(

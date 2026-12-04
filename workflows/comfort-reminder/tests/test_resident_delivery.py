@@ -61,6 +61,19 @@ class ResidentDeliveryTests(unittest.TestCase):
             ("accepted", "71001"),
         )
 
+    def test_previous_release_draft_without_required_reading_stays_local(self):
+        self.review()
+        self.db.execute(
+            """UPDATE comparisons SET decision=json_set(decision,'$.draft',?)
+               WHERE run_id='shadow' AND tick=?""",
+            ("一楼壁炉区适合看书。", T),
+        )
+        self.assertEqual(self.run_delivery(), "unsafe-text")
+        self.transport.assert_not_called()
+        self.assertEqual(
+            self.db.execute("SELECT COUNT(*) FROM resident_attempts").fetchone()[0], 0
+        )
+
     def test_second_worker_sees_reservation_while_first_waits_for_receipt(self):
         self.review()
 

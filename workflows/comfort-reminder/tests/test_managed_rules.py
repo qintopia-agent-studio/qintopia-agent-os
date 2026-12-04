@@ -181,7 +181,12 @@ class ManagedReminderTests(unittest.TestCase):
                         "kind": "repeat",
                         "temperature": 25,
                         "reported_ms": T - 1,
-                        "cycle": {"last": T - 10 * B, "minutes": minutes},
+                        "cycle": {
+                            "last": T - 10 * B,
+                            "minutes": minutes,
+                            "low": 24,
+                            "high": 28,
+                        },
                     }
                     for area, minutes in ((FIRE, 60), (SUN, 120))
                 },
