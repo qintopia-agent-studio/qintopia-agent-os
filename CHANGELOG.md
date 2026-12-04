@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 repository uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) when packages
 become versioned.
 
+## [0.3.18](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.17...v0.3.18) (2026-12-04)
+
+
+### Features
+
+* **erhua:** 舒适区群提醒带上测点实测温度 ([#780](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/780)) ([83901b1](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/83901b1823fee69009d66d153c74b02205751b44))
+
 ## [0.3.17](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.16...v0.3.17) (2026-12-03)
 
 
