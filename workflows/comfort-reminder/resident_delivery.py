@@ -85,6 +85,10 @@ def enable(db, cfg):
         )
 
 
+class DeliveryRejected(ValueError):
+    """The provider explicitly reported that this send failed."""
+
+
 def send(room, draft):
     result = subprocess.run(
         [
@@ -106,16 +110,16 @@ def send(room, draft):
         check=False,
     )
     reply = json.loads(result.stdout)
-    if (
-        not isinstance(reply, dict)
-        or result.returncode
-        or reply.get("success") is not True
-    ):
+    if not isinstance(reply, dict):
         return None
     raw = reply.get("raw_response")
-    if not isinstance(raw, dict) or raw.get("code") != 0:
+    if not isinstance(raw, dict):
         return None
     data = raw.get("data")
+    if isinstance(data, dict) and data.get("isSendSuccess") == 0:
+        raise DeliveryRejected()
+    if result.returncode or reply.get("success") is not True or raw.get("code") != 0:
+        return None
     if isinstance(data, dict) and data.get("isSendSuccess") == 1:
         message_id = data.get("msgServerId")
         if type(message_id) in (int, str) and re.fullmatch(

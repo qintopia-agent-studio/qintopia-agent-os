@@ -328,7 +328,11 @@ def process(db, event, timer_active, now):
         else (
             "上次发送成功，企微已回执"
             if last["status"] == "accepted" and last["receipt"]
-            else "上次已尝试，结果未确认"
+            else (
+                "上次企微回执显示发送失败"
+                if last["status"] == "rejected"
+                else "上次已尝试，结果未确认"
+            )
         )
     )
     from ledger import run_info
@@ -416,7 +420,14 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "action", choices=("bind-owner", "bind-request", "private-chat")
+        "action",
+        choices=(
+            "bind-owner",
+            "bind-request",
+            "private-chat",
+            "admin-status",
+            "send-invitation",
+        ),
     )
     args = parser.parse_args()
     with closing(open_state()) as db:
@@ -424,6 +435,17 @@ if __name__ == "__main__":
             bind(db, sys.stdin.readline().strip())
         elif args.action == "bind-request":
             bind(db, request=sys.stdin.readline().strip())
+        elif args.action in ("admin-status", "send-invitation"):
+            import manual_invitation
+
+            print(
+                manual_invitation.handle(
+                    db,
+                    json.load(sys.stdin),
+                    time.time_ns() // 1_000_000,
+                    action=args.action,
+                )
+            )
         else:
             event = json.load(sys.stdin)
             try:
