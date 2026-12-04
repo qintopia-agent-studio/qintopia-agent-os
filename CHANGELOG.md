@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 repository uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) when packages
 become versioned.
 
+## [0.3.20](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.19...v0.3.20) (2026-12-04)
+
+
+### Features
+
+* **erhua:** send resident comfort invitations from administrator chat ([#784](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/784)) ([bb016d3](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/bb016d3102075b3ac9b945be85f53defb39385fc))
+
 ## [0.3.19](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.18...v0.3.19) (2026-12-04)
 
 
