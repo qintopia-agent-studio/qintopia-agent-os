@@ -7,9 +7,14 @@ FIREPLACE = "一楼壁炉区"
 SUNROOM = "三楼晴窗山房"
 MINUTE = 60_000
 BATCH = 15 * MINUTE
+READING_MAX_AGE = 30 * MINUTE
 HOUR = 60 * MINUTE
 MAX_GAP = 20 * MINUTE
 TREND_WINDOW = 30 * MINUTE
+
+
+def reading_is_fresh(reported_ms, now):
+    return 0 <= now - reported_ms <= READING_MAX_AGE
 
 
 def in_local_window(ms, window):

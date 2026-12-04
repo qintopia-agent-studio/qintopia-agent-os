@@ -162,7 +162,7 @@ def deliver(db, cfg, transport=send, clock=source.now_ms):
         reported = candidate["reported_ms"]
         if (
             not grant["enabled_ms"] < reported <= tick
-            or now - reported >= rules.BATCH
+            or not rules.reading_is_fresh(reported, now)
             or rules.in_local_window(now, info["quiet"])
         ):
             return "idle"
