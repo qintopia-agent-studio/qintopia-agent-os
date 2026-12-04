@@ -127,6 +127,49 @@ class ResidentDeliveryTests(unittest.TestCase):
         self.assertEqual(self.run_delivery(), "cooldown")
         self.assertEqual(self.run_delivery(T + 60_001), "accepted")
 
+    def test_cooldown_ends_with_reading_over_fifteen_minutes_old(self):
+        # Relative to the 11:30 batch: report 11:19:42, poll 11:34:14 and 11:35:14.
+        reported = T - (10 * 60 + 18) * 1000
+        first_poll = T + (4 * 60 + 14) * 1000
+        batches = warm(T)
+        batches[FIRE] = source.Batch([(reported, "temp_current", 22.6)], device=FIRE)
+        draft = {**mention(FIRE), "draft": "一楼壁炉区22.6℃，有人问就说在陪猫。"}
+        self.db.execute(
+            "INSERT INTO resident_attempts VALUES(?,?,?,'accepted','sim-prior')",
+            (T - rules.HOUR, FIRE, first_poll - rules.HOUR + 1),
+        )
+        self.review(decision=draft, batches=batches)
+        self.assertEqual(self.run_delivery(first_poll), "cooldown")
+        self.assertEqual(self.run_delivery(first_poll + rules.MINUTE), "accepted")
+        self.assertEqual(
+            self.run_delivery(first_poll + 2 * rules.MINUTE), "already-attempted"
+        )
+        self.transport.assert_called_once_with("sim-room", draft["draft"])
+
+    def test_thirty_minute_inclusive_age_and_late_review(self):
+        for age, fresh in (
+            (-1, False),
+            (30 * rules.MINUTE, True),
+            (30 * rules.MINUTE + 1, False),
+        ):
+            self.assertEqual(rules.reading_is_fresh(T - age, T), fresh)
+        # Judge runs late in the current quarter; its real observation is 20 minutes old.
+        batches = warm(T)
+        batches[FIRE] = source.Batch(
+            [(T - 12 * rules.MINUTE, "temp_current", 23)], device=FIRE
+        )
+        with patch.object(source, "now_ms", return_value=T + 8 * rules.MINUTE):
+            ledger.run_tick(
+                self.db,
+                "shadow",
+                T,
+                batches,
+                quiet=QUIET,
+                group_decide=lambda _: mention(FIRE),
+                mode="shadow",
+            )
+        self.assertEqual(self.run_delivery(T + 9 * rules.MINUTE), "accepted")
+
     def test_no_old_report_after_enable_or_stale_tick(self):
         self.review()
         self.assertEqual(self.run_delivery(T + B), "idle")

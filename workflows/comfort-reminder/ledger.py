@@ -12,7 +12,7 @@ import judge
 import rules
 import source
 
-MODEL_REPLAY = "model:comparison-v3"
+MODEL_REPLAY = "model:comparison-v4"
 
 
 def connect(path):
@@ -267,7 +267,7 @@ def _suppression(candidate, mode, quiet, as_of=None):
             return "quiet"
         if (
             candidate["tick"] != now - now % source.BATCH_MS
-            or now - candidate["reported_ms"] >= source.BATCH_MS
+            or not rules.reading_is_fresh(candidate["reported_ms"], now)
         ):
             return "expired"
     return None
