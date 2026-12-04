@@ -2864,6 +2864,20 @@ class QiWeAdapter(BasePlatformAdapter):
         task.add_done_callback(self._dispatch_tasks.discard)
         return {"ok": True, "accepted": True, "triggered": True, "message_id": parsed.message_id}
 
+    @staticmethod
+    def _erhua_admin_action(text: str) -> str:
+        command = text.strip().rstrip("。！!")
+        if command.rstrip("？?") == "我是二花的管理员吗":
+            return "admin-status"
+        if re.fullmatch(
+            r"(?:请|麻烦)?(?:你|二花)?(?:现在|立即|马上)?(?:往|向|在|到)"
+            r"(?:秦托邦居民群|居民群|秦托邦的小伙伴[（(]新[）)])(?:里)?"
+            r"(?:立即|现在|马上)?发(?:送)?(?:一条|一次)舒适区提醒",
+            command,
+        ):
+            return "send-invitation"
+        return ""
+
     def _is_comfort_private_request(self, parsed: ParsedQiWeMessage) -> bool:
         if not (
             os.getenv("QINTOPIA_ERHUA_COMFORT_PRIVATE_ADMIN") == "1"
@@ -2877,7 +2891,8 @@ class QiWeAdapter(BasePlatformAdapter):
             return False
         text = parsed.text.strip()
         return bool(
-            re.search(r"(?:舒适区|舒适区域|秦托邦居民群|居民群|温度).{0,8}(?:提醒|管理|引导)", text)
+            self._erhua_admin_action(text)
+            or re.search(r"(?:舒适区|舒适区域|秦托邦居民群|居民群|温度).{0,8}(?:提醒|管理|引导)", text)
             or re.match(r"^(?:确认提醒|批准申请|同意申请|撤销权限|取消权限)\s*[0-9a-f]{8}[。！!]?\s*$", text)
             or re.fullmatch(r"(?:现在|目前)?(?:是不是|是|在)?静默时段(?:吗|么|了么)?[。？！?!]?", text)
             or re.search(r"(?:上次|上一次|最近一次).{0,5}(?:群提醒|舒适区提醒|温度提醒).{0,8}(?:发|成功|回执)", text)
@@ -2891,14 +2906,24 @@ class QiWeAdapter(BasePlatformAdapter):
     async def _reply_comfort_private(self, parsed: ParsedQiWeMessage) -> None:
         event = {"actor": parsed.sender_id, "guid": parsed.guid, "event": parsed.message_id,
                  "label": parsed.sender_name, "text": parsed.text}
+        action = self._erhua_admin_action(parsed.text) or "private-chat"
+        if action == "send-invitation":
+            # The general chat parser can fall back to the account GUID or local
+            # clock. External sends require an actual provider message identifier.
+            event["stable_event"] = any(
+                _text(envelope.get(key)) == parsed.message_id
+                for envelope in (parsed.raw_event, parsed.payload)
+                for key in ("msgUniqueIdentifier", "msgServerId", "requestId")
+                if envelope.get(key)
+            )
         proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
-                sys.executable, "-B", str(COMFORT_PRIVATE_WORKER), "private-chat",
+                sys.executable, "-B", str(COMFORT_PRIVATE_WORKER), action,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            stdout, _ = await asyncio.wait_for(proc.communicate(json.dumps(event).encode()), timeout=20)
+            stdout, _ = await asyncio.wait_for(proc.communicate(json.dumps(event).encode()), timeout=45 if action == "send-invitation" else 20)
             reply = stdout.decode().strip() if proc.returncode == 0 else ""
         except (OSError, UnicodeError, asyncio.TimeoutError):
             reply = ""
@@ -2909,7 +2934,8 @@ class QiWeAdapter(BasePlatformAdapter):
                 except ProcessLookupError:
                     pass
                 await proc.wait()
-        await self.send(parsed.sender_id, reply or "暂时读不到办理结果，请先查询当前设置。",
+        fallback = "这一次发送结果未确认，请勿重复下令。" if action == "send-invitation" else "暂时读不到办理结果，请先查询当前设置。"
+        await self.send(parsed.sender_id, reply or fallback,
                         metadata={"conversation_type": "direct", "guid": parsed.guid})
 
     def _schedule_nats_capture(
