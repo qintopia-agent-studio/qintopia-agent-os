@@ -95,6 +95,12 @@ window. Confirm the adapter's 401 and authenticated 2xx before waiting for the r
 If the window expires before provider registration, restore the old adapter settings and
 verify its route before arranging another window.
 
+After an interrupted cutover, inspect the signed result and probe the running adapter
+before retrying. A staged systemd drop-in can coexist with the old gateway process. If
+an unauthenticated probe still returns 200, complete the adapter restart and verify both
+401 and authenticated 2xx before retrying the signed apply. See the
+[December 2 cutover record](../reports/2026-12-02-v0314-production-preflight.md).
+
 The runner validates the signed request and current manifest, then the script:
 
 1. validates fixed file ownership, modes, bounds, include line, and token shapes;
