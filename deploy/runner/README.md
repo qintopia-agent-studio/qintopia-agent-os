@@ -374,6 +374,12 @@ workflow fetches Huabaosi, the QiWe companion, and the deploy bundle before it w
 request, so a missing or mismatched companion fails in GitHub Actions rather than only
 on the server runner.
 
+When the current identity or member-profile workers are restarting with database
+connection timeouts before a release that includes migrations, check the configured
+Sidecar database from the production host with a bounded read-only query before draining
+gateways. Compare worker restart counters across their restart interval. See the
+[v0.3.14 preflight incident](../../docs/reports/2026-12-02-v0314-production-preflight.md).
+
 Rollback uses the separate `Rollback Production` workflow. The operator supplies the
 expected current published Release tag and its expected exact previous Release tag. The
 workflow resolves both to commit SHAs, verifies that both are published non-prerelease
