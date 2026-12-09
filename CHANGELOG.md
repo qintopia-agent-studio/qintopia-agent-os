@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 repository uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) when packages
 become versioned.
 
+## [0.3.21](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.20...v0.3.21) (2026-12-09)
+
+
+### Bug Fixes
+
+* **qiwe:** exclude labeled rosters from location evidence ([a5ffc38](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/a5ffc38c0ad0dc21c7c68ad38a10ecdc4d8165e4))
+* **qiwe:** preserve diary source and write evidence-backed fields ([f75e3d8](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/f75e3d884f3322b76feb73f8100533e8d98ddd54))
+* **qiwe:** record and remind on the first activity start ([bf8b755](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/bf8b755f669ad5e870509c31c64a4541b3df89f6))
+* **qiwe:** 修复二花接龙首场识别、活动日记本写入与提醒 ([b4ebc65](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/b4ebc65df4df8a0f75112fac3b3d1ea9c56dddd1))
+
+
+### Documentation
+
+* **ops:** record v0.3.14 deployment and welcome card preflight ([#787](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/787)) ([b266fff](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/b266fff4af49c46d6046710c07d434d0c40094dd))
+* **qiwe:** record v0.3.11 deployment and acceptance limits ([#786](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/786)) ([b631ba7](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/b631ba7b2cd79877fcfe46eff5689d2e95345d01))
+
 ## [0.3.20](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.19...v0.3.20) (2026-12-04)
 
 
