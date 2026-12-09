@@ -117,7 +117,7 @@ def stable_activity_body(title: str) -> str:
 
 
 _ROSTER_START = re.compile(r"^\s*(?:[1１][.．、)）](?!\d)|[（(][1１][）)]|①)\s*\S")
-_ROSTER_LABEL = re.compile(r"^\s*(?:报名名单|参与人名单|接龙名单|参加人员)\s*(?:[:：]|$)")
+_ROSTER_LABEL = re.compile(r"^\s*(?:报名名单|参与人名单|接龙名单|参加人员|参与人|报名|名单)\s*(?:[:：]|$)")
 
 
 def _grounded_location(title: str, candidate: str) -> str:
