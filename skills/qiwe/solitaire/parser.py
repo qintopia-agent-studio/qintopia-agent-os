@@ -35,6 +35,8 @@ class ActivityRecord:
     raw_summary: str = ""
     first_seen_at: str = ""
     last_seen_at: str = ""
+    activity_location: str = ""
+    raw_solitaire_text: str = ""
 
     def to_internal_fields(self) -> Dict[str, Any]:
         return {
@@ -48,6 +50,7 @@ class ActivityRecord:
             "stable_body_fingerprint": self.stable_body_fingerprint,
             "activity_type": self.activity_type,
             "activity_detail": self.activity_detail,
+            "activity_location": self.activity_location,
             "start_time": self.start_time,
             "solitaire_created_at": self.solitaire_created_at,
             "time_normalization_note": self.time_normalization_note,
@@ -59,6 +62,7 @@ class ActivityRecord:
             "promo_text": self.promo_text,
             "status": self.status,
             "raw_summary": self.raw_summary,
+            "raw_solitaire_text": self.raw_solitaire_text,
             "first_seen_at": self.first_seen_at,
             "last_seen_at": self.last_seen_at,
         }
@@ -112,6 +116,29 @@ def stable_activity_body(title: str) -> str:
     return stable or body
 
 
+_ROSTER_START = re.compile(r"^\s*(?:[1１][.．、)）](?!\d)|[（(][1１][）)]|①)\s*\S")
+_ROSTER_LABEL = re.compile(r"^\s*(?:报名名单|参与人名单|接龙名单|参加人员|参与人|报名|名单)\s*(?:[:：]|$)")
+
+
+def _grounded_location(title: str, candidate: str) -> str:
+    if not isinstance(candidate, str) or not candidate.strip():
+        return ""
+    location = candidate.strip()
+    lines = strip_locale_header(title).splitlines()
+    # A numbered agenda may precede the signup list, which restarts at 1.
+    # Exclude the entire roster, including multiline notes on a signup.
+    for i, line in enumerate(lines):
+        if _ROSTER_LABEL.match(line):
+            lines = lines[:i]
+            break
+    else:
+        for i in range(len(lines) - 1, -1, -1):
+            if _ROSTER_START.match(lines[i]):
+                lines = lines[:i]
+                break
+    return location if any(location in line for line in lines) else ""
+
+
 def _activity_id(group_id: str, stable_fingerprint: str, start_time: str, title: str, subject: str) -> str:
     if stable_fingerprint:
         key = f"{group_id}|body:{stable_fingerprint}|{_compact(start_time)}"
@@ -149,6 +176,7 @@ def build_activity_record_from_fields(
     activity_type: str = "",
     activity_identity: str = "",
     activity_detail: str = "",
+    activity_location: str = "",
     start_time: str = "",
     participant_names: List[str] | None = None,
     promo_text: str = "",
@@ -192,6 +220,7 @@ def build_activity_record_from_fields(
         stable_body_fingerprint=stable_body_fingerprint,
         activity_type=_text(activity_type),
         activity_detail=detail,
+        activity_location=_grounded_location(title, activity_location),
         start_time=normalized_start_time,
         solitaire_created_at=solitaire_created_at,
         time_normalization_note=time_normalization_note,
@@ -200,6 +229,7 @@ def build_activity_record_from_fields(
         participant_count=len(participants),
         promo_text=_text(promo_text) or _promo_text(subject, detail, normalized_start_time, len(participants)),
         raw_summary=raw_summary,
+        raw_solitaire_text=title,
         first_seen_at=last_seen_at,
         last_seen_at=last_seen_at,
     )

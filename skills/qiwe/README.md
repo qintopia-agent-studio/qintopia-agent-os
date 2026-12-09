@@ -739,7 +739,15 @@ Paths below are repository-relative; Sidecar subsections use `runtime/sidecar/`.
 - QiWe upload dry-run must use the same exact group/media allowlists and approved JPEG
   identity validator as apply. It may skip locks and writes, but not policy checks.
 
+## 活动发生表的写入约定
+
+模型从接龙正文提取活动和首场地点，地点只接受能在活动正文中找到的原文片段。群接龙原文直接取入站正文，保留换行和报名列表，不由模型改写；活动信息仍保留原摘要。无确定时间也要登记，日期列省略而不提交空字符串。续报不得重置人工补录或运营状态。提醒计划不是发送回执，接龙解析器不应据此标记已发送。[活动发生表映射样例](docs/examples/activity-diary-occurrence.mapping.json)默认禁用，仅供比对。上线须单独把新增映射合入该表的授权运行配置，不能直接用样例覆盖生产配置。活动前提醒时间表示计划发送时刻，不是实际发送时刻；回执不明或存在多条计划时，不以模型推断补齐状态。本地验证只用模拟数据和渠道。
+
 ## Activity reminder lifecycle
+
+二花按接龙正文顺序选第一个明确的集合或活动开始时刻，不按数字大小排序。人数范围、时长、报名截止和发布另一份接龙的时间不是活动开始。例如，明天先集合、下午另有游戏的总接龙，只按集合时间登记和提醒。首次发起日期用于解释“明天”，续报不顺延。
+
+活动日记本与提醒分开验收：在已授权日记本同步的群，首次登记新增活动，后续报名更新同一行；即使提醒窗口已过仍要记录活动，不补发过期提醒。群内回复和内部台账都不能代替飞书日记本写入回执。
 
 The solitaire parser extracts time evidence; deterministic code resolves it against the
 solitaire's first creation timestamp and configured timezone. Model-provided date/time
@@ -749,8 +757,9 @@ show the full date/time plus that assumption in the acknowledgement. For example
 `下午7.30` means 19:30 on that day. Forwarding or signup updates do not move it to a new
 day. Explicit source dates take precedence, even if omitted from the model's extracted
 time. Missing anchors, ambiguous clock times, unsupported or invalid dates and multiple
-occurrences remain `needs_confirmation`. A date without a clock cannot schedule a
-30-minute reminder. Past starts are not moved into the future or backfilled.
+occurrences without a clear first activity remain `needs_confirmation`. A date without a
+clock cannot schedule a 30-minute reminder. Past starts are not moved into the future or
+backfilled.
 
 Everyday clock expressions with an explicit daypart, such as `今晚7.30` and
 `明天晚上7.30`, resolve as hours/minutes, not month/day. Bare `7.30` remains date

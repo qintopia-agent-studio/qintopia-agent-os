@@ -146,6 +146,43 @@ class ActivityRepository:
         activity = activities.get(activity_id, {})
         return dict(activity) if isinstance(activity, dict) else {}
 
+    @locked
+    def get_activity_for_feishu(self, activity_id: str) -> Dict[str, Any]:
+        """Join the activity and its current plan under the same ledger lock."""
+        activity = self.get_activity(activity_id)
+        if not activity:
+            return {}
+        # These two optional columns never come from a model or an old snapshot.
+        activity.pop("activity_reminder_at", None)
+        activity.pop("activity_reminder_status", None)
+        plan = activity.get("reminder_plan") or {}
+        reminders = self._load_json("reminders.json", default={})
+        ids = plan.get("job_ids", [])
+        if not ids:
+            if (plan.get("state") == "not_scheduled"
+                    and plan.get("reason") in {"activity_started", "activity_inactive", "reminder_window_elapsed"}
+                    and not any(job.get("activity_id") == activity_id for job in reminders.values())):
+                activity["activity_reminder_status"] = "不适用"
+            return activity
+        if len(ids) != 1:
+            return activity  # The occurrence table has a single reminder slot.
+        job = reminders.get(ids[0]) or {}
+        if (job.get("activity_id") != activity_id or job.get("start_time") != activity.get("start_time")
+                or not job.get("due_at") or plan.get("due_at") != [job["due_at"]]):
+            return activity
+        activity["activity_reminder_at"] = job["due_at"]
+        receipt = job.get("send_result") or {}
+        if (job.get("status") == "pending" and job.get("sent") is False
+                and not job.get("attempt_count") and not job.get("delivery_state") and not receipt):
+            activity["activity_reminder_status"] = "未发送"
+        elif (job.get("status") == "sent" and job.get("sent") is True
+                and not job.get("delivery_state") and receipt.get("dry_run") is False
+                and receipt.get("success") is True and receipt.get("confirmed_live") is True):
+            activity["activity_reminder_status"] = "已发送"
+        # Unknown delivery has no corresponding table option. Omit it; a previous
+        # value may remain visible, but it is not evidence for replaying a send.
+        return activity
+
     def record_message(self, activity: ActivityRecord, event: Any) -> None:
         self._append_jsonl(
             "messages.jsonl",
@@ -379,8 +416,8 @@ class ActivityRepository:
         return True
 
     @locked
-    def mark_reminder_sent(self, job_id: str, result: Dict[str, Any]) -> None:
-        if not job_id:
+    def mark_reminder_sent(self, job_id: str, result: Dict[str, Any]) -> str | None:
+        if not job_id or result.get("success") is not True or result.get("dry_run") is not False:
             return
         reminders = self._load_json("reminders.json", default={})
         if not isinstance(reminders, dict):
@@ -397,6 +434,7 @@ class ActivityRepository:
         job["send_result"] = dict(result or {})
         reminders[job_id] = job
         self._save_reminder_outcomes(reminders)
+        return job["activity_id"]
 
     @locked
     def mark_reminder_failed(self, job_id: str, result: Dict[str, Any]) -> None:

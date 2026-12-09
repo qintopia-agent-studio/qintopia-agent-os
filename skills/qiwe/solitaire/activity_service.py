@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, List
@@ -35,6 +36,7 @@ class ActivityService:
         self.repository = repository
         self.writer = writer
         self.content_parser = content_parser
+        self._sync_lock = threading.Lock()
 
     def upsert_activity(self, activity: ActivityRecord) -> ActivityUpsertResult:
         upsert = self.repository.upsert_activity(activity)
@@ -95,7 +97,17 @@ class ActivityService:
         task.add_done_callback(lambda done: self._log_feishu_sync_task(activity_id, done))
 
     def sync_feishu(self, activity_id: str) -> FeishuWriteResult:
-        activity = self.repository.get_activity(activity_id)
+        # An in-flight signup sync must not finish after the confirmed send sync
+        # and overwrite it with a stale pending status. Never lock the send ledger
+        # across the network request.
+        with self._sync_lock:
+            return self._sync_feishu(activity_id)
+
+    def _sync_feishu(self, activity_id: str) -> FeishuWriteResult:
+        if self.writer.mapping.fields.keys() & {"activity_reminder_at", "activity_reminder_status"}:
+            activity = self.repository.get_activity_for_feishu(activity_id)
+        else:
+            activity = self.repository.get_activity(activity_id)
         if not activity:
             result = FeishuWriteResult(success=False, mode=self.writer.mapping.mode, error="activity not found", retryable=False)
             self.repository.record_feishu_result(activity_id, result)
@@ -132,4 +144,7 @@ class ActivityService:
         return self.repository.due_reminders(now)
 
     def mark_reminder_sent(self, job_id: str, result: dict) -> None:
-        self.repository.mark_reminder_sent(job_id, result)
+        activity_id = self.repository.mark_reminder_sent(job_id, result)
+        if activity_id and self.writer.mapping.enabled and self.writer.mapping.fields.get("activity_reminder_status"):
+            # Commit the send first. Only the independent table sync may be retried.
+            self.schedule_feishu_sync(activity_id)

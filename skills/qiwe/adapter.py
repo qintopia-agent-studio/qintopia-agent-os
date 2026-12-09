@@ -695,7 +695,14 @@ def _content(payload: Dict[str, Any], raw_event: Dict[str, Any]) -> str:
     msg_data = raw_event.get("msgData") if isinstance(raw_event.get("msgData"), dict) else {}
     payload_msg_data = payload.get("msgData") if isinstance(payload.get("msgData"), dict) else {}
     if _is_solitaire_message(payload, raw_event):
-        return _text(msg_data.get("title") or payload_msg_data.get("title") or raw_event.get("title") or payload.get("title"))
+        # QiWe's structured title already contains the displayed roster. Its items
+        # are offsets/metadata, not replacement text. Preserve the original string.
+        for key in ("title", "content"):
+            for source in (msg_data, payload_msg_data, raw_event, payload):
+                value = source.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value
+        return ""
     return _text(msg_data.get("content") or raw_event.get("content") or payload_msg_data.get("content") or payload.get("content"))
 
 

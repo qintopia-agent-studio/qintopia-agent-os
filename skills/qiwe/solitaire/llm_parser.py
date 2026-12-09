@@ -33,9 +33,11 @@ ACTIVITY_SCHEMA: Dict[str, Any] = {
         "activity_identity": {"type": "string"},
         "activity_type": {"type": "string"},
         "activity_detail": {"type": "string"},
+        "activity_location": {"type": "string"},
         "start_time": {"type": "string"},
         "time_facts": {"type": "object", "additionalProperties": False,
-                       "properties": {"date_text": {"type": "string"}, "time_text": {"type": "string"}},
+                       "properties": {"date_text": {"type": "string"}, "time_text": {"type": "string"},
+                                      "clock_24h": {"type": "string"}},
                        "required": ["date_text", "time_text"]},
         "participant_names": {"type": "array", "items": {"type": "string"}},
         "promo_text": {"type": "string"},
@@ -118,8 +120,9 @@ def _instructions() -> str:
         "\"activity_identity\": string, "
         "\"activity_type\": string, "
         "\"activity_detail\": string, "
+        "\"activity_location\": string, "
         "\"start_time\": string, "
-        "\"time_facts\": {\"date_text\": string, \"time_text\": string}, "
+        "\"time_facts\": {\"date_text\": string, \"time_text\": string, \"clock_24h\": string}, "
         "\"participant_names\": string[], "
         "\"promo_text\": string"
         "}\n"
@@ -130,18 +133,23 @@ def _instructions() -> str:
         "不要润色、不要概括、不要加入参与人名单；没有明确标题时给空字符串。\n"
         "4. activity_type 是简短活动分类，例如运动娱乐、社区活动、手作体验、餐饮聚会、学习分享、志愿服务、其他。\n"
         "5. activity_detail 包含地点、费用、说明、多场活动时间等有用信息。\n"
-        "6. start_time 直接照抄正文里的时间表达原文，不要自己换算日期。"
-        "正文是“2026-08-19 18:00”这类明确时间就原样填；正文是“下午3点半”“今晚8点”“明天下午六点”这类相对时间，"
-        "就原样摘录这段文字（如“明天下午六点”），不要推算成具体日期——系统会按接龙首次发起时间统一换算。"
-        "完全没有任何时间信息时才输出空字符串；多场活动无法确定单一开始时间也输出空字符串。\n"
-        "time_facts.date_text 和 time_facts.time_text 分别摘录正文中完整的日期和时刻片段，可以来自不同的行。"
-        "必须逐字来自正文；保留年份、今天/明天、上午/下午和时间区间，不得补写不存在的信息。"
-        "缺失字段用空字符串，多个活动或多天范围不得挑选其中一天冒充唯一开始时间。\n"
+        "6. 理解整份行程，按正文顺序选第一个明确的集合或活动开始时刻，不按数字大小排序。"
+        "不要选接龙发布时间、报名截止、人数（如6-8人）、时长或后续环节。"
+        "start_time 逐字摘录所选时刻及其紧邻的活动说明；不要换算日期。"
+        "time_facts.date_text 和 time_text 分别逐字摘录该活动的完整日期和时刻（保留时段、区间），可来自不同行。"
+        "没有日期用空串，系统按首次发起日处理；不要把发布日当活动日期。"
+        "clock_24h 只填有原文和上下文支持的开始时钟 HH:MM，不填日期。"
+        "例如“明天家庭日，10点集合，下午4点游戏晚上8点观影”：按行程可确定是上午，"
+        "start_time=‘10点集合’，date_text=‘明天’，time_text=‘10点’，clock_24h=‘10:00’。"
+        "‘明早八点’是次日08:00。若日期、时段或场次仍有歧义（如‘七点或八点再定’），"
+        "保留歧义原文证据、clock_24h 填空串，不猜测。完全没有活动时间证据时各时间字段均留空。\n"
         "7. participant_names 按接龙编号提取参与人。代报名要展开为占位名，"
         "例如“大羽带三个人”输出“大羽、大羽代报名1、大羽代报名2、大羽代报名3”；"
         "“阿城 2”表示阿城共 2 人，输出“阿城、阿城代报名1”。\n"
         "8. promo_text 是一句简短自然的活动宣传语。\n"
-        "9. 不要臆造没有出现在正文里的地点或人员。"
+        "9. activity_location 是首个实际活动或集合的地点，与所选场次一致。即使没有明确时刻，也取首场地点。"
+        "从活动正文逐字摘录连续地点片段，不改写，不从报名名单、报名处或后续环节借用地点。"
+        "例如‘9点在北门集合，下午去南馆观影’，只取‘北门’。首场未给出地点或归属不明确时填空字符串。"
     )
 
 
@@ -160,6 +168,7 @@ def _activity_from_fields(event: Any, title: str, fields: Dict[str, Any]) -> Opt
         activity_identity=_text(fields.get("activity_identity")),
         activity_type=_text(fields.get("activity_type")),
         activity_detail=_text(fields.get("activity_detail")),
+        activity_location=fields.get("activity_location", ""),
         start_time=_text(fields.get("start_time")),
         time_facts=fields.get("time_facts", {}),
         participant_names=participants,
@@ -241,12 +250,13 @@ def _safe_error(exc: Exception) -> str:
 
 
 def _event_title(event: Any) -> str:
-    title = _text(getattr(event, "text", ""))
-    if title:
+    title = getattr(event, "text", "")
+    if isinstance(title, str) and title.strip():
         return title
     for attachment in getattr(event, "attachments", []) or []:
-        if isinstance(attachment, dict) and attachment.get("title"):
-            return _text(attachment.get("title"))
+        title = attachment.get("title") if isinstance(attachment, dict) else None
+        if isinstance(title, str) and title.strip():
+            return title
     return ""
 
 
