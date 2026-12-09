@@ -33,6 +33,7 @@ ACTIVITY_SCHEMA: Dict[str, Any] = {
         "activity_identity": {"type": "string"},
         "activity_type": {"type": "string"},
         "activity_detail": {"type": "string"},
+        "activity_location": {"type": "string"},
         "start_time": {"type": "string"},
         "time_facts": {"type": "object", "additionalProperties": False,
                        "properties": {"date_text": {"type": "string"}, "time_text": {"type": "string"},
@@ -119,6 +120,7 @@ def _instructions() -> str:
         "\"activity_identity\": string, "
         "\"activity_type\": string, "
         "\"activity_detail\": string, "
+        "\"activity_location\": string, "
         "\"start_time\": string, "
         "\"time_facts\": {\"date_text\": string, \"time_text\": string, \"clock_24h\": string}, "
         "\"participant_names\": string[], "
@@ -145,7 +147,9 @@ def _instructions() -> str:
         "例如“大羽带三个人”输出“大羽、大羽代报名1、大羽代报名2、大羽代报名3”；"
         "“阿城 2”表示阿城共 2 人，输出“阿城、阿城代报名1”。\n"
         "8. promo_text 是一句简短自然的活动宣传语。\n"
-        "9. 不要臆造没有出现在正文里的地点或人员。"
+        "9. activity_location 是首个实际活动或集合的地点，与所选场次一致。即使没有明确时刻，也取首场地点。"
+        "从活动正文逐字摘录连续地点片段，不改写，不从报名名单、报名处或后续环节借用地点。"
+        "例如‘9点在北门集合，下午去南馆观影’，只取‘北门’。首场未给出地点或归属不明确时填空字符串。"
     )
 
 
@@ -164,6 +168,7 @@ def _activity_from_fields(event: Any, title: str, fields: Dict[str, Any]) -> Opt
         activity_identity=_text(fields.get("activity_identity")),
         activity_type=_text(fields.get("activity_type")),
         activity_detail=_text(fields.get("activity_detail")),
+        activity_location=fields.get("activity_location", ""),
         start_time=_text(fields.get("start_time")),
         time_facts=fields.get("time_facts", {}),
         participant_names=participants,
@@ -245,12 +250,13 @@ def _safe_error(exc: Exception) -> str:
 
 
 def _event_title(event: Any) -> str:
-    title = _text(getattr(event, "text", ""))
-    if title:
+    title = getattr(event, "text", "")
+    if isinstance(title, str) and title.strip():
         return title
     for attachment in getattr(event, "attachments", []) or []:
-        if isinstance(attachment, dict) and attachment.get("title"):
-            return _text(attachment.get("title"))
+        title = attachment.get("title") if isinstance(attachment, dict) else None
+        if isinstance(title, str) and title.strip():
+            return title
     return ""
 
 

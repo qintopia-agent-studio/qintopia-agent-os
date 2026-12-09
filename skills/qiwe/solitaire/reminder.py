@@ -122,9 +122,11 @@ class ReminderWorker:
             if isinstance(exc, asyncio.CancelledError):
                 raise
             return payload
+        confirmed_live = _confirmed_live_send(send_result)
         payload = {
             "dry_run": False,
-            "success": bool(getattr(send_result, "success", False)),
+            "success": confirmed_live,
+            "confirmed_live": confirmed_live,
             "message_id": getattr(send_result, "message_id", "") or "",
             "error": getattr(send_result, "error", "") or "",
             "retryable": False,
@@ -144,6 +146,27 @@ class ReminderWorker:
         payload = {"skipped": True, "reason": reason, "job_id": job.job_id}
         self.activity_service.repository.record_reminder_attempt(job, payload)
         return payload
+
+
+def _confirmed_live_send(result: Any) -> bool:
+    if getattr(result, "success", None) is not True or getattr(result, "dry_run", False) is not False:
+        return False
+    raw = getattr(result, "raw_response", None)
+    if raw is None:
+        return bool(getattr(result, "message_id", None))
+    # The adapter can return success=True for previews, skipped sends and even
+    # a malformed HTTP 200. Accept only an actual provider acknowledgement.
+    if (not isinstance(raw, dict) or raw.get("dryRun") or raw.get("skipped")
+            or type(raw.get("code")) is not int or raw["code"] not in (0, 200)):
+        return False
+    data = raw.get("data")
+    if isinstance(data, list) and len(data) == 1:
+        data = data[0]
+    if not isinstance(data, dict):
+        return False
+    if "isSendSuccess" in data:
+        return type(data["isSendSuccess"]) is int and data["isSendSuccess"] == 1
+    return bool(data.get("msgServerId") or data.get("msgUniqueIdentifier"))
 
 
 def render_reminder_text(activity: Dict[str, Any]) -> str:

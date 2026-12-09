@@ -14,7 +14,12 @@ from zoneinfo import ZoneInfo
 logger = logging.getLogger(__name__)
 _SKIP_FIELD = object()
 
+_DATETIME_FIELDS = {"start_time", "solitaire_created_at", "last_seen_at", "activity_reminder_at"}
+_OPTIONAL_TEXT_FIELDS = {"activity_location", "raw_solitaire_text", "activity_reminder_status"}
+
 KNOWN_INTERNAL_FIELDS = {
+    *_DATETIME_FIELDS,
+    *_OPTIONAL_TEXT_FIELDS,
     "activity_id",
     "source_group_id",
     "source_message_id",
@@ -24,14 +29,11 @@ KNOWN_INTERNAL_FIELDS = {
     "stable_body_fingerprint",
     "activity_type",
     "activity_detail",
-    "start_time",
-    "solitaire_created_at",
     "participant_names",
     "participant_count",
     "promo_text",
     "status",
     "raw_summary",
-    "last_seen_at",
 }
 
 
@@ -143,8 +145,15 @@ class FeishuActivityWriter:
             if converted is _SKIP_FIELD:
                 continue
             mapped[feishu_name] = converted
+        # Source evidence and ledger projections may never be fabricated by defaults.
+        source_only = {
+            name for key, name in self.mapping.fields.items()
+            if key in _DATETIME_FIELDS or key in _OPTIONAL_TEXT_FIELDS or self.mapping.field_types.get(key) == "datetime"
+        }
         for feishu_name, value in self.mapping.default_fields.items():
-            if feishu_name and feishu_name not in mapped:
+            if value is None or (isinstance(value, str) and not value.strip()):
+                continue
+            if feishu_name and feishu_name not in mapped and feishu_name not in source_only:
                 mapped[feishu_name] = value
         return mapped
 
@@ -219,6 +228,8 @@ class FeishuActivityWriter:
         return FeishuFieldProbeResult(success=True, app_token=app_token, table_id=table_id, fields=fields, raw_response=response)
 
     def _convert_value(self, internal_name: str, value: Any) -> Any:
+        if internal_name in _OPTIONAL_TEXT_FIELDS:
+            return value if isinstance(value, str) and value.strip() else _SKIP_FIELD
         if internal_name == "status":
             return self._convert_status_value(value)
         field_type = self.mapping.field_types.get(internal_name, "")
@@ -234,7 +245,7 @@ class FeishuActivityWriter:
             if isinstance(value, list):
                 return "\n".join(str(item) for item in value)
             return value
-        if field_type == "datetime":
+        if field_type == "datetime" or (not field_type and internal_name in _DATETIME_FIELDS):
             return self._convert_datetime_value(value)
         if isinstance(value, list):
             return "\n".join(str(item) for item in value)
@@ -249,10 +260,16 @@ class FeishuActivityWriter:
         return "待修正"
 
     def _convert_datetime_value(self, value: Any) -> Any:
-        if value in (None, ""):
-            return value
+        if value is None or isinstance(value, bool):
+            return _SKIP_FIELD
         if isinstance(value, (int, float)):
-            return value
+            if isinstance(value, float) and not value.is_integer():
+                return _SKIP_FIELD
+            try:
+                datetime.fromtimestamp(value // 1000, tz=timezone.utc)
+            except (OverflowError, OSError, ValueError):
+                return _SKIP_FIELD
+            return int(value)
         parsed: datetime | None
         if isinstance(value, datetime):
             parsed = value
@@ -264,7 +281,10 @@ class FeishuActivityWriter:
             return _SKIP_FIELD
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=ZoneInfo(os.getenv("QIWE_ACTIVITY_TIMEZONE", "Asia/Shanghai")))
-        return int(parsed.astimezone(timezone.utc).timestamp() * 1000)
+        try:
+            return int(parsed.astimezone(timezone.utc).timestamp() * 1000)
+        except (OverflowError, OSError, ValueError):
+            return _SKIP_FIELD
 
     def _parse_datetime_string(self, value: str) -> datetime | None:
         text = str(value or "").strip()
@@ -298,6 +318,11 @@ class FeishuActivityWriter:
                 lookup.mapped_fields = fields
                 return lookup
             record_id = lookup.record_id
+        if record_id:
+            # Both update paths must preserve operator-owned initialization columns,
+            # even when the same target was populated by a mapped internal value.
+            create_only = set(self.mapping.default_fields) | {self.mapping.fields.get("status")}
+            fields = {key: value for key, value in fields.items() if key not in create_only}
         method = "PUT" if record_id else "POST"
         suffix = f"/{record_id}" if record_id else ""
         path = f"/bitable/v1/apps/{app_token}/tables/{table_id}/records{suffix}"

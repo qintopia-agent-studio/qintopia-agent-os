@@ -14,12 +14,12 @@ from solitaire.llm_parser import HermesSolitaireContentParser
 from solitaire.reminder import ReminderWorker, ReminderWorkerConfig
 
 
-MAPPING = Path(__file__).resolve().parents[1] / "docs/examples/activity-feishu-mapping.sample.json"
+MAPPING = Path(__file__).resolve().parents[1] / "docs/examples/activity-diary-occurrence.mapping.json"
 GROUP = "simulated-diary-group"
 CREATED = datetime(2026, 9, 17, 0, tzinfo=timezone.utc)  # 08:00 Shanghai
 START = datetime(2026, 9, 18, 2, tzinfo=timezone.utc)  # 10:00 Shanghai
 DUE = START - timedelta(minutes=30)
-AGENDA = "明天家庭日，10点集合，下午4点游戏晚上8点观影"
+AGENDA = "明天家庭日，10点社区一楼集合，下午4点游戏晚上8点观影"
 
 
 class FirstActivityDiaryTests(unittest.IsolatedAsyncioTestCase):
@@ -73,7 +73,7 @@ class FirstActivityDiaryTests(unittest.IsolatedAsyncioTestCase):
             record_id = path.rsplit("/", 1)[-1]
             self.assertEqual(path, f"{self.records_path}/{record_id}")
             self.assertIn(record_id, self.rows)
-        self.rows[record_id] = dict(payload["fields"])
+        self.rows.setdefault(record_id, {}).update(payload["fields"])
         self.writes.append((method, record_id))
         return {"data": {"record": {"record_id": record_id}}}
 
@@ -81,7 +81,7 @@ class FirstActivityDiaryTests(unittest.IsolatedAsyncioTestCase):
         text = AGENDA + "\n\n" + "\n".join(f"{i}. {name}" for i, name in enumerate(names, 1))
         self.complete.return_value = SimpleNamespace(text=json.dumps({
             "is_activity": True, "activity_subject": "家庭日", "activity_type": "社区活动",
-            "activity_detail": AGENDA, "start_time": "10点集合", "participant_names": names,
+            "activity_location": "社区一楼", "activity_detail": AGENDA, "start_time": "10点社区一楼集合", "participant_names": names,
             "promo_text": "欢迎参与家庭日",
             "time_facts": {"date_text": "明天", "time_text": "10点", "clock_24h": "10:00"},
         }))
@@ -100,6 +100,11 @@ class FirstActivityDiaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first_row["活动ID"], first.activity_id)
         self.assertEqual(first_row["活动计划时间"], int(START.timestamp() * 1000))
         self.assertEqual(first_row["参与人数"], 1)
+        self.assertEqual(first_row["活动前提醒时间"], int(DUE.timestamp() * 1000))
+        self.assertEqual(first_row["活动前提醒状态"], "未发送")
+        self.assertEqual(first_row["活动地点"], "社区一楼")
+        self.assertEqual(first_row["群接龙原文"], AGENDA + "\n\n1. 模拟甲")
+        self.rows[record_id].update({"补录状态": "已补录", "活动状态": "已完成"})
         updated = await self.snapshot("signup", CREATED + timedelta(hours=18), ["模拟甲", "模拟乙"])
         self.assertFalse(updated.is_new_activity)
         self.assertEqual(updated.activity_id, first.activity_id)
@@ -107,6 +112,8 @@ class FirstActivityDiaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.writes, [("POST", record_id), ("PUT", record_id)])
         row = self.rows[record_id]
         self.assertEqual(row["活动计划时间"], first_row["活动计划时间"])
+        self.assertEqual((row["活动状态"], row["补录状态"]), ("已完成", "已补录"))
+        self.assertTrue(row["群接龙原文"].endswith("2. 模拟乙"))
         self.assertEqual(row["参与人数"], 2)
         self.assertEqual(row["参与人名单"], "模拟甲\n模拟乙")
         self.assertEqual(row["最后接龙消息ID"], "signup")
