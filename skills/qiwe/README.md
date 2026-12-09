@@ -741,6 +741,10 @@ Paths below are repository-relative; Sidecar subsections use `runtime/sidecar/`.
 
 ## Activity reminder lifecycle
 
+二花按接龙正文顺序选第一个明确的集合或活动开始时刻，不按数字大小排序。人数范围、时长、报名截止和发布另一份接龙的时间不是活动开始。例如，明天先集合、下午另有游戏的总接龙，只按集合时间登记和提醒。首次发起日期用于解释“明天”，续报不顺延。
+
+活动日记本与提醒分开验收：在已授权日记本同步的群，首次登记新增活动，后续报名更新同一行；即使提醒窗口已过仍要记录活动，不补发过期提醒。群内回复和内部台账都不能代替飞书日记本写入回执。
+
 The solitaire parser extracts time evidence; deterministic code resolves it against the
 solitaire's first creation timestamp and configured timezone. Model-provided date/time
 fragments must occur in the source text. When a single unambiguous clock is given
@@ -749,8 +753,9 @@ show the full date/time plus that assumption in the acknowledgement. For example
 `下午7.30` means 19:30 on that day. Forwarding or signup updates do not move it to a new
 day. Explicit source dates take precedence, even if omitted from the model's extracted
 time. Missing anchors, ambiguous clock times, unsupported or invalid dates and multiple
-occurrences remain `needs_confirmation`. A date without a clock cannot schedule a
-30-minute reminder. Past starts are not moved into the future or backfilled.
+occurrences without a clear first activity remain `needs_confirmation`. A date without a
+clock cannot schedule a 30-minute reminder. Past starts are not moved into the future or
+backfilled.
 
 Everyday clock expressions with an explicit daypart, such as `今晚7.30` and
 `明天晚上7.30`, resolve as hours/minutes, not month/day. Bare `7.30` remains date

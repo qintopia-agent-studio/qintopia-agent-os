@@ -22,19 +22,19 @@ class TimeResolution:
         return asdict(self)
 
 
-_DATE = re.compile(r"(?<!\d)(?<!\d:)(?<!\d：)(?:(\d{4})[-/.年])?(\d{1,2})[-/.月](\d{1,2})(?:日|号)?(?![\d:：])")
-_RELATIVE = re.compile(r"大后天|后天|明天|明日|明晚|今晚|今天|今日|下周[一二三四五六日天]|(?:本周|这周|周|星期)[一二三四五六日天]")
-_CLOCK = re.compile(r"(?<!\d)(?:(凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|今晚|明晚)\s*)?(?:([01]?\d|2[0-3])[:：]([0-5]\d)|([零一二两三四五六七八九十]{1,3}|\d{1,2})点(半|[零一二两三四五六七八九十]{1,3}|\d{1,2})?)(?!\d)")
-_DOTTED_CLOCK = re.compile(r"((?:凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|今晚|明晚)\s*\d{1,2})[.．]([0-9]{2})(?![\d.．日号])")
+_DATE = re.compile(r"(?<!\d)(?<!\d:)(?<!\d：)(?:(\d{4})[-/.年])?(\d{1,2})[-/.月](\d{1,2})(?:日|号)?(?![\d:：])(?!\s*(?:个?[人组]|位|名|小时|分钟))")
+_RELATIVE = re.compile(r"大后天|后天|明天|明日|明晚|明早|明晨|今晚|今天|今日|下周[一二三四五六日天]|(?:本周|这周|周|星期)[一二三四五六日天]")
+_CLOCK = re.compile(r"(?<!\d)(?:(凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|今晚|明晚|明早|明晨)\s*)?(?:([01]?\d|2[0-3])[:：]([0-5]\d)|([零一二两三四五六七八九十]{1,3}|\d{1,2})点(半|[零一二两三四五六七八九十]{1,3}|\d{1,2})?)(?!\d)")
+_DOTTED_CLOCK = re.compile(r"((?:凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|今晚|明晚|明早|明晨)\s*\d{1,2})[.．]([0-9]{2})(?![\d.．日号])")
 # An unparsed date is not an absent date. Do not silently turn these expressions
 # into the creation day when the model extracts only their clock fragment.
 _UNSUPPORTED_DATE = re.compile(
-    r"昨天|昨日|昨晚|前天|前日|明早|明晨|(?:上|下|这|本)(?:周|星期)|"
+    r"昨天|昨日|昨晚|前天|前日|(?:上|下|这|本)(?:周|星期)|"
     r"(?:上|下|这|本)个(?:星期|周|月)|(?:周|星期)末|(?:上|下|本|这)月|"
     r"月[底末初中]|[上下]旬|[今明去后]年|\d{1,2}月|\d{1,2}[日号](?!楼|房|门|线)|"
     r"(?:日期|时间|日程)\s*[:：]?\s*(?:待定|待确认|另行通知)"
 )
-_DAY_OFFSETS = {"今天": 0, "今日": 0, "今晚": 0, "明天": 1, "明日": 1, "明晚": 1, "后天": 2, "大后天": 3}
+_DAY_OFFSETS = {"今天": 0, "今日": 0, "今晚": 0, "明天": 1, "明日": 1, "明晚": 1, "明早": 1, "明晨": 1, "后天": 2, "大后天": 3}
 _WEEKDAYS = {v: i for i, v in enumerate("一二三四五六日")}
 _WEEKDAYS["天"] = 6
 
@@ -82,12 +82,43 @@ def _relative_matches(text, anchor):
     return list(days.values())
 
 
+def _selection_issue(source, expression, date_part, creation_day):
+    """Check quote boundaries, without selecting or ranking other activity clocks."""
+    start = source.index(expression)
+    end = start + len(expression)
+    if source.find(expression, end) != -1:
+        return "ambiguous_evidence_span"
+    left = source[max(0, start - 80):start]
+    right = source[end:end + 32]
+    window = _clock_notation(left + expression + right)
+    for clock in _CLOCK.finditer(window):
+        if clock.start() < len(left) < clock.end():
+            # A separate date span may carry the exact omitted qualifier (明早/明晚).
+            if left[clock.start():].strip() != date_part or not date_part:
+                return "incomplete_clock_evidence"
+        if clock.start() < len(left) + len(expression) < clock.end():
+            return "incomplete_clock_evidence"
+    if re.search(r"(?:每天|每日|每周|每星期)[一二三四五六日天]?\s*$", left):
+        return "multiple_occurrences"
+    if re.search(r"(?:[-–—‑~～至到或])\s*$", left) or re.match(r"\s*或", right):
+        return "incomplete_clock_evidence"
+    if creation_day:
+        # A calendar cue in the activity heading or the current line prevents
+        # a silent creation-day default; never derive a replacement day from it.
+        heading = source.partition("\n")[0][:160] if "\n" in source[:start] else ""
+        prefix = left.rsplit("\n", 1)[-1]
+        context = _clock_notation(heading + "\n" + prefix)
+        if _DATE.search(context) or _RELATIVE.search(context) or _UNSUPPORTED_DATE.search(context):
+            return "missing_date_evidence"
+    return ""
+
+
 def resolve_time(expression, *, anchor: datetime | None, timezone: str,
                  source: str = "", facts: dict | None = None) -> TimeResolution:
-    """Facts are verbatim source spans, not model-generated calendar arithmetic.
+    """Resolve source dates locally; a grounded model selection may disambiguate AM/PM.
 
-    Missing year or date uses the anchor's year or day, never the next future
-    occurrence. Ambiguous clocks and multiple days/occurrences need clarification.
+    Without a model selection, retain the conservative single-occurrence rules.
+    Missing year or date uses the anchor's year or day, never the next future occurrence.
     """
     expression = str(expression or "").strip()
     base = dict(expression=expression, anchor=anchor.isoformat() if anchor else "", timezone=timezone)
@@ -98,10 +129,14 @@ def resolve_time(expression, *, anchor: datetime | None, timezone: str,
     zone = ZoneInfo(timezone)
     local_anchor = (anchor.astimezone(zone) if anchor.tzinfo else anchor.replace(tzinfo=zone)) if anchor else None
     text = expression
+    # Older responses did not distinguish a selected activity from an arbitrary
+    # clock fragment, so keep the full-source safeguards for that contract.
+    legacy_facts = facts is not None
+    selected_clock = None
     if facts is not None:
         if expression and expression not in source:
             return pending("ungrounded_time_expression")
-        if not isinstance(facts, dict) or set(facts) - {"date_text", "time_text"}:
+        if not isinstance(facts, dict) or set(facts) - {"date_text", "time_text", "clock_24h"}:
             return pending("invalid_time_facts")
         parts = [facts.get(k, "") for k in ("date_text", "time_text")]
         if any(not isinstance(v, str) or len(v) > 160 or (v and v not in source) for v in parts):
@@ -109,9 +144,19 @@ def resolve_time(expression, *, anchor: datetime | None, timezone: str,
         # Facts may provide a date from another line, but never override explicit
         # evidence in the extracted expression (e.g. a multiple-day range).
         date_part, time_part = parts
+        if "clock_24h" in facts:
+            legacy_facts = False
+            selected_clock = facts["clock_24h"]
+            if selected_clock == "":
+                return pending("unconfirmed_activity_time", date_text=date_part, time_text=time_part)
+            if (not isinstance(selected_clock, str)
+                    or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", selected_clock)):
+                return pending("invalid_clock", date_text=date_part, time_text=time_part)
+            if not time_part or time_part not in expression:
+                return pending("missing_clock_evidence", date_text=date_part, time_text=time_part)
         text = " ".join(v for v in [date_part if date_part not in expression else "", expression,
                                    time_part if time_part not in expression else ""] if v)
-    if facts is not None:
+    if legacy_facts:
         source_dates = {m.group(0) for m in _DATE.finditer(_clock_notation(source))}
         source_relative_dates = _relative_matches(source, local_anchor)
         if len(source_dates) > 1 or len(source_relative_dates) > 1:
@@ -127,16 +172,24 @@ def resolve_time(expression, *, anchor: datetime | None, timezone: str,
     clock_text = _clock_notation(text)
     dates = list(_DATE.finditer(clock_text))
     relatives = _relative_matches(text, local_anchor)
-    evidence = source if facts is not None else text
-    # Source dates outrank the default even if the model omitted them. Source
-    # context also distinguishes a fragment like "7.30" in "下午7.30" from a date.
-    if facts is not None:
+    evidence = source if legacy_facts else text
+    # In legacy responses the full source can recover omitted dates/dayparts.
+    if legacy_facts:
         dates = list(_DATE.finditer(_clock_notation(source)))
         relatives = _relative_matches(source, local_anchor)
+    elif selected_clock is not None and date_part and not (
+        _DATE.search(_clock_notation(date_part)) or _RELATIVE.search(date_part)
+    ):
+        # A date the model cited but we do not recognize is not an absent date.
+        return pending("unsupported_date", date_text=date_part, time_text=time_part)
     dates = list({m.group(0): m for m in dates}.values())
     if len(dates) > 1 or len(relatives) > 1:
         return pending("multiple_dates")
     creation_day = not dates and not relatives
+    if selected_clock is not None:
+        issue = _selection_issue(source, expression, date_part, creation_day)
+        if issue:
+            return pending(issue, date_text=date_part, time_text=time_part)
     # A recognized month/day or weekday must not swallow an unsupported qualifier
     # such as "明年" or "昨天". Mask complete supported spans, then inspect the rest.
     date_remainder = _RELATIVE.sub(" ", _DATE.sub(" ", _clock_notation(evidence)))
@@ -180,7 +233,7 @@ def resolve_time(expression, *, anchor: datetime | None, timezone: str,
         return pending("invalid_date", date_text=date_text)
     # Defaulting a date must not let a model-selected clock hide another source
     # occurrence, or choose a range's end as its start.
-    clock_source = source if creation_day and facts is not None else text
+    clock_source = source if creation_day and legacy_facts else text
     clocks = list(_CLOCK.finditer(_clock_notation(clock_source)))
     clocks = list({m.group(0): m for m in clocks}.values())
     if not clocks:
@@ -194,17 +247,29 @@ def resolve_time(expression, *, anchor: datetime | None, timezone: str,
     clock = clocks[0]
     time_text = clock_source[clock.start():clock.end()]
     daypart, hh, mm, cn_hour, cn_minute = clock.groups()
+    if selected_clock is not None:
+        # The cited time span must contain the start clock, not just any word
+        # from the same sentence. The daypart may be in separate date evidence.
+        clock_token = time_text[len(daypart or ""):].strip()
+        if clock_token not in time_part:
+            return pending("missing_clock_evidence", date_text=date_text, time_text=time_part)
     hour = int(hh) if hh is not None else _number(cn_hour)
     minute = int(mm) if mm is not None else (30 if cn_minute == "半" else _number(cn_minute) if cn_minute else 0)
     if hour is None or minute is None or not 0 <= hour <= 23 or not 0 <= minute <= 59:
         return pending("invalid_clock", date_text=date_text, time_text=time_text)
-    daypart = daypart or (date_text if date_text in {"今晚", "明晚"} else "")
+    daypart = daypart or (date_text if date_text in {"今晚", "明晚", "明早", "明晨"} else "")
     if hh is None and not daypart and 1 <= hour <= 12:
-        return pending("ambiguous_daypart", date_text=date_text, time_text=time_text)
+        if selected_clock is None:
+            return pending("ambiguous_daypart", date_text=date_text, time_text=time_text)
+        # The model may disambiguate AM/PM, never change the cited hour/minute.
+        if int(selected_clock[:2]) % 12 == hour % 12:
+            hour = int(selected_clock[:2])
     if daypart in {"下午", "傍晚", "晚上", "今晚", "明晚", "中午"} and hour < 12:
         hour += 12
-    if daypart in {"凌晨", "早上", "早晨", "上午"} and hour == 12:
+    if daypart in {"凌晨", "早上", "早晨", "上午", "明早", "明晨"} and hour == 12:
         hour = 0
+    if selected_clock is not None and selected_clock != f"{hour:02}:{minute:02}":
+        return pending("conflicting_clock", date_text=date_text, time_text=time_text)
     resolved = day_value.replace(hour=hour, minute=minute, second=0, microsecond=0)
     return TimeResolution(**base, date_text=date_text, time_text=time_text,
                           state="resolved", reason="resolved_from_creation_day" if creation_day else "resolved",

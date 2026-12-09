@@ -245,6 +245,74 @@ class TimeResolutionTests(unittest.TestCase):
                               facts={"date_text": "9月18号", "time_text": "19:00"})
         self.assertEqual(result.reason, "multiple_dates")
 
+    def test_selected_activity_ignores_publication_later_stages_and_headcount(self):
+        for source, expression, date_text, time_text, clock, expected in [
+            ("今天09:30发布。明天家庭日，10点集合，下午4点游戏晚上8点观影。",
+             "10点集合", "明天", "10点", "10:00", "2026-09-18 10:00"),
+            ("模拟球局，限6-8人。明早八点开球，打两小时。",
+             "明早八点开球", "明早", "八点", "08:00", "2026-09-18 08:00"),
+            ("招募6-8人，下午7.30开场，21:00结束。",
+             "下午7.30开场", "", "下午7.30", "19:30", "2026-09-17 19:30"),
+        ]:
+            with self.subTest(source=source):
+                result = self.resolve(expression, source=source, facts={
+                    "date_text": date_text, "time_text": time_text, "clock_24h": clock})
+                self.assertEqual(result.start_time, expected)
+                self.assertEqual(result.expression, expression)
+
+    def test_selected_time_does_not_turn_headcount_into_date(self):
+        for source, expression, date, clock, expected in [
+            ("18:00集合6-8人", "18:00集合6-8人", "", "18:00", "2026-09-17 18:00"),
+            ("模拟沙龙\n人数上限6-8人。\n时间：12.9 20：00", "12.9 20：00", "12.9", "20：00", "2026-12-09 20:00"),
+        ]:
+            with self.subTest(source=source):
+                result = self.resolve(expression, source=source, facts={
+                    "date_text": date, "time_text": clock, "clock_24h": clock.replace("：", ":")})
+                self.assertEqual(result.start_time, expected)
+
+    def test_selected_time_cannot_silently_drop_a_source_qualifier(self):
+        for source, expression, time_text, clock in [
+            ("9月19日模拟家庭日\n18:00集合", "18:00集合", "18:00", "18:00"),
+            ("晚上八点集合", "八点集合", "八点", "08:00"),
+            ("19:00-21:00", "21:00", "21:00", "21:00"),
+            ("每周19:00集合", "19:00", "19:00", "19:00"),
+        ]:
+            with self.subTest(source=source):
+                result = self.resolve(expression, source=source, facts={
+                    "date_text": "", "time_text": time_text, "clock_24h": clock})
+                self.assertEqual(result.state, "needs_confirmation")
+                self.assertFalse(result.start_time)
+
+    def test_headcount_range_is_not_a_calendar_date_in_legacy_facts(self):
+        result = self.resolve("明早八点", source="模拟球局6-8人，明早八点集合", facts={})
+        self.assertEqual(result.start_time, "2026-09-18 08:00")
+
+    def test_unrecognized_selected_date_is_not_an_absent_date(self):
+        text = "国庆节上午八点集合"
+        result = self.resolve(text, source=text, facts={
+            "date_text": "国庆节", "time_text": "上午八点", "clock_24h": "08:00"})
+        self.assertEqual(result.state, "needs_confirmation")
+        self.assertEqual(result.date_text, "国庆节")
+
+    def test_selected_activity_cannot_resolve_without_consistent_clock_evidence(self):
+        for time_text, clock in [("", "08:00"), ("七点", "07:00"), ("八点", 8),
+                                 ("八点", "24:00"), ("八点", "09:00"),
+                                 ("八点", "08:30"), ("八点", "20:00")]:
+            with self.subTest(time_text=time_text, clock=clock):
+                text = "明早八点集合"
+                result = self.resolve(text, source=text, facts={
+                    "date_text": "明早", "time_text": time_text, "clock_24h": clock})
+                self.assertEqual(result.state, "needs_confirmation")
+                self.assertFalse(result.start_time)
+
+    def test_model_can_abstain_without_discarding_verbatim_evidence(self):
+        text = "明天七点或八点集合，尚未确定"
+        result = self.resolve(text, source=text, facts={
+            "date_text": "明天", "time_text": "七点或八点", "clock_24h": ""})
+        self.assertEqual(result.state, "needs_confirmation")
+        self.assertFalse(result.start_time)
+        self.assertEqual((result.date_text, result.time_text), ("明天", "七点或八点"))
+
     def test_past_dates_and_year_boundary(self):
         self.assertEqual(self.resolve("2024-04-15 14:30").start_time, "2024-04-15 14:30")
         result = resolve_time("明天 01:00", anchor=datetime(2026, 12, 31, 15, tzinfo=timezone.utc), timezone="Asia/Shanghai")
