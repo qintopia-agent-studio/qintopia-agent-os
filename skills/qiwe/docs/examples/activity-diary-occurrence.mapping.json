@@ -25,6 +25,8 @@
     "activity_reminder_status": "活动前提醒状态"
   },
   "fieldTypes": {
+    "activity_location": "single_select",
+    "activity_type": "single_select",
     "start_time": "datetime",
     "solitaire_created_at": "datetime",
     "participant_count": "number",
