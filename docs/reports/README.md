@@ -1,5 +1,7 @@
 # Reports
 
+- [2026-12-10 PR #792 自动评审中断与恢复](2026-12-10-pr792-review-check-interruption.md)
+
 - [2026-12-10 二花 v0.3.21 活动发生表部署预检](2026-12-10-erhua-v0321-preflight.md)
 
 - [2026-12-03 西安排房事件到二花待办的隔离验收](2026-12-03-resident-arrival-ingress.md)
