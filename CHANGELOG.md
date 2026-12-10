@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 repository uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) when packages
 become versioned.
 
+## [0.3.23](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.22...v0.3.23) (2026-12-10)
+
+
+### Features
+
+* **qiwe:** add Erhua activity mapping migration ([4f8bbd1](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/4f8bbd1ec2656647359c8ffb50adbc0ac15dcdc9))
+* **qiwe:** add Erhua activity mapping migration ([f164f2e](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/f164f2eba05d77eaf90c26dff9763ea8880741be))
+
+
+### Documentation
+
+* **review:** record PR 792 review interruption ([0fe1ab9](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/0fe1ab9bf28faf70e1925f67c2e129e81898ed5e))
+
 ## [0.3.22](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.21...v0.3.22) (2026-12-10)
 
 
