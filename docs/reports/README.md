@@ -1,5 +1,7 @@
 # Reports
 
+- [2026-12-10 二花 v0.3.21 活动发生表部署预检](2026-12-10-erhua-v0321-preflight.md)
+
 - [2026-12-03 西安排房事件到二花待办的隔离验收](2026-12-03-resident-arrival-ingress.md)
 - [2026-12-03 二花排房预告隔离验收](2026-12-03-resident-arrival.md)
 

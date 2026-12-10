@@ -7,6 +7,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timezone
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
@@ -226,7 +227,7 @@ class FeishuActivityWriter:
         path = f"/bitable/v1/apps/{app_token}/tables/{table_id}/fields?page_size=200"
         try:
             response = self._request(path, token, {}, method="GET", body=False)
-        except RuntimeError as exc:
+        except (RuntimeError, OSError, HTTPException, UnicodeDecodeError) as exc:
             return FeishuFieldProbeResult(success=False, app_token=app_token, table_id=table_id, error=str(exc))
         code = response.get("code") if isinstance(response, dict) else None
         if code not in (0, None):

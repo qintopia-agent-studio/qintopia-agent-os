@@ -23,7 +23,7 @@ _LOCATION_ALIASES = {
     "一楼健身房": ("健身房",),
     "一楼餐厅": ("一楼食堂",),
     "社区二楼": ("二楼",),
-    "二楼会议室": ("社区会议室",),
+    "二楼会议室": ("社区会议室", "二楼的会议室"),
     "社区三楼": ("三楼", "三楼活动室"),
     "社区门口": ("秦托邦门口",),
     "社区草坪": ("草坪", "社区门口草坪", "社区外草坪"),
@@ -39,13 +39,19 @@ _TYPE_ALIASES = {
     "手作体验": "手工创意类",
     "学习分享": "知识分享类",
     "户外运动": "户外运动🏃‍♀️",
-    "家庭日": "Family Day",
-    "社区家庭日": "Family Day",
-    "【family】day": "Family Day",
 }
-_UNRESOLVED_LOCATION = re.compile(r"待定|待确认|再定|未定|未确定|暂定|待通知|不详|未注明|可能|备选|或|/|[、;；]")
+_UNRESOLVED_LOCATION = re.compile(
+    r"待定|待确认|再定|未定|未确定|暂定|待通知|(?:另行|稍后)(?:通知|公布)|不详|未注明|可能|备选|或|/|[、;；]"
+)
 _LOCATION_PLACEHOLDERS = {"其他", "未知", "无", "不明", "线下", "现场", "集合点", "活动地点", "原地"}
-_FAMILY_DAY = re.compile(r"^(?:[【\[「]?family[】\]」]?\s*day|(?:社区)?家庭日)(?:$|[\s:：！!（(])", re.IGNORECASE)
+_FAMILY_DAY_LABEL = r"(?:family\s*day|(?:社区)?家庭日)"
+_FAMILY_DAY = re.compile(
+    r"^(?:(?:今天|明天|后天)\s*)?(?:"
+    rf"【{_FAMILY_DAY_LABEL}】|\[{_FAMILY_DAY_LABEL}\]|「{_FAMILY_DAY_LABEL}」|"
+    rf"(?:{_FAMILY_DAY_LABEL}|【family】\s*day|\[family\]\s*day|「family」\s*day)"
+    r"(?=$|[\s:：！!（(,，、]))",
+    re.IGNORECASE,
+)
 
 
 def _location_key(value: str) -> str:
@@ -69,7 +75,7 @@ def diary_location(value: Any) -> str:
         return ""
     if key in _LOCATION_KEYS:
         return _LOCATION_KEYS[key]
-    short = re.sub(r"^(?:秦托邦(?:社区)?|社区)", "", key)
+    short = re.sub(r"^(?:秦托邦(?:社区)?|社区)的?", "", key)
     if short in _LOCATION_KEYS:
         return _LOCATION_KEYS[short]
     return _OTHER
@@ -81,4 +87,6 @@ def diary_activity_type(value: Any, subject: Any) -> str:
     if not isinstance(value, str):
         return ""
     label = value.strip()
+    if label == "Family Day":
+        return ""
     return label if label in ACTIVITY_TYPE_OPTIONS else _TYPE_ALIASES.get(re.sub(r"\s+", "", label.casefold()), "")

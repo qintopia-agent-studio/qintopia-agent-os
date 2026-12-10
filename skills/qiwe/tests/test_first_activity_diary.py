@@ -87,7 +87,7 @@ class FirstActivityDiaryTests(unittest.IsolatedAsyncioTestCase):
     async def snapshot(self, message_id, seen, names):
         text = AGENDA + "\n\n" + "\n".join(f"{i}. {name}" for i, name in enumerate(names, 1))
         self.complete.return_value = SimpleNamespace(text=json.dumps({
-            "is_activity": True, "activity_subject": "家庭日", "activity_type": "社区活动",
+            "is_activity": True, "activity_subject": "明天家庭日", "activity_type": "社区活动",
             "activity_location": "社区一楼", "activity_detail": AGENDA, "start_time": "10点社区一楼集合", "participant_names": names,
             "promo_text": "欢迎参与家庭日",
             "time_facts": {"date_text": "明天", "time_text": "10点", "clock_24h": "10:00"},

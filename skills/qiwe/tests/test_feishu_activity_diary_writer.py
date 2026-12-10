@@ -1,8 +1,10 @@
+import json
 import os
 import sys
 import unittest
+from http.client import IncompleteRead
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 QIWE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(QIWE))
@@ -162,3 +164,76 @@ class DiaryWriterTest(unittest.TestCase):
                 submitted = request.call_args.args[2]['fields']
                 self.assertEqual(submitted['活动ID'], 'act_test')
                 self.assertTrue({'活动类型', '活动地点'}.isdisjoint(submitted))
+
+    def test_field_response_read_failure_still_updates_existing_row(self):
+        writer = FeishuActivityWriter(self.writer.mapping)
+        for failure in (TimeoutError('simulated timeout'), IncompleteRead(b''), b'\xff'):
+            with self.subTest(failure=failure):
+                fields_response = MagicMock()
+                read = fields_response.__enter__.return_value.read
+                if isinstance(failure, bytes):
+                    read.return_value = failure
+                else:
+                    read.side_effect = failure
+                record_response = MagicMock()
+                record_response.__enter__.return_value.read.return_value = b'{"code":0}'
+                with patch('solitaire.feishu_writer.urllib.request.urlopen', side_effect=[fields_response, record_response]) as urlopen, \
+                        self.assertLogs('solitaire.feishu_writer', level='WARNING'):
+                    result = writer.write(dict(self.fields, activity_location='二楼会议室',
+                                               activity_type='Family Day', activity_subject='明天家庭日',
+                                            participant_count=3), record_id='rec_test')
+                self.assertTrue(result.success, result.error)
+                self.assertEqual(result.record_id, 'rec_test')
+                field_get, record_put = [call.args[0] for call in urlopen.call_args_list]
+                self.assertEqual(field_get.get_method(), 'GET')
+                self.assertEqual(record_put.get_method(), 'PUT')
+                self.assertTrue(record_put.full_url.endswith('/records/rec_test'))
+                self.assertEqual(json.loads(record_put.data)['fields'], {
+                    '活动ID': 'act_test', '群ID': 'group_test', '活动内容': '明天家庭日', '参与人数': 3,
+                })
+
+    def test_signup_keeps_known_venue_when_new_source_is_unresolved(self):
+        self.row = {'活动地点': '爻光漆愈'}
+        for text in ('秦托邦社区二楼的会议室', '秦托邦社区的二楼会议室'):
+            with self.subTest(text=text):
+                result = self.writer.write(dict(self.fields, activity_location=text), record_id='rec_test')
+                self.assertTrue(result.success, result.error)
+                self.assertEqual(self.row['活动地点'], '二楼会议室')
+        self.row['活动地点'] = '二楼会议室'
+        for text in ('另行通知', '稍后公布', '集合地点另行通知', '集合地点稍后通知'):
+            with self.subTest(text=text):
+                result = self.writer.write(dict(self.fields, activity_location=text, participant_count=3), record_id='rec_test')
+                self.assertTrue(result.success, result.error)
+                self.assertNotIn('活动地点', result.mapped_fields)
+                self.assertEqual(self.row['活动地点'], '二楼会议室')
+                self.assertEqual(self.row['参与人数'], 3)
+
+    def test_family_day_override_requires_explicit_overall_title(self):
+        self.writer.mapping.mode = 'dry_run'
+        for subject, expected in (
+            ('【Family Day】社区亲子聚会', 'Family Day'),
+            ('【家庭日】社区亲子聚会', 'Family Day'),
+            ('「社区家庭日」亲子聚会', 'Family Day'),
+            ('明天家庭日', 'Family Day'),
+            ('【Family】 Day', 'Family Day'),
+            ('社区聚会，下午参加 Family Day', '社区活动'),
+            ('Family Daycare', '社区活动'),
+            ('【Family Daycare】亲子活动', '社区活动'),
+        ):
+            with self.subTest(subject=subject):
+                result = self.writer.write(dict(self.fields, activity_subject=subject, activity_type='社区活动'))
+                self.assertTrue(result.success, result.error)
+                self.assertEqual(result.mapped_fields['活动类型'], expected)
+
+    def test_signup_does_not_write_family_day_based_only_on_model_category(self):
+        self.row = {'活动类型': '社区活动'}
+        for activity_type in ('Family Day', '家庭日', '社区家庭日', '【Family】Day'):
+            with self.subTest(activity_type=activity_type):
+                result = self.writer.write(dict(
+                    self.fields, activity_subject='社区聚会，下午参加 Family Day',
+                    activity_type=activity_type, participant_count=3,
+                ), record_id='rec_test')
+                self.assertTrue(result.success, result.error)
+                self.assertNotIn('活动类型', result.mapped_fields)
+                self.assertEqual(self.row['活动类型'], '社区活动')
+                self.assertEqual(self.row['参与人数'], 3)
