@@ -7,15 +7,19 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timezone
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
+
+from .diary_select import diary_activity_type, diary_location
 
 logger = logging.getLogger(__name__)
 _SKIP_FIELD = object()
 
 _DATETIME_FIELDS = {"start_time", "solitaire_created_at", "last_seen_at", "activity_reminder_at"}
 _OPTIONAL_TEXT_FIELDS = {"activity_location", "raw_solitaire_text", "activity_reminder_status"}
+_DIARY_SELECT_FIELDS = {"activity_location", "activity_type"}
 
 KNOWN_INTERNAL_FIELDS = {
     *_DATETIME_FIELDS,
@@ -91,6 +95,8 @@ class FeishuActivityMapping:
             errors.append("upsertKey must be mapped to a non-empty Feishu field")
         if self.mode not in {"dry_run", "live"}:
             errors.append("mode must be dry_run or live")
+        if any(kind == "single_select" and key not in _DIARY_SELECT_FIELDS for key, kind in self.field_types.items()):
+            errors.append("single_select is only supported for activity_location and activity_type")
         return errors
 
 
@@ -136,19 +142,32 @@ class FeishuActivityWriter:
     def map_fields(self, internal_fields: Dict[str, Any]) -> Dict[str, Any]:
         mapped: Dict[str, Any] = {}
         for internal_name, feishu_name in self.mapping.fields.items():
-            if not feishu_name or internal_name not in internal_fields:
+            if not feishu_name:
                 continue
             if internal_name not in KNOWN_INTERNAL_FIELDS:
                 logger.warning("[qiwe] unknown activity field in mapping skipped internal_field=%s", internal_name)
                 continue
-            converted = self._convert_value(internal_name, internal_fields[internal_name])
+            field_type = self.mapping.field_types.get(internal_name)
+            value = internal_fields.get(internal_name)
+            if field_type == "single_select":
+                if internal_name == "activity_location":
+                    converted = diary_location(value) or _SKIP_FIELD
+                elif internal_name == "activity_type":
+                    converted = diary_activity_type(value, internal_fields.get("activity_subject")) or _SKIP_FIELD
+                else:
+                    converted = _SKIP_FIELD
+            elif internal_name in internal_fields:
+                converted = self._convert_value(internal_name, value)
+            else:
+                continue
             if converted is _SKIP_FIELD:
                 continue
             mapped[feishu_name] = converted
         # Source evidence and ledger projections may never be fabricated by defaults.
         source_only = {
             name for key, name in self.mapping.fields.items()
-            if key in _DATETIME_FIELDS or key in _OPTIONAL_TEXT_FIELDS or self.mapping.field_types.get(key) == "datetime"
+            if key in _DATETIME_FIELDS or key in _OPTIONAL_TEXT_FIELDS
+            or self.mapping.field_types.get(key) in {"datetime", "single_select"}
         }
         for feishu_name, value in self.mapping.default_fields.items():
             if value is None or (isinstance(value, str) and not value.strip()):
@@ -202,10 +221,13 @@ class FeishuActivityWriter:
         token = self._tenant_access_token()
         if not token:
             return FeishuFieldProbeResult(success=False, app_token=app_token, table_id=table_id, error="missing Feishu tenant access token")
+        return self._probe_fields(app_token, table_id, token)
+
+    def _probe_fields(self, app_token: str, table_id: str, token: str) -> FeishuFieldProbeResult:
         path = f"/bitable/v1/apps/{app_token}/tables/{table_id}/fields?page_size=200"
         try:
             response = self._request(path, token, {}, method="GET", body=False)
-        except RuntimeError as exc:
+        except (RuntimeError, OSError, HTTPException, UnicodeDecodeError) as exc:
             return FeishuFieldProbeResult(success=False, app_token=app_token, table_id=table_id, error=str(exc))
         code = response.get("code") if isinstance(response, dict) else None
         if code not in (0, None):
@@ -213,7 +235,7 @@ class FeishuActivityWriter:
         data = response.get("data", {}) if isinstance(response, dict) else {}
         items = data.get("items", []) if isinstance(data, dict) else []
         fields = []
-        for item in items:
+        for item in items if isinstance(items, list) else []:
             if not isinstance(item, dict):
                 continue
             fields.append(
@@ -323,6 +345,7 @@ class FeishuActivityWriter:
             # even when the same target was populated by a mapped internal value.
             create_only = set(self.mapping.default_fields) | {self.mapping.fields.get("status")}
             fields = {key: value for key, value in fields.items() if key not in create_only}
+        fields = self._verified_single_selects(app_token, table_id, token, fields)
         method = "PUT" if record_id else "POST"
         suffix = f"/{record_id}" if record_id else ""
         path = f"/bitable/v1/apps/{app_token}/tables/{table_id}/records{suffix}"
@@ -336,6 +359,28 @@ class FeishuActivityWriter:
         data = response.get("data", {}) if isinstance(response, dict) else {}
         new_record_id = record_id or str(data.get("record", {}).get("record_id") or data.get("record_id") or "")
         return FeishuWriteResult(success=True, mode="live", mapped_fields=fields, record_id=new_record_id, raw_response=response)
+
+    def _verified_single_selects(self, app_token: str, table_id: str, token: str, fields: Dict[str, Any]) -> Dict[str, Any]:
+        candidates = fields.keys() & {
+            self.mapping.fields.get(key) for key in _DIARY_SELECT_FIELDS
+            if self.mapping.field_types.get(key) == "single_select"
+        }
+        if not candidates:
+            return fields
+        # Bitable v1 writes option names. Never send an unverified name: the
+        # endpoint can add unknown options, which is outside the writer's scope.
+        probe = self._probe_fields(app_token, table_id, token)
+        verified = dict(fields)
+        for name in candidates:
+            matches = [field for field in probe.fields if field.field_name == name] if probe.success else []
+            prop = matches[0].raw.get("property") if len(matches) == 1 and matches[0].field_type == 3 else None
+            options = prop.get("options") if isinstance(prop, dict) else None
+            if not isinstance(options, list) or not any(
+                isinstance(option, dict) and option.get("name") == fields[name] for option in options
+            ):
+                logger.warning("[qiwe] diary single-select field omitted: option not verified field=%s", name)
+                verified.pop(name)
+        return verified
 
     def _lookup_record_id_by_upsert_key(self, app_token: str, table_id: str, token: str, fields: Dict[str, Any]) -> FeishuWriteResult:
         upsert_field = self.mapping.fields.get(self.mapping.upsert_key, "")

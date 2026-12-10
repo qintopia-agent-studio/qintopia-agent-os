@@ -60,7 +60,14 @@ class FirstActivityDiaryTests(unittest.IsolatedAsyncioTestCase):
         self.worker = ReminderWorker(ReminderWorkerConfig(enabled=True, dry_run=False, allowed_groups=[GROUP]),
                                      service, self.send)
 
-    def table_request(self, path, token, payload, *, method):
+    def table_request(self, path, token, payload, *, method, body=True):
+        if method == "GET":
+            self.assertEqual(path, self.records_path.rsplit("/", 1)[0] + "/fields?page_size=200")
+            self.assertFalse(body)
+            return {"code": 0, "data": {"items": [
+                {"field_name": "活动地点", "type": 3, "property": {"options": [{"name": "社区一楼"}]}},
+                {"field_name": "活动类型", "type": 3, "property": {"options": [{"name": "Family Day"}]}},
+            ]}}
         if (method, path) == ("POST", self.records_path + "/search"):
             condition, = payload["filter"]["conditions"]
             matches = [{"record_id": key} for key, row in self.rows.items()
@@ -80,7 +87,7 @@ class FirstActivityDiaryTests(unittest.IsolatedAsyncioTestCase):
     async def snapshot(self, message_id, seen, names):
         text = AGENDA + "\n\n" + "\n".join(f"{i}. {name}" for i, name in enumerate(names, 1))
         self.complete.return_value = SimpleNamespace(text=json.dumps({
-            "is_activity": True, "activity_subject": "家庭日", "activity_type": "社区活动",
+            "is_activity": True, "activity_subject": "明天家庭日", "activity_type": "社区活动",
             "activity_location": "社区一楼", "activity_detail": AGENDA, "start_time": "10点社区一楼集合", "participant_names": names,
             "promo_text": "欢迎参与家庭日",
             "time_facts": {"date_text": "明天", "time_text": "10点", "clock_24h": "10:00"},
@@ -103,6 +110,7 @@ class FirstActivityDiaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first_row["活动前提醒时间"], int(DUE.timestamp() * 1000))
         self.assertEqual(first_row["活动前提醒状态"], "未发送")
         self.assertEqual(first_row["活动地点"], "社区一楼")
+        self.assertEqual(first_row["活动类型"], "Family Day")
         self.assertEqual(first_row["群接龙原文"], AGENDA + "\n\n1. 模拟甲")
         self.rows[record_id].update({"补录状态": "已补录", "活动状态": "已完成"})
         updated = await self.snapshot("signup", CREATED + timedelta(hours=18), ["模拟甲", "模拟乙"])
