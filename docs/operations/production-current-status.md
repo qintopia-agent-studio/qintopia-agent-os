@@ -1,6 +1,6 @@
 # Production Current Status
 
-Release snapshot: 2026-11-30. Erhua incident follow-up: 2026-11-27.
+Release snapshot: 2026-12-10. Erhua incident follow-up: 2026-11-27.
 
 This page is a sanitized operator-facing status index. It is not production evidence and
 must not contain live `jobs.json` content, group ids, prompts, env values, database
@@ -28,6 +28,16 @@ URLs, tokens, raw logs, or raw script output.
   [incident report](../reports/2026-11-16-erhua-qiwe-ingress-unavailable.md).
 
 ## Release State
+
+- On December 10 at 17:24 Asia/Shanghai, the production Runner confirmed promotion of
+  `v0.3.23` (`1265f0d0abb2bd9d4bc4e782f708df7026bf7c83`), with `v0.3.20` as `previous`.
+- At 17:27 the Erhua Gateway resumed intake on the new release. All four activity-table
+  mappings were read back, and the existing resident delivery timer was restored. No new
+  real group solitaire had been observed by the 17:35 check; its Feishu write is not yet
+  accepted. See the
+  [cutover report](../reports/2026-12-10-erhua-v0323-production-cutover.md).
+
+### November 30 snapshot
 
 - On November 30 at 10:38:28 Asia/Shanghai the production Runner promoted `v0.3.13`
   (`b9b60c7ddae4983c48083b85d5d5453fb6917486`). The previous release is `v0.3.12`
