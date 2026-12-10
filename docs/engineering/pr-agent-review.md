@@ -115,6 +115,10 @@ latest-head review.
 
 ## Operating Notes
 
+- If a run is cancelled before producing a review, verify that the PR remains open and
+  the run matches its current head before using GitHub's rerun action. Verify both the
+  new check result and the posted review; a cancellation is not a pass. See the
+  [PR #792 interruption report](../reports/2026-12-10-pr792-review-check-interruption.md).
 - Treat PR-Agent findings as review candidates, not facts.
 - If PR-Agent suggests a direction that conflicts with `AGENTS.md`,
   `docs/engineering/programming-agent-guardrails.md`, or current roadmap docs, follow
