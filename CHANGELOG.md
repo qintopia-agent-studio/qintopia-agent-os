@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 repository uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) when packages
 become versioned.
 
+## [0.3.22](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.21...v0.3.22) (2026-12-10)
+
+
+### Bug Fixes
+
+* **qiwe:** preserve diary fields when select validation is unavailable ([a87ddee](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/a87ddee4f67b4c6fc9b4739b5c989cba75effd20))
+* **qiwe:** validate Erhua activity diary select fields ([55455d3](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/55455d3ef240c4faeca603c24ab7e40efc428f5a))
+* **qiwe:** validate Erhua activity diary select fields ([d343890](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/d34389021864a31c132846245cc5724c039155c6))
+
 ## [0.3.21](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.20...v0.3.21) (2026-12-09)
 
 
