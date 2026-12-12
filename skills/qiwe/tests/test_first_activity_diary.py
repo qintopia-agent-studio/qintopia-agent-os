@@ -129,6 +129,39 @@ class FirstActivityDiaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.worker.run_once(START + timedelta(hours=10))).sent, 0)
         self.send.assert_awaited_once()
 
+    async def test_approximate_start_then_edit_updates_one_row_and_replaces_pending_send(self):
+        old_due = CREATED + timedelta(hours=11, minutes=30)
+        new_due = old_due + timedelta(minutes=15)
+        for i, (token, clock) in enumerate((("八点左右", ""), ("八点十五分", "20:15"), ("八点十五分", "20:15"))):
+            body = f"今晚读书会，{token}开始"
+            self.complete.return_value = SimpleNamespace(text=json.dumps({
+                "is_activity": True, "activity_subject": "读书会", "activity_identity": body,
+                "activity_type": "社区活动", "activity_detail": body, "start_time": token,
+                "time_facts": {"date_text": "今晚", "time_text": token, "clock_24h": clock},
+                "participant_names": ["模拟甲"], "promo_text": "欢迎参与", "reply_body": "今晚读书会，一起来吧！",
+            }))
+            text = body + "\n\n1. 模拟甲"
+            result = await self.pipeline.handle(SimpleNamespace(
+                message_kind="solitaire", text=text, timestamp=CREATED + timedelta(minutes=i), group_id=GROUP,
+                event_id=f"snapshot-{i}", sender_id="simulated-member",
+                raw_event_ref={"msgData": {"solitaireInfo": {"authorId": "simulated-author", "timestamp": CREATED.timestamp()}}},
+            ))
+            self.assertEqual(self.complete.await_count, i + 1)
+            self.assertEqual(result.time_changed, i == 1)
+            record_id, = self.rows
+            row = self.rows[record_id]
+            self.assertEqual(row["群接龙原文"], text)
+            self.assertNotIn("一起来吧", str(row))
+            self.assertEqual(row["活动前提醒时间"], int((new_due if i else old_due).timestamp() * 1000))
+            if not i:
+                row["补录状态"] = "已补录"
+            self.assertEqual(row["补录状态"], "已补录")
+        self.assertEqual((await self.worker.run_once(old_due)).scanned, 0)
+        self.assertEqual((await self.worker.run_once(new_due)).sent, 1)
+        self.assertEqual((await self.worker.run_once(new_due)).scanned, 0)
+        self.send.assert_awaited_once()
+        self.assertEqual(self.rows[record_id]["活动前提醒状态"], "已发送")
+
     async def test_after_reminder_deadline_but_before_start_still_writes_diary(self):
         late = DUE + timedelta(minutes=15)
         result = await self.snapshot("after-deadline", late, ["模拟甲"])

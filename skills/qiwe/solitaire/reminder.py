@@ -8,6 +8,7 @@ from typing import Any, Awaitable, Callable, Dict, Iterable, List
 
 from .activity_service import ActivityService
 from .repository import ReminderJob
+from .time_resolution import display_start_time
 
 logger = logging.getLogger(__name__)
 
@@ -171,9 +172,11 @@ def _confirmed_live_send(result: Any) -> bool:
 
 def render_reminder_text(activity: Dict[str, Any]) -> str:
     names = _participant_names(activity.get("participant_names"))
+    start = display_start_time(activity.get("start_time") or "未识别",
+                               bool((activity.get("time_resolution") or {}).get("approximate")))
     parts = [
         f"活动提醒：{activity.get('activity_subject') or '未命名活动'}",
-        f"时间：{activity.get('start_time') or '未识别'}",
+        f"时间：{start}",
         f"地点/详情：{activity.get('activity_detail') or '未提供'}",
         f"当前报名：{activity.get('participant_count') or 0} 人",
         f"参与人：{names or '暂无'}",

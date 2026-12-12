@@ -14,6 +14,10 @@ class SolitaireProcessResult:
     handled: bool
     activity_id: str = ""
     is_new_activity: bool = False
+    time_changed: bool = False
+    approximate: bool = False
+    reply_body: str = ""
+    quoted_time: str = ""
     participant_count: int = 0
     activity_subject: str = ""
     start_time: str = ""
@@ -37,6 +41,10 @@ class SolitaireActivityProcessor:
             handled=True,
             activity_id=result.activity_id,
             is_new_activity=bool(getattr(result, "is_new_activity", False)),
+            time_changed=getattr(result, "time_changed", False),
+            approximate=getattr(result, "approximate", False),
+            reply_body=getattr(result, "reply_body", ""),
+            quoted_time=getattr(result, "quoted_time", ""),
             participant_count=result.participant_count,
             activity_subject=getattr(result, "activity_subject", ""),
             start_time=getattr(result, "start_time", ""),

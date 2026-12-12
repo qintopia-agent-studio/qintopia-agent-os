@@ -111,6 +111,8 @@ try:
     from .space_agent_completion import SpaceAgentCompletionServer
     from .solitaire.llm_parser import parser_from_context
     from .solitaire.reminder import ReminderWorker, ReminderWorkerConfig
+    from .solitaire.time_resolution import display_start_time
+    from .solitaire.parser import _activity_timezone
 except ImportError:  # pragma: no cover - local tests import adapter.py directly
     if __package__:
         # A packaged plugin must not hide a missing release dependency behind the
@@ -144,6 +146,8 @@ except ImportError:  # pragma: no cover - local tests import adapter.py directly
     from space_agent_completion import SpaceAgentCompletionServer
     from solitaire.llm_parser import parser_from_context
     from solitaire.reminder import ReminderWorker, ReminderWorkerConfig
+    from solitaire.time_resolution import display_start_time
+    from solitaire.parser import _activity_timezone
 
 logger = logging.getLogger(__name__)
 
@@ -357,6 +361,7 @@ class QiWeConfig:
     passive_allowed_groups: List[str] = field(default_factory=list)
     passive_ack_enabled: bool = False
     passive_ack_allowed_groups: List[str] = field(default_factory=list)
+    passive_time_change_ack_allowed_groups: List[str] = field(default_factory=list)
     active_attachment_preprocess_enabled: bool = False
     activity_reminder_enabled: bool = False
     activity_reminder_dry_run: bool = True
@@ -2192,6 +2197,9 @@ class QiWeAdapter(BasePlatformAdapter):
                 _csv(os.getenv("QIWE_PASSIVE_ACK_ALLOWED_GROUPS", ""))
                 or _csv(extra.get("passive_ack_allowed_groups", ""))
             ),
+            passive_time_change_ack_allowed_groups=_csv(os.getenv(
+                "QIWE_PASSIVE_TIME_CHANGE_ACK_ALLOWED_GROUPS", extra.get("passive_time_change_ack_allowed_groups", "")
+            )),
             active_attachment_preprocess_enabled=_bool(
                 os.getenv("QIWE_ACTIVE_ATTACHMENT_PREPROCESS_ENABLED")
                 if "QIWE_ACTIVE_ATTACHMENT_PREPROCESS_ENABLED" in os.environ
@@ -3035,9 +3043,10 @@ class QiWeAdapter(BasePlatformAdapter):
     async def _send_passive_ack(self, parsed: ParsedQiWeMessage, result: Any) -> None:
         if not self.qiwe.passive_ack_enabled or not bool(getattr(result, "handled", False)):
             return
-        if not bool(getattr(result, "is_new_activity", False)):
-            return
         group_id = _text(parsed.group_id)
+        if not getattr(result, "is_new_activity", False):
+            if not getattr(result, "time_changed", False) or group_id not in self.qiwe.passive_time_change_ack_allowed_groups:
+                return
         allowed = set(self.qiwe.passive_ack_allowed_groups or self.qiwe.passive_allowed_groups)
         if allowed and group_id not in allowed:
             logger.debug("[qiwe] passive ack skipped group_id=%s message_id=%s", group_id, parsed.message_id)
@@ -3057,27 +3066,38 @@ class QiWeAdapter(BasePlatformAdapter):
             )
 
     def _passive_ack_text(self, result: Any, *, group_id: str = "") -> str:
-        subject = _text(getattr(result, "activity_subject", "")) or _text(getattr(result, "activity_id", "")) or "未命名活动"
-        start_time = _text(getattr(result, "start_time", "")) or "未识别"
+        subject = _text(getattr(result, "activity_subject", "")) or "这场活动"
+        start_time = _text(getattr(result, "start_time", ""))
         time_note = _text(getattr(result, "time_normalization_note", ""))
         plan = getattr(result, "reminder_plan", None) or {}
+        changed = getattr(result, "time_changed", False)
+        fallback = f"{subject}的时间有更新啦！" if changed else f"二花看到有活动啦：{subject}"
+        body = getattr(result, "reply_body", "") or fallback
         if plan.get("state") == "needs_confirmation":
-            time_line = f"接龙里的时间写的是「{start_time}」，具体开始时间还待确认。" if start_time != "未识别" else "接龙里还没有明确的开始时间。"
-        else:
-            time_line = f"时间二花也记下了：{start_time}。" if start_time != "未识别" else "接龙里还没有明确的开始时间。"
-        lines = [
-            f"二花看到有活动啦：{subject}",
-            time_line,
-        ]
+            quote = getattr(result, "quoted_time", start_time)
+            if plan.get("reason") == "not_first_activity":
+                question = "第一项活动几点开始还待确认，定下来后在接龙里补一下吧。"
+            else:
+                evidence = f"接龙里写了「{quote}」，" if quote and quote not in body else ""
+                question = f"{evidence}开始时间还待确认，定下来后在接龙里补一下吧。"
+            return f"{body}\n{question}二花暂未安排提醒。"
+        display = display_start_time(start_time, getattr(result, "approximate", False))
+        prefix = "开始时间已更新为" if changed else "时间二花也记下了"
+        time_line = f"{prefix}：{display}。" if display else "接龙里还没有明确的开始时间。"
+        lines = [body, time_line]
         if time_note:
             lines.append(time_note)
-        if plan.get("state") == "needs_confirmation":
-            if not time_note:
-                lines.append("暂未安排提醒，请在接龙里补充完整日期和时间（注明上午或下午）。")
-        elif bool(getattr(result, "immediate_reminder", False)):
+        if bool(getattr(result, "immediate_reminder", False)):
             lines.append("离开始时间已经不到 30 分钟啦，二花这里先轻轻提醒一下：要参加的朋友可以准备出发或收拾一下。")
-        elif plan.get("state") == "scheduled" and self.qiwe.activity_reminder_enabled and not self.qiwe.activity_reminder_dry_run and (not self.qiwe.activity_reminder_allowed_groups or group_id in self.qiwe.activity_reminder_allowed_groups):
-            lines.append("已安排活动开始前提醒。")
+        elif ((plan.get("state") == "scheduled" or
+               (plan.get("state") in {"sending", "needs_reconciliation"} and plan.get("pending_due_at")))
+              and self.qiwe.activity_reminder_enabled
+              and not self.qiwe.activity_reminder_dry_run and getattr(self.qiwe, "send_enabled", True)
+              and (not self.qiwe.activity_reminder_allowed_groups or group_id in self.qiwe.activity_reminder_allowed_groups)):
+            due = plan.get("pending_due_at", plan.get("due_at", []))
+            local = [datetime.fromisoformat(value).astimezone(_activity_timezone()).strftime("%Y-%m-%d %H:%M")
+                     for value in sorted(due)]
+            lines.append("已安排活动开始前提醒" + ("：" + "、".join(local) if local else "") + "。")
         else:
             lines.append("活动已记录，目前没有安排新的群提醒。")
         return "\n".join(lines)
@@ -3804,6 +3824,8 @@ def _env_enablement() -> Optional[Dict[str, Any]]:
     passive_ack_groups = os.getenv("QIWE_PASSIVE_ACK_ALLOWED_GROUPS", "").strip()
     if passive_ack_groups:
         seed["passive_ack_allowed_groups"] = passive_ack_groups
+    if "QIWE_PASSIVE_TIME_CHANGE_ACK_ALLOWED_GROUPS" in os.environ:
+        seed["passive_time_change_ack_allowed_groups"] = os.environ["QIWE_PASSIVE_TIME_CHANGE_ACK_ALLOWED_GROUPS"]
     reminder_groups = os.getenv("QIWE_ACTIVITY_REMINDER_ALLOWED_GROUPS", "").strip()
     if reminder_groups:
         seed["activity_reminder_allowed_groups"] = reminder_groups

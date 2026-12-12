@@ -9,7 +9,7 @@ from typing import Any, List
 
 from .feishu_writer import FeishuActivityWriter, FeishuWriteResult
 from .llm_parser import SolitaireContentParser
-from .parser import ActivityRecord, parse_activity_record
+from .parser import ActivityRecord, parse_activity_record, safe_reply_fragment
 from .repository import ActivityRepository, ActivityUpsertResult, ReminderJob
 
 logger = logging.getLogger(__name__)
@@ -20,6 +20,10 @@ class ActivityServiceResult:
     handled: bool
     activity_id: str = ""
     is_new_activity: bool = False
+    time_changed: bool = False
+    approximate: bool = False
+    reply_body: str = ""
+    quoted_time: str = ""
     participant_count: int = 0
     activity_subject: str = ""
     start_time: str = ""
@@ -67,8 +71,12 @@ class ActivityService:
             handled=True,
             activity_id=activity.activity_id,
             is_new_activity=not bool(upsert.previous),
+            time_changed=upsert.time_changed,
+            approximate=bool(activity.time_resolution.get("approximate")),
+            reply_body=safe_reply_fragment(activity.reply_body, activity),
+            quoted_time=safe_reply_fragment(activity.start_time, activity),
             participant_count=activity.participant_count,
-            activity_subject=activity.activity_subject,
+            activity_subject=safe_reply_fragment(activity.activity_subject, activity),
             start_time=activity.start_time,
             reminder_plan=dict(activity.reminder_plan),
             time_normalization_note=getattr(activity, "time_normalization_note", ""),

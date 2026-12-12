@@ -37,6 +37,8 @@ class ActivityRecord:
     last_seen_at: str = ""
     activity_location: str = ""
     raw_solitaire_text: str = ""
+    solitaire_thread: str = ""
+    reply_body: str = ""  # Transient; never projected into the ledger or diary.
 
     def to_internal_fields(self) -> Dict[str, Any]:
         return {
@@ -53,6 +55,7 @@ class ActivityRecord:
             "activity_location": self.activity_location,
             "start_time": self.start_time,
             "solitaire_created_at": self.solitaire_created_at,
+            "solitaire_thread": self.solitaire_thread,
             "time_normalization_note": self.time_normalization_note,
             "time_resolution": dict(self.time_resolution),
             "reminder_plan": dict(self.reminder_plan),
@@ -89,41 +92,15 @@ def strip_locale_header(title: str) -> str:
     return "\n".join(lines).strip()
 
 
-_PARTICIPANT_LINE_RE = re.compile(r"^\s*\d+[\.\)、)]\s+.+$")
-
-
 def stable_activity_body(title: str) -> str:
-    body = strip_locale_header(title)
-    lines = body.splitlines()
-    end = len(lines)
-    saw_participant = False
-    while end > 0:
-        line = lines[end - 1]
-        if not line.strip():
-            end -= 1
-            continue
-        if _PARTICIPANT_LINE_RE.match(line):
-            saw_participant = True
-            end -= 1
-            continue
-        break
-    if saw_participant:
-        while end > 0 and not lines[end - 1].strip():
-            end -= 1
-        stable = "\n".join(lines[:end]).strip()
-    else:
-        stable = body
-    return stable or body
+    return "\n".join(_activity_lines(title)).strip()
 
 
 _ROSTER_START = re.compile(r"^\s*(?:[1１][.．、)）](?!\d)|[（(][1１][）)]|①)\s*\S")
 _ROSTER_LABEL = re.compile(r"^\s*(?:报名名单|参与人名单|接龙名单|参加人员|参与人|报名|名单)\s*(?:[:：]|$)")
 
 
-def _grounded_location(title: str, candidate: str) -> str:
-    if not isinstance(candidate, str) or not candidate.strip():
-        return ""
-    location = candidate.strip()
+def _activity_lines(title: str) -> list[str]:
     lines = strip_locale_header(title).splitlines()
     # A numbered agenda may precede the signup list, which restarts at 1.
     # Exclude the entire roster, including multiline notes on a signup.
@@ -136,7 +113,46 @@ def _grounded_location(title: str, candidate: str) -> str:
             if _ROSTER_START.match(lines[i]):
                 lines = lines[:i]
                 break
-    return location if any(location in line for line in lines) else ""
+    return lines
+
+
+def _grounded_location(title: str, candidate: str) -> str:
+    if not isinstance(candidate, str) or not candidate.strip():
+        return ""
+    location = candidate.strip()
+    return location if any(location in line for line in _activity_lines(title)) else ""
+
+
+_PRIVATE_OR_ACTION = re.compile(
+    r"[\r\n@＠]|名单|参与人|报名|提醒|通知|闹钟|已安排|已记|记录|登记|写入|录入|同步|成功|飞书|日记本|日历|发送|定时|完成|承诺|\d+\s*人"
+)
+_CONNECTORS = re.compile(r"二花看到|大家|小伙伴们|一起来?|欢迎|来啦|吧|啦|哦|呀|呢|[，。,！!～、；：:「」\s]")
+
+
+def safe_reply_fragment(value: str, activity: ActivityRecord, *, grounded: bool = True) -> str:
+    """Allow short source phrases and conversational glue, not arbitrary model claims."""
+    if not value or len(value) > 120 or _PRIVATE_OR_ACTION.search(value):
+        return ""
+    compact = _compact(value)
+    if _PRIVATE_OR_ACTION.search(compact) or any(_compact(name) in compact for name in activity.participant_names if name):
+        return ""
+    if grounded:
+        source = _compact(stable_activity_body(activity.raw_solitaire_text))
+        # A clock must remain in its verbatim clause, with its stage and qualifiers.
+        if re.search(r"\d[:：.．]\d|[\d零一二两三四五六七八九十]点", compact):
+            clause = compact.strip("，。！!～、；「」")
+            if not re.search(r"(?:^|[，,。；;！!])" + re.escape(clause) + r"(?:$|[，,。；;！!]|一起)", source):
+                return ""
+        phrases = [part for part in _CONNECTORS.split(compact) if part]
+        if not phrases:
+            return ""
+        cursor = 0
+        for part in phrases:
+            index = source.find(part, cursor)
+            if index < 0:
+                return ""
+            cursor = index + len(part)
+    return value.strip()
 
 
 def _activity_id(group_id: str, stable_fingerprint: str, start_time: str, title: str, subject: str) -> str:
@@ -181,6 +197,7 @@ def build_activity_record_from_fields(
     participant_names: List[str] | None = None,
     promo_text: str = "",
     time_facts: Dict[str, Any] | None = None,
+    reply_body: str = "",
 ) -> Optional[ActivityRecord]:
     subject = _text(activity_subject)
     participants = [_text(name) for name in (participant_names or []) if _text(name)]
@@ -215,6 +232,8 @@ def build_activity_record_from_fields(
         source_message_id=_text(getattr(event, "event_id", "")),
         source_sender_id=sender_display,
         source_message_ref=source_message_ref,
+        solitaire_thread=solitaire_thread_key(getattr(event, "raw_event_ref", {})),
+        reply_body=reply_body if isinstance(reply_body, str) else "",
         activity_subject=subject,
         activity_identity=identity,
         stable_body_fingerprint=stable_body_fingerprint,
@@ -233,6 +252,18 @@ def build_activity_record_from_fields(
         first_seen_at=last_seen_at,
         last_seen_at=last_seen_at,
     )
+
+
+def solitaire_thread_key(raw: Any) -> str:
+    # A sender, forwarding timestamp or model-written title is not thread evidence.
+    data = raw.get("msgData") if isinstance(raw, dict) else None
+    info = data.get("solitaireInfo") if isinstance(data, dict) else None
+    if not isinstance(info, dict) or not _text(info.get("authorId")):
+        return ""
+    # A signup's timestamp may anchor legacy date resolution but cannot identify a thread.
+    created = next((stamp for key in ("createTime", "createdAt", "timestamp")
+                    if (stamp := _epoch_datetime(info.get(key)))), None)
+    return _hash(f"{_text(info['authorId'])}|{created.isoformat()}", 24) if created else ""
 
 
 def solitaire_created_at_from_event(event: Any, *, fallback: str = "") -> str:
@@ -269,6 +300,8 @@ def _epoch_datetime(value: Any) -> datetime | None:
     try:
         timestamp = float(value)
     except (TypeError, ValueError):
+        return None
+    if isinstance(value, bool) or timestamp <= 0:
         return None
     if timestamp > 10_000_000_000:
         timestamp = timestamp / 1000
