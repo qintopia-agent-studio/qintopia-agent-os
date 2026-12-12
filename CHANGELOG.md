@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 repository uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) when packages
 become versioned.
 
+## [0.3.25](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.24...v0.3.25) (2026-12-12)
+
+
+### Features
+
+* **deploy:** verify release activation and distinguish production previews ([#797](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/797)) ([a182716](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/a18271655e301c27efb1b78c766060a9bd742a40))
+
 ## [0.3.24](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.23...v0.3.24) (2026-12-12)
 
 
