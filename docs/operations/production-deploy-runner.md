@@ -360,6 +360,21 @@ also contains manual assembly records where the directory name, `runtime_sha`, a
 `deploy_bundle_sha` are not always the same. New automated releases must record those
 fields separately and must not infer one from another.
 
+## 正式发布与生产生效核验一期
+
+2026-12-12 批准的范围仅限现有 Deploy
+Production 的 request-deploy、最多两个结果步骤、现有策略与重启归属。合并不发布；普通 Release 发布后默认预演，手动预演仍可用。预演保留 production 环境及保护，但不创建 GitHub
+Deployment。若环境新增依赖 Deployment 的自定义保护规则，暂停并重新评审，不跳过保护。
+
+1. 启用前另行批准并通过不可变制品升级 Runner。确认轮询、签名、时钟、回滚材料和生产环境
+   `WAIT_FOR_SERVER_DEPLOY_RESULT=true`；旧 Runner 必须拒绝新版正式请求。先独立预演，核对摘要与实际指针，再由负责人另行确认将仓库
+   `RELEASE_DEPLOY_DRY_RUN` 设为
+   `false`。不得通过环境同名变量覆盖。只有后续人工发布普通 Release 才可触发。退回 `true`
+   或删除即恢复未来预演，不会撤销已入队请求。
+2. 只允许有明确上一个版本且与服务器当前版本相符、无独立目标或特殊迁移的常规系统服务切换。历史日志只能扩大检查范围，不能代替本次签名证据。系统服务之外，缺少安全重启和加载证明的目标必须另行审批；不可用覆盖列表删去目标。二花遵循
+   [QiWe 停写规则](../../skills/qiwe/README.md#activity-reminder-lifecycle)：保留原定时任务状态，排空、停写、排查在途及残留进程、一致备份，切换后验证新 PID、插件链接及实际加载，才可解除本次排空并恢复原定时任务。未满足时不切换、不重发。
+3. 按请求 ID 查签名回执。预演只证明组装；正式还要核对实际版本、进程与时间。业务入口单独验收。超时或证据不足先查原请求、服务器结果和指针，禁止盲重试。运行核验失败走原精确回滚，核对旧进程恢复；回滚失败保留恢复锁并人工处置。需另行回退时按[回滚手册](../../deploy/rollback/README.md)核对双制品、目标和授权。
+
 ## Target Flow
 
 ```text
@@ -489,7 +504,7 @@ environment value immediately before publication: a `false` value would emit a l
 full-R request while O is still the active runner. The published Release request is
 separate from the later signed O->T and T->R requests and must not be replayed if the
 old runner rejects its dry-run target set. After that, setting it to `false` makes
-publishing a normal GitHub Release generate a real production deploy request.
+publishing a normal GitHub Release eligible for a real request, subject to preflight.
 
 Release-triggered deploys derive `restart_targets` from each restart target's latest
 server deploy result status of `succeeded`, not from the global `current` symlink alone.
@@ -506,7 +521,7 @@ production request is resolved again from the final Release deploy evidence.
 `RELEASE_DEPLOY_RESTART_TARGETS_OVERRIDE` is only for emergency operator override. When
 set, it must contain deploy-runner allowlist targets such as `hermes-erhua` or
 `qintopia-system-services`; the workflow records the override in the job summary. Do not
-use the override as normal release configuration.
+use the override as normal release configuration. It cannot bypass the baseline diff.
 
 ## Systemd Unit Bootstrap
 
@@ -522,6 +537,10 @@ loaded. Do not rely on `Environment=` for `QINTOPIA_DEPLOYED_COMMIT_SHA`, Huabao
 release SHA, or Huabaosi Feishu release SHA when the same key may exist in the
 persistent environment file. Persistent runtime configuration is not an authoritative
 release identity source.
+
+**Historical bootstrap only.** The following two procedures predate verified requests.
+They cannot be run as live Deploy Production v2 requests. For an old runner, stop and
+obtain separate approval for an immutable runner takeover; never downgrade the request.
 
 The first release that introduces this runner behavior needs one follow-up approved
 `workflow_dispatch` request for the same published SHA after the release has become

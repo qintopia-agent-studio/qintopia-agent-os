@@ -20,7 +20,8 @@
     "signature"
   ],
   "properties": {
-    "schema_version": { "const": 1 },
+    "schema_version": { "enum": [1, 2] },
+    "verified_base": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
     "request_id": {
       "type": "string",
       "pattern": "^deploy-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{7,40}$"
@@ -670,6 +671,19 @@
     }
   },
   "allOf": [
+    {
+      "if": { "properties": { "schema_version": { "const": 2 } } },
+      "then": {
+        "required": ["verified_base"],
+        "properties": {
+          "dry_run": { "const": false },
+          "restart_targets": { "const": ["qintopia-system-services"] },
+          "rollback_on_smoke_failure": { "const": true }
+        },
+        "not": { "required": ["release_rollback"] }
+      },
+      "else": { "not": { "required": ["verified_base"] } }
+    },
     {
       "if": {
         "properties": {

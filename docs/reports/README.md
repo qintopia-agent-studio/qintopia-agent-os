@@ -1,5 +1,7 @@
 # Reports
 
+- [2026-12-12 发布与生产生效核验](2026-12-12-release-verification.md)
+
 - [2026-12-10 二花 v0.3.23 生产切换与验收状态](2026-12-10-erhua-v0323-production-cutover.md)
 
 - [2026-12-10 PR #792 自动评审中断与恢复](2026-12-10-pr792-review-check-interruption.md)
