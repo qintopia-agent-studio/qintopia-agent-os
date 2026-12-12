@@ -201,6 +201,7 @@ const sourceFiles = [
   "deploy/runner/rollback-release.sh",
   "deploy/runner/rollback-erhua-profile.sh",
   "deploy/runner/smoke-release.sh",
+  "deploy/runner/release_evidence.py",
   "deploy/runner/upload-deploy-request.sh",
   "deploy/runner/wait-deploy-result.sh",
   "deploy/restart-target-rules.yaml",

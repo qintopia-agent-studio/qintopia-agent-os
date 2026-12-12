@@ -335,7 +335,9 @@ const signingKey = requireValue(
 const createdAt = isoNow();
 const timestamp = createdAt.replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
 const requestIdentitySha = isHermesCoreRelease ? hermesCore.commit_sha : commitSha;
-const requestId = `deploy-${timestamp}-${requestIdentitySha.slice(0, 12)}`;
+const live = process.env.DEPLOY_LIVE_REQUEST === "1";
+const suffix = live ? crypto.randomBytes(12).toString("hex") : "";
+const requestId = `deploy-${timestamp}-${requestIdentitySha.slice(0, 12)}${suffix}`;
 const requestKey = `${prefix}/deploy-requests/production/requests/${requestId}.json`;
 const resultKey = `${prefix}/deploy-results/production/${requestId}.json`;
 const outputPath = path.resolve(
@@ -383,6 +385,10 @@ if (isHermesCoreRelease) {
     deploy_bundle_sha: deployBundleSha,
     release_sha: releaseSha,
   });
+}
+if (live && !dryRun) {
+  request.schema_version = 2;
+  request.verified_base = requireSha("verified base", process.env.DEPLOY_VERIFIED_BASE);
 }
 if (rollbackExpectedCurrentSha) {
   request.release_rollback = {

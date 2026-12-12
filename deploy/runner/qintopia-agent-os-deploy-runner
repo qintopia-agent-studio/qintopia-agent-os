@@ -195,8 +195,8 @@ def signing_envelope(request, signature_metadata):
 with open(path, encoding="utf-8") as fh:
     data = json.load(fh)
 
-if data.get("schema_version") != 1:
-    fail("schema_version must be 1")
+if data.get("schema_version") not in (1, 2):
+    fail("unsupported request schema_version")
 if data.get("environment") != "production":
     fail("environment must be production")
 if data.get("repository") != "qintopia-agent-studio/qintopia-agent-os":
@@ -450,6 +450,17 @@ elif data.get("runtime_one_shot") is not None:
 
 ordinary_release_scopes = {"sidecar-runtime", "deploy-bundle", "hermes-plugins"}
 ordinary_release = set(release_scope).issubset(ordinary_release_scopes)
+if data["schema_version"] == 2:
+    base = data.get("verified_base")
+    target = data.get("release_sha")
+    if (not ordinary_release or not isinstance(base, str) or not sha.fullmatch(base) or
+            base == target or data.get("dry_run") is not False or "release_rollback" in data or
+            data.get("restart_targets") != ["qintopia-system-services"] or
+            data.get("runtime_artifact_profile") != "huabaosi-production" or
+            any(data.get(k) != target for k in ("commit_sha", "runtime_sha", "deploy_bundle_sha"))):
+        fail("unsupported verified release")
+elif "verified_base" in data:
+    fail("verified_base requires request v2")
 if ordinary_release and data.get("rollback_on_smoke_failure") is not True:
     fail("ordinary release promotion requires rollback_on_smoke_failure=true")
 
@@ -546,6 +557,8 @@ PY
 
 validate_request
 
+verified_base="$(json_get verified_base)"
+process_evidence=""
 request_id="$(json_get request_id)"
 export QINTOPIA_DEPLOY_REQUEST_ID="$request_id"
 export QINTOPIA_DEPLOY_RUNNER_STATE_DIR="$STATE_DIR"
@@ -1020,7 +1033,7 @@ PY
 install_recovery_hold() {
   local hold_dir="${STATE_DIR}/recovery"
   local hold_release="$original_previous_target"
-  if [[ "$normal_mixed_forward" == true ]]; then
+  if [[ "$normal_mixed_forward" == true || -n "$verified_base" ]]; then
     hold_release="$original_current_target"
   fi
   local dropin_source="${hold_release}/deploy/runner/qintopia-agent-os-deploy-runner.service.d/10-recovery-hold.conf"
@@ -1188,7 +1201,7 @@ write_result() {
     current_target="$(readlink -f "${RELEASE_ROOT}/current" 2>/dev/null || true)"
   fi
   previous_sha="${previous_target##*/}"
-  python3 - "$result_file" "$request_id" "$status" "$started_at" \
+  PROCESS_EVIDENCE="$process_evidence" python3 - "$result_file" "$request_id" "$status" "$started_at" \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$release_sha" "$commit_sha" \
     "$runtime_sha" "$runtime_artifact_profile" "$deploy_bundle_sha" "$previous_sha" \
     "$current_target" "$restart_targets" "$error" "$rollback_attempted" \
@@ -1352,6 +1365,9 @@ else:
         "previous_sha": previous_sha,
         "current_target": current_target,
     })
+if status in ("succeeded", "rolled_back") and os.environ.get("PROCESS_EVIDENCE"):
+    result["checks"].append({"name": "release-processes", "status": "passed",
+                             "detail": os.environ["PROCESS_EVIDENCE"]})
 if os.path.isfile(profile_evidence_path):
     with open(profile_evidence_path, encoding="utf-8") as fh:
         profile_evidence = json.load(fh)
@@ -2713,6 +2729,11 @@ run_promotion() {
 
   deploy_stage="capture-release-lineage"
   capture_original_release_lineage || return $?
+  if [[ -n "$verified_base" ]]; then
+    deploy_stage="verify-release-base"
+    [[ "$original_current_sha" == "$verified_base" && "$dry_run" == false ]] || return 1
+    python3 -B "$RUNNER_DIR/release_evidence.py" collect "$RELEASE_ROOT" "$verified_base" 0 >/dev/null || return $?
+  fi
   deploy_stage="validate-release-rollback-lineage"
   validate_requested_release_rollback_lineage || return $?
   if [[ "$mixed_exact_previous_rollback" == true ]]; then
@@ -2833,6 +2854,9 @@ PY
       echo "current release is not bound to the requested release before smoke" >&2
       return 1
     fi
+    if [[ -n "$verified_base" ]]; then
+      restart_mark="$(python3 -B "$RUNNER_DIR/release_evidence.py" mark)" || return $?
+    fi
     deploy_stage="smoke-release"
     run_with_safe_failure_capture "$release_smoke" \
       --release-root "$RELEASE_ROOT" \
@@ -2842,6 +2866,10 @@ PY
     "${RUNNER_DIR}/management-ui-lifecycle.sh" verify-closed || return $?
     if [[ "$normal_mixed_forward" == true ]]; then
       write_recovery_journal "T→R" smoke-passed || return $?
+    fi
+    if [[ -n "$verified_base" ]]; then
+      deploy_stage="verify-release-processes"
+      process_evidence="$(python3 -B "$RUNNER_DIR/release_evidence.py" collect "$RELEASE_ROOT" "$release_sha" "$restart_mark")" || return $?
     fi
     deploy_stage="write-success-result"
     write_result succeeded
@@ -3009,6 +3037,10 @@ PY
     elif [[ "$promoted_current" == "true" ]]; then
       rollback_target="$original_current_target"
       rollback_ok=true
+      process_evidence=""
+      if [[ -n "$verified_base" ]]; then
+        restart_mark="$(python3 -B "$RUNNER_DIR/release_evidence.py" mark)" || restart_mark=invalid
+      fi
       rollback_args=(
         --release-root "$RELEASE_ROOT"
         --expected-current-sha "$release_sha"
@@ -3034,6 +3066,9 @@ PY
         rollback_ok=false
       fi
       "${RUNNER_DIR}/management-ui-lifecycle.sh" verify-closed || rollback_ok=false
+      if [[ "$rollback_ok" == true && -n "$verified_base" ]]; then
+        process_evidence="$(python3 -B "$RUNNER_DIR/release_evidence.py" collect "$RELEASE_ROOT" "$verified_base" "$restart_mark")" || rollback_ok=false
+      fi
       if [[ "$rollback_ok" == "true" ]]; then
         write_result rolled_back "deployment failed during ${deploy_failure_stage} (exit ${deploy_failure_status}) and rollback succeeded" \
           true succeeded "$rollback_target"
@@ -3049,10 +3084,14 @@ PY
       if [[ "$rollback_ok" == true ]]; then
         restore_original_previous_pointer || rollback_ok=false
       fi
+      if [[ "$rollback_ok" == true && -n "$verified_base" ]]; then
+        process_evidence="$(python3 -B "$RUNNER_DIR/release_evidence.py" collect "$RELEASE_ROOT" "$verified_base" 0)" || rollback_ok=false
+      fi
       if [[ "$rollback_ok" == "true" ]]; then
         write_result rolled_back "deployment failed during ${deploy_failure_stage} (exit ${deploy_failure_status}) after a partial release lineage change and exact pointer restoration succeeded" \
           true succeeded "$rollback_target"
       else
+        if [[ -n "$verified_base" ]]; then install_recovery_hold || true; fi
         write_result failed "deployment failed during ${deploy_failure_stage} (exit ${deploy_failure_status}) after a partial release lineage change and exact pointer restoration failed" \
           true failed "$rollback_target"
       fi

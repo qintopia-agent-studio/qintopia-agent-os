@@ -101,6 +101,7 @@ rules:
       Erhua profile, QiWe consultation, context MCP, weather, and Erhua plugin behavior.
     paths:
       - "agents/erhua/**"
+      - "skills/qiwe/**"
       - "skills/resident-arrival/__init__.py"
       - "skills/resident-arrival/plugin.yaml"
       - "skills/resident-arrival/arrival_access.py"

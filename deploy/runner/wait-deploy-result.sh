@@ -68,7 +68,7 @@ if [[ "$verify_archived_request" == true && -z "$offline_result_file" ]]; then
   echo "--verify-archived-request requires --result-file" >&2
   exit 2
 fi
-if [[ "$verify_archived_request" == true ]]; then
+if [[ "$verify_archived_request" == true || -n "${DEPLOY_VERIFIED_RESULT:-}" ]]; then
   export QINTOPIA_VERIFY_ARCHIVED_REQUEST=1
 else
   unset QINTOPIA_VERIFY_ARCHIVED_REQUEST
@@ -428,6 +428,13 @@ else:
     if result.get("restart_targets") != expected_identity.get("restart_targets"):
         raise SystemExit("deploy result restart_targets mismatch")
 
+# Export only authenticated bytes, never a second read of the downloaded file.
+if os.environ.get("DEPLOY_VERIFIED_RESULT"):
+    with open(os.environ["DEPLOY_VERIFIED_RESULT"], "x", encoding="utf-8") as verified:
+        json.dump(result, verified)
+    if result.get("status") in ("succeeded", "dry_run_succeeded") and (
+            request["dry_run"] != (result["status"] == "dry_run_succeeded")):
+        raise SystemExit("deploy result mode mismatch")
 print(result.get("status", ""))
 PY
 )"

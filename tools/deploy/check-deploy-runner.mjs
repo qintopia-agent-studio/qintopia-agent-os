@@ -1168,7 +1168,15 @@ if (exists(".github/workflows/deploy-production.yml")) {
     );
   }
   const job = workflow?.jobs?.["request-deploy"];
-  if (job?.environment !== "production") {
+  if (
+    job?.environment?.name !== "production" ||
+    job.environment.deployment !==
+      "${{ (github.event_name == 'release' && vars.RELEASE_DEPLOY_DRY_RUN == 'false') || (github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run == 'false') }}" ||
+    job.env?.FORMAL_DEPLOYMENT !== job.environment.deployment ||
+    job.steps?.find((step) => step.id === "resolve")?.env
+      ?.WAIT_FOR_SERVER_DEPLOY_RESULT !==
+      "${{ vars.WAIT_FOR_SERVER_DEPLOY_RESULT || 'false' }}"
+  ) {
     addError(
       ".github/workflows/deploy-production.yml: request-deploy must use production environment"
     );
@@ -1333,7 +1341,6 @@ if (exists(".github/workflows/deploy-production.yml")) {
     "DEPLOY_REQUEST_SIGNING_KEY",
     "DEPLOY_REQUEST_SIGNING_KEY_ID: production",
     "RELEASE_DEPLOY_DRY_RUN: ${{ vars.RELEASE_DEPLOY_DRY_RUN || 'true' }}",
-    "WAIT_FOR_SERVER_DEPLOY_RESULT: ${{ vars.WAIT_FOR_SERVER_DEPLOY_RESULT || 'false' }}",
     "TENCENT_COS_SECRET_ID: ${{ secrets.TENCENT_COS_SECRET_ID }}",
     "TENCENT_COS_SECRET_KEY: ${{ secrets.TENCENT_COS_SECRET_KEY }}",
   ]) {

@@ -1,4 +1,9 @@
 name: Deploy Production
+run-name: >-
+  ${{ ((github.event_name == 'release' && vars.RELEASE_DEPLOY_DRY_RUN == 'false') ||
+  (github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run == 'false'))
+  && '正式部署 · 待核验' || '预演 · 不切换生产' }} ${{ github.event.release.tag_name ||
+  inputs.commit_sha }}
 
 on:
   release:
@@ -79,7 +84,6 @@ env:
   TENCENT_COS_REGION: ${{ vars.TENCENT_COS_REGION || 'ap-shanghai' }}
   TENCENT_COS_ENDPOINT: ${{ vars.TENCENT_COS_ENDPOINT || '' }}
   QINTOPIA_COS_ARTIFACT_KEEP_COUNT: ${{ vars.QINTOPIA_COS_ARTIFACT_KEEP_COUNT || '10' }}
-  WAIT_FOR_SERVER_DEPLOY_RESULT: ${{ vars.WAIT_FOR_SERVER_DEPLOY_RESULT || 'false' }}
 
 jobs:
   build-release-artifacts:
@@ -183,7 +187,17 @@ jobs:
       - build-release-artifacts
     runs-on: ubuntu-latest
     timeout-minutes: 35
-    environment: production
+    environment:
+      name: production
+      deployment:
+        ${{ (github.event_name == 'release' && vars.RELEASE_DEPLOY_DRY_RUN == 'false')
+        || (github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run ==
+        'false') }}
+    env:
+      FORMAL_DEPLOYMENT:
+        ${{ (github.event_name == 'release' && vars.RELEASE_DEPLOY_DRY_RUN == 'false')
+        || (github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run ==
+        'false') }}
 
     permissions:
       actions: read
@@ -214,6 +228,9 @@ jobs:
         id: resolve
         shell: bash
         env:
+          WAIT_FOR_SERVER_DEPLOY_RESULT:
+            ${{ vars.WAIT_FOR_SERVER_DEPLOY_RESULT || 'false' }}
+          BUILT_COMMIT: ${{ needs.build-release-artifacts.outputs.commit-sha }}
           INPUT_COMMIT_SHA: ${{ github.event.inputs.commit_sha || '' }}
           INPUT_RUNTIME_SHA: ${{ github.event.inputs.runtime_sha || '' }}
           INPUT_RUNTIME_ARTIFACT_PROFILE:
@@ -352,6 +369,10 @@ jobs:
             git fetch --tags --force origin "refs/tags/${RELEASE_TAG_NAME}:refs/tags/${RELEASE_TAG_NAME}"
             commit_sha="$(git rev-list -n 1 "${RELEASE_TAG_NAME}^{commit}")"
             master_sha="$(git rev-parse origin/master)"
+            if ! [[ "$commit_sha" == "$BUILT_COMMIT" && "$commit_sha" == "$GITHUB_SHA" && "$commit_sha" == "$(git rev-parse HEAD)" ]]; then
+              echo "Release event, build and checkout must agree." >&2
+              exit 2
+            fi
             if [[ "$commit_sha" != "$master_sha" ]]; then
               echo "Release tag must point to current origin/master HEAD." >&2
               echo "release tag commit: $commit_sha" >&2
@@ -589,6 +610,14 @@ jobs:
             huabaosi_feature_contract="legacy-runner-bootstrap"
           fi
 
+          if [[ "$FORMAL_DEPLOYMENT" == "$dry_run" || "$WAIT_FOR_SERVER_DEPLOY_RESULT" != true ]]; then
+            echo '策略不一致或未启用等待回执，未下发请求。' >> "$GITHUB_STEP_SUMMARY"
+            exit 2
+          fi
+          if [[ "$dry_run" == false ]]; then
+            node tools/deploy/preflight-release.mjs "$commit_sha" "$runtime_sha" "$deploy_bundle_sha" \
+              "$release_sha" "$release_scope" "$restart_targets" "${previous_release_tag:-}" >> "$GITHUB_OUTPUT"
+          fi
           notes_delimiter="deploy_notes_$(uuidgen | tr '[:upper:]' '[:lower:]')"
           {
             echo "commit-sha=${commit_sha}"
@@ -728,6 +757,8 @@ jobs:
           node tools/deploy/create-deploy-request.mjs --output
           dist/deploy-requests/request.json
         env:
+          DEPLOY_VERIFIED_BASE: ${{ steps.resolve.outputs.verified-base }}
+          DEPLOY_LIVE_REQUEST: "1"
           DEPLOY_COMMIT_SHA: ${{ steps.resolve.outputs.commit-sha }}
           DEPLOY_RUNTIME_SHA: ${{ steps.resolve.outputs.runtime-sha }}
           DEPLOY_RUNTIME_ARTIFACT_PROFILE:
@@ -749,6 +780,7 @@ jobs:
           DEPLOY_REQUEST_SIGNING_KEY_ID: production
 
       - name: Upload deploy request to Tencent COS
+        id: submit
         run:
           deploy/runner/upload-deploy-request.sh --request-file
           dist/deploy-requests/request.json
@@ -760,7 +792,8 @@ jobs:
           TENCENT_COS_ENDPOINT: ${{ env.TENCENT_COS_ENDPOINT }}
 
       - name: Wait for server deploy result
-        if: ${{ env.WAIT_FOR_SERVER_DEPLOY_RESULT == 'true' }}
+        id: receipt
+        timeout-minutes: 17
         run:
           deploy/runner/wait-deploy-result.sh --request-file
           dist/deploy-requests/request.json
@@ -772,9 +805,29 @@ jobs:
           TENCENT_COS_ENDPOINT: ${{ env.TENCENT_COS_ENDPOINT }}
           DEPLOY_REQUEST_SIGNING_KEY: ${{ secrets.DEPLOY_REQUEST_SIGNING_KEY }}
           DEPLOY_REQUEST_SIGNING_KEY_ID: production
+          DEPLOY_VERIFIED_RESULT:
+            ${{ runner.temp }}/receipt-${{ github.run_id }}-${{ github.run_attempt
+            }}.json
           DEPLOY_RESULT_TIMEOUT_SECONDS:
             ${{ vars.DEPLOY_RESULT_TIMEOUT_SECONDS || '900' }}
           DEPLOY_RESULT_POLL_SECONDS: ${{ vars.DEPLOY_RESULT_POLL_SECONDS || '15' }}
+
+      - name: Verify release and explain remaining acceptance
+        if: ${{ always() }}
+        env:
+          DEPLOY_VERIFIED_RESULT:
+            ${{ runner.temp }}/receipt-${{ github.run_id }}-${{ github.run_attempt
+            }}.json
+          SUBMISSION: ${{ steps.submit.outcome }}
+          RECEIPT: ${{ steps.receipt.outcome }}
+          TARGET_SHA: ${{ github.event.inputs.commit_sha || github.sha }}
+          TARGETS: ${{ steps.resolve.outputs.restart-targets }}
+        run: |
+          if [[ ! -f deploy/runner/release_evidence.py ]]; then
+            echo '检出失败，生产状态未知。核对原运行，禁止重放。' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          python3 -B deploy/runner/release_evidence.py summary dist/deploy-requests/request.json >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload deploy request audit artifact
         uses: actions/upload-artifact@v7

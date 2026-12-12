@@ -665,6 +665,11 @@ authentication, or permission failures remain hard failures.
 
 Do not point the timer at a writable server checkout.
 
+## 普通发布核验
+
+参见[启用、回退与未完成处置](../../docs/operations/production-deploy-runner.md#正式发布与生产生效核验一期)。Deploy
+Production 不再允许只发请求不等待。正式请求要求可核验的服务器基线和签名运行证据；预演不宣称生效。系统服务与二花是不同消费者；普通路径不直接重启需要排空、停写和插件验收的 Gateway。
+
 ## GitHub Result Visibility
 
 `deploy/runner/wait-deploy-result.sh` lets the production workflow wait for the
@@ -673,10 +678,11 @@ runtime observation, and runtime one-shot workflows always wait for this result.
 dispatch those workflows until the server timer is active and the deployed runner can
 sign results; an unconsumed request correctly times out instead of reporting success.
 
-Ordinary production deploy, rollback, Hermes cron apply, and legacy cron retirement
-retain the transition flag `WAIT_FOR_SERVER_DEPLOY_RESULT`. Set it to `true` only after
-the same server prerequisite is observed. A workflow that does not wait proves request
-publication only, not server execution.
+Deploy Production blocks before upload unless the production environment enables
+`WAIT_FOR_SERVER_DEPLOY_RESULT=true`. Rollback, Hermes cron apply, and legacy cron
+retirement retain the transition flag `WAIT_FOR_SERVER_DEPLOY_RESULT`. Set it to `true`
+only after the same server prerequisite is observed. A workflow that does not wait
+proves request publication only, not server execution.
 
 Every normal result and bounded poller validation-failure result carries an HMAC-SHA256
 signature with issuer `qintopia-deploy-runner`. The wait script verifies the configured
