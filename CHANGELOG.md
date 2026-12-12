@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 repository uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) when packages
 become versioned.
 
+## [0.3.24](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.23...v0.3.24) (2026-12-12)
+
+
+### Features
+
+* **qiwe:** generate solitaire replies and reschedule approximate reminders ([e2b6b89](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/e2b6b89f52a75f55f64863df5aa7b1bb76885fb4))
+* **qiwe:** 二花接龙自然回复、约时提醒与自动改期 ([81a850e](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/81a850eb81cd94ad86699160724c3eda518e9cef))
+
+
+### Bug Fixes
+
+* **qiwe:** guard split reminder history and ground reply details ([fa3565f](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/fa3565f25b02663ab57cab2c87b3b1969235fca0))
+* **qiwe:** separate publication dates from quoted activity times ([fce3947](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/fce3947e96269e3e4a6101fd7e954977153918f9))
+
+
+### Documentation
+
+* **qiwe:** record Erhua v0.3.23 production cutover ([fc1796f](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/fc1796f94c9dd500551d641add76e4bfbfc4055c))
+* **qiwe:** record live solitaire follow-up acceptance ([87cff14](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/87cff14686f4d5cd58102b21a40ccf432b976074))
+* **qiwe:** 记录二花 v0.3.23 生产切换 ([47d5796](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/47d5796cb5f2ef98add578056204da0ad29eeca2))
+
 ## [0.3.23](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.22...v0.3.23) (2026-12-10)
 
 
