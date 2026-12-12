@@ -820,7 +820,8 @@ jobs:
             }}.json
           SUBMISSION: ${{ steps.submit.outcome }}
           RECEIPT: ${{ steps.receipt.outcome }}
-          TARGET_SHA: ${{ github.event.inputs.commit_sha || github.sha }}
+          TARGET_SHA: ${{ steps.resolve.outputs.commit-sha }}
+          EVENT_SHA: ${{ github.event.inputs.commit_sha || github.sha }}
           TARGETS: ${{ steps.resolve.outputs.restart-targets }}
         run: |
           if [[ ! -f deploy/runner/release_evidence.py ]]; then

@@ -45,6 +45,9 @@ def unit(name):
 def collect(root, sha, since, proc=Path('/proc')):
     root = root.resolve(strict=True)
     release = root / sha
+    current = root / 'current'
+    before = current.lstat()
+    require(current.is_symlink() and current.resolve(strict=True) == release, 'current')
     binary = release / 'sidecar/qintopia-message-sidecar'
     require(binary.resolve(strict=True) == binary, 'unexpected executable path')
     manifest = read(release / 'manifest.json')
@@ -63,7 +66,11 @@ def collect(root, sha, since, proc=Path('/proc')):
     require(len({p for p, _ in processes.values()}) == len(SERVICES), 'duplicate process')
     for name, identity in processes.items():
         require(unit(name) == identity, name)
-    require((root / 'current').resolve(strict=True) == release, 'current')
+    # Reading a symlink may change atime. Compare its identity and change time only.
+    require(current.resolve(strict=True) == release, 'current target changed')
+    after = current.lstat()
+    require(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns,
+            'current changed')
     return {'sha': sha, 'since': since, 'processes': processes}
 
 
@@ -88,13 +95,16 @@ def verify_processes(result, sha, *, restored=False):
 
 def summary(request_path):
     env = os.environ
-    formal = env['FORMAL_DEPLOYMENT'] == 'true'
+    print('- 业务验收：未执行，须另行确认')
+    mode = env.get('FORMAL_DEPLOYMENT')
+    require(mode in ('true', 'false'), 'deployment mode')
+    formal = mode == 'true'
     print('##', '正式部署' if formal else '预演 · 不切换生产')
     print('- 来源：', '版本已发布' if env.get('GITHUB_EVENT_NAME') == 'release' else '手动请求')
-    print('- 业务验收：未执行，须另行确认')
     print('- 核验时间：', datetime.now(timezone.utc).isoformat())
     target = env.get('TARGET_SHA', '')
-    print('- 目标提交：', target if SHA.fullmatch(target) else '未解析')
+    expected = env['EVENT_SHA']
+    print('- 目标提交：', expected if SHA.fullmatch(expected) else '未解析')
     print('- 重启范围：', env.get('TARGETS') or '见预检')
     if formal and env.get('TARGETS') == 'qintopia-system-services':
         print('- 待核验服务：', '、'.join(SERVICES))
@@ -103,9 +113,10 @@ def summary(request_path):
         return 1
     req = read(request_path)
     print('- 请求：', req['request_id'], '；目标版本：', req['release_sha'])
-    require(req['commit_sha'] == target, 'event target')
+    require(SHA.fullmatch(target) and req['commit_sha'] == target == expected, 'event target')
+    require(req['dry_run'] is (not formal), 'request mode')
     result = read(env['DEPLOY_VERIFIED_RESULT'])
-    require(result['request_id'] == req['request_id'] and req['dry_run'] is not formal, 'request')
+    require(result['request_id'] == req['request_id'], 'request')
     now = datetime.now(timezone.utc)
     start, end = stamp(result['started_at']), stamp(result['finished_at'])
     require(stamp(req['created_at']) - timedelta(seconds=1) <= start <= end <= now + timedelta(seconds=30), 'clock')
@@ -118,9 +129,14 @@ def summary(request_path):
     rollback = result['rollback']
     status = result['status']
     if status in ('failed', 'rolled_back'):
+        runner, = [c for c in result['checks'] if c['name'] == 'deploy-runner']
+        failure = json.loads(runner.get('detail', '{}'))
+        stage = failure.get('failure_stage', 'unknown')
+        if re.fullmatch('[a-z-]+', stage):
+            print('- 失败阶段：', stage)
         if status == 'rolled_back' and rollback['attempted'] is True and rollback['status'] == 'succeeded':
             require(actual == req['verified_base'] and rollback['target'] == str(pointer), 'rollback version')
-            verify_processes(result, actual, restored=True)
+            verify_processes(result, actual, restored=failure.get('promoted_current') is False)
             print('- 部署失败，回滚已核验，旧版九项服务已恢复。检查失败阶段后重新审批。')
         elif rollback['status'] == 'failed':
             print('- 回滚失败，进程状态未知。保留恢复锁，人工核对指针与进程，禁止重放。')

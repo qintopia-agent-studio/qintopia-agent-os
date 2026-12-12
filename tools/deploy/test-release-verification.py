@@ -41,7 +41,7 @@ class Verification(unittest.TestCase):
                         DEPLOY_REQUEST_SIGNING_KEY_ID='production', TENCENT_COS_BUCKET='fixture',
                         TENCENT_COS_REGION='fixture', QINTOPIA_COS_ENV_FILE=str(root / 'missing'),
                         QINTOPIA_RELEASE_ROOT=str(root), QINTOPIA_DEPLOY_RUNNER_STATE_DIR=str(root / 'state'),
-                        FORMAL_DEPLOYMENT='true', SUBMISSION='success', RECEIPT='success', TARGET_SHA=TARGET,
+                        FORMAL_DEPLOYMENT='true', SUBMISSION='success', RECEIPT='success', TARGET_SHA=TARGET, EVENT_SHA=TARGET,
                         GITHUB_STEP_SUMMARY=str(root / 'summary'), GITHUB_EVENT_NAME='release')
 
     def call(self, *args, ok=True, **env):
@@ -128,6 +128,25 @@ for pid, (name, command) in enumerate({SERVICES!r}.items(), 100):
         self.simulate('preview')
         self.assertIn('仅预演通过', self.render())
         self.assertFalse((self.root / 'previous').exists())
+        for mode in ['', 'unknown', 'true']:
+            self.assertIn('禁止重放', self.render(False, FORMAL_DEPLOYMENT=mode))
+        self.assertIn('禁止重放', self.render(False, TARGET_SHA=BASE))
+        self.assertIn('禁止重放', self.render(False, EVENT_SHA=BASE))
+
+    def test_pointer_replacement_during_collection(self):
+        self.simulate('ok')
+        from unittest.mock import patch
+        import release_evidence
+        def sample(name):
+            pid = 100 + list(SERVICES).index(name)
+            if pid == 102 and not getattr(sample, "changed", False):
+                sample.changed = True
+                (self.root / 'replacement').symlink_to(TARGET)
+                (self.root / 'replacement').replace(self.root / 'current')
+            return pid, 1
+        with patch.object(release_evidence, 'unit', side_effect=sample):
+            with self.assertRaisesRegex(ValueError, 'current changed'):
+                release_evidence.collect(self.root, TARGET, 0, self.root / 'proc')
 
     def test_forward_and_untrusted_results(self):
         receipt = self.simulate('ok')
