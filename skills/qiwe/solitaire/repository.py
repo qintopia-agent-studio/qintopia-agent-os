@@ -14,8 +14,9 @@ from pathlib import Path
 from typing import Any, Dict, List
 from zoneinfo import ZoneInfo
 
-from .parser import ActivityRecord, stable_activity_body
+from .parser import ActivityRecord, solitaire_thread_key, stable_activity_body
 from .reminder_policy import ReminderPolicy
+from .time_resolution import activity_time_signature
 
 
 @dataclass
@@ -24,6 +25,7 @@ class ActivityUpsertResult:
     added_participants: List[str] = field(default_factory=list)
     removed_participants: List[str] = field(default_factory=list)
     previous: Dict[str, Any] = field(default_factory=dict)
+    time_changed: bool = False
 
 
 @dataclass
@@ -71,10 +73,26 @@ class ActivityRepository:
             activity.solitaire_created_at = str(previous.get("solitaire_created_at") or activity.solitaire_created_at)
         prior_seen = self._parse_iso_datetime(str(previous.get("last_seen_at") or ""))
         incoming_seen = self._parse_iso_datetime(activity.last_seen_at)
-        if prior_seen and incoming_seen and incoming_seen < prior_seen:
+        body_changed = activity.stable_body_fingerprint != _body_fingerprint(previous)
+        same_thread = bool(activity.solitaire_thread and activity.solitaire_thread == _thread_key(previous))
+        # Arrival order does not break ties. A replay of the original body can
+        # also collide with the retained ID after an edit, even with no author.
+        if previous and ((prior_seen and incoming_seen and incoming_seen < prior_seen)
+                         or (body_changed and (not same_thread or prior_seen == incoming_seen))):
             for key in activity.__dataclass_fields__:
                 if key in previous:
                     setattr(activity, key, previous[key])
+            return ActivityUpsertResult(activity=activity, previous=previous)
+        # Compare after identity merging, time preservation and stale snapshot handling.
+        # Only the transaction that changes the effective start may acknowledge it.
+        time_changed = bool(
+            previous and same_thread and body_changed
+            and activity.time_resolution.get("state") == "resolved"
+            and (activity.start_time != previous.get("start_time")
+                 or (previous.get("time_resolution") or {}).get("state") == "needs_confirmation"
+                 or (bool((previous.get("time_resolution") or {}).get("approximate"))
+                     and not activity.time_resolution.get("approximate")))
+        )
         old_names = set(previous.get("participant_names", [])) if isinstance(previous, dict) else set()
         new_names = set(activity.participant_names)
         if previous.get("start_time") == activity.start_time:
@@ -91,52 +109,55 @@ class ActivityRepository:
             added_participants=sorted(new_names - old_names),
             removed_participants=sorted(old_names - new_names),
             previous=previous if isinstance(previous, dict) else {},
+            time_changed=time_changed,
         )
 
     def _merge_activity_identity(self, activity: ActivityRecord, activities: Dict[str, Any]) -> ActivityRecord:
-        if activity.activity_id in activities:
+        if not activity.source_group_id:
             return activity
-        return self._merge_by_stable_identity(activity, activities) or activity
-
-    def _merge_by_stable_identity(self, activity: ActivityRecord, activities: Dict[str, Any]) -> ActivityRecord | None:
-        group_id = str(activity.source_group_id or "")
-        fingerprint = _compact(getattr(activity, "stable_body_fingerprint", ""))
-        identity = _compact(getattr(activity, "activity_identity", ""))
-        if not group_id or not (fingerprint or identity):
-            return None
         for activity_id, previous in activities.items():
-            if not isinstance(previous, dict):
+            if not isinstance(previous, dict) or previous.get("source_group_id") != activity.source_group_id:
                 continue
-            if str(previous.get("source_group_id") or "") != group_id:
+            prior_thread = _thread_key(previous)
+            same_thread = bool(activity.solitaire_thread and activity.solitaire_thread == prior_thread)
+            if activity.solitaire_thread and prior_thread and not same_thread:
                 continue
-            previous_fingerprint = _compact(str(previous.get("stable_body_fingerprint") or ""))
-            if not previous_fingerprint:
-                previous_fingerprint = _hash_compact(stable_activity_body(str(previous.get("raw_summary") or "")))
-            previous_identity = _compact(str(previous.get("activity_identity") or ""))
-            same_solitaire = _same_solitaire_thread(activity, previous)
-            if not same_solitaire and not _same_planned_occurrence(activity.start_time, str(previous.get("start_time") or "")):
-                continue
-            if same_solitaire:
-                activity.activity_id = str(activity_id)
-                self._preserve_specific_start_time(activity, previous, force=True)
-                return activity
-            if fingerprint and previous_fingerprint and fingerprint == previous_fingerprint:
-                activity.activity_id = str(activity_id)
-                self._preserve_specific_start_time(activity, previous, force=same_solitaire)
-                return activity
-            if identity and previous_identity and identity == previous_identity:
-                activity.activity_id = str(activity_id)
-                self._preserve_specific_start_time(activity, previous, force=same_solitaire)
-                return activity
-        return None
-
-    def _preserve_specific_start_time(self, activity: ActivityRecord, previous: Dict[str, Any], *, force: bool = False) -> None:
-        previous_start = str(previous.get("start_time") or "")
-        same_body = activity.stable_body_fingerprint == previous.get("stable_body_fingerprint")
-        if self._parse_start_time(previous_start) is not None and _has_explicit_time(previous_start) and (same_body and (force or _is_time_only(activity.start_time))) and not _is_time_only(previous_start):
-            activity.start_time = previous_start
-            activity.time_resolution = dict(previous.get("time_resolution") or {})
-            activity.time_normalization_note = str(previous.get("time_normalization_note") or "")
+            fingerprint = _body_fingerprint(previous)
+            same_body = bool(fingerprint and fingerprint == activity.stable_body_fingerprint)
+            preserve_time = same_body
+            if same_thread and not same_body:
+                old = _body(previous)
+                new = stable_activity_body(activity.raw_solitaire_text)
+                old_core, old_times = activity_time_signature(old)
+                new_core, new_times = activity_time_signature(new)
+                if not old_core or old_core != new_core:
+                    # A labelled location edit can retain an otherwise identical agenda.
+                    if not _same_except_location(old, new):
+                        continue
+                preserve_time = old_times == new_times
+            if not same_thread and activity.activity_id != activity_id:
+                # Older snapshots without thread evidence can still accept signups,
+                # never a changed body on the strength of a model-written title.
+                same_anchor = bool(activity.solitaire_created_at
+                                   and activity.solitaire_created_at == previous.get("solitaire_created_at"))
+                if not same_body or not (same_anchor or _same_planned_occurrence(activity.start_time, previous.get("start_time", ""))):
+                    continue
+            activity.activity_id = activity_id
+            if preserve_time:
+                # A reparse of unchanged text cannot move an already grounded start.
+                prior_start = str(previous.get("start_time") or "")
+                resolution = previous.get("time_resolution") or {}
+                if (self._parse_start_time(prior_start) and _has_explicit_time(prior_start)
+                        and resolution.get("state", "resolved") == "resolved"):
+                    activity.start_time = prior_start
+                    activity.time_resolution = dict(resolution)
+                    activity.time_normalization_note = previous.get("time_normalization_note", "")
+                activity.solitaire_thread = activity.solitaire_thread or prior_thread
+            return activity
+        if activity.activity_id in activities:
+            # Identical body/start in two independently created threads.
+            activity.activity_id = "act_" + _hash_compact(activity.activity_id + ":" + activity.solitaire_thread)
+        return activity
 
     @locked
     def get_activity(self, activity_id: str) -> Dict[str, Any]:
@@ -299,6 +320,21 @@ class ActivityRepository:
 
     def _update_reminders(self, activity: ActivityRecord, reminders: Dict[str, Any]) -> List[Dict[str, Any]]:
         jobs = self._build_reminder_jobs(activity)
+        # New job IDs must not bypass uncertain sends. A confirmed delivery
+        # consumes the offset for this solitaire occurrence only; independent
+        # calendar edits retain their own delivery and diary projection.
+        protected = set()
+        for old in reminders.values():
+            if not isinstance(old, dict) or old.get("activity_id") != activity.activity_id:
+                continue
+            if self._reminder_status(old) == "pending_retry":
+                self._terminalize(old, "ambiguous", "legacy_retry_needs_reconciliation")
+            state = self._reminder_status(old)
+            if (state in {"sending", "ambiguous"} or (state == "sent" and activity.solitaire_thread and
+                    _same_planned_occurrence(activity.start_time, old.get("start_time", "")))):
+                protected.add(old.get("reminder_type") or old.get("job_id", "").rsplit(":", 1)[-1])
+        jobs = [job for job in jobs if job["reminder_type"] not in protected
+                or self._reminder_status(reminders.get(job["job_id"], {})) in {"sent", "sending", "ambiguous"}]
         job_ids = {str(job.get("job_id") or "") for job in jobs}
         for existing_id, existing in list(reminders.items()):
             if not isinstance(existing, dict):
@@ -307,7 +343,7 @@ class ActivityRepository:
                 continue
             if existing_id in job_ids or bool(existing.get("sent", False)):
                 continue
-            if self._reminder_status(existing) in {"pending", "pending_retry"}:
+            if self._reminder_status(existing) == "pending":
                 self._terminalize(existing, "cancelled", "activity_changed")
         for job in jobs:
             existing = reminders.get(job["job_id"])
@@ -658,6 +694,8 @@ class ActivityRepository:
             plan = activity.get("reminder_plan") or {}
             ids = plan.get("job_ids") or []
             states = {self._reminder_status(reminders[j]) for j in ids if j in reminders}
+            plan["pending_due_at"] = [reminders[j]["due_at"] for j in ids if j in reminders
+                                      and self._reminder_status(reminders[j]) == "pending"]
             if not states:
                 continue
             if "ambiguous" in states:
@@ -686,13 +724,23 @@ class ActivityRepository:
         if seen and start <= seen:
             return {"state": "not_scheduled", "reason": "activity_started", "due_at": []}
         if not jobs:
+            if self._build_reminder_jobs(activity):
+                # A future offset was suppressed by history, not a missed window.
+                unknown = any(j.get("activity_id") == activity.activity_id and
+                              self._reminder_status(j) in {"ambiguous", "sending"}
+                              for j in reminders.values() if isinstance(j, dict))
+                return {"state": "needs_reconciliation" if unknown else "not_scheduled",
+                        "reason": "send_outcome_unknown" if unknown else "delivery_already_recorded",
+                        "due_at": [], "pending_due_at": []}
             return {"state": "not_scheduled", "reason": "reminder_window_elapsed", "due_at": []}
         states = [self._reminder_status(reminders[j["job_id"]]) for j in jobs]
         if "ambiguous" in states or "sending" in states or "pending_retry" in states:
             return {"state": "needs_reconciliation", "reason": "send_outcome_unknown",
+                    "pending_due_at": [j["due_at"] for j, status in zip(jobs, states) if status == "pending"],
                     "due_at": [j["due_at"] for j in jobs], "job_ids": [j["job_id"] for j in jobs]}
         state = "scheduled" if "pending" in states else "sent" if set(states) == {"sent"} else "not_scheduled"
         return {"state": state, "reason": "scheduled" if state == "scheduled" else "delivery_already_recorded",
+                "pending_due_at": [j["due_at"] for j, status in zip(jobs, states) if status == "pending"],
                 "due_at": [j["due_at"] for j in jobs], "job_ids": [j["job_id"] for j in jobs]}
 
     def _append_jsonl(self, name: str, value: Dict[str, Any]) -> None:
@@ -738,26 +786,24 @@ def _same_planned_occurrence(current: str, previous: str) -> bool:
     return True
 
 
-def _same_solitaire_thread(activity: ActivityRecord, previous: Dict[str, Any]) -> bool:
-    current_ref = activity.source_message_ref if isinstance(activity.source_message_ref, dict) else {}
-    previous_ref = previous.get("source_message_ref") if isinstance(previous.get("source_message_ref"), dict) else {}
-    current_author = _compact(str(current_ref.get("solitaireAuthorId") or ""))
-    previous_author = _compact(str(previous_ref.get("solitaireAuthorId") or ""))
-    if not current_author or not previous_author or current_author != previous_author:
-        return False
-    current_created = _compact(getattr(activity, "solitaire_created_at", ""))
-    previous_created = _compact(str(previous.get("solitaire_created_at") or ""))
-    if not current_created or not previous_created or current_created != previous_created:
-        return False
-    current_fingerprint = _compact(getattr(activity, "stable_body_fingerprint", ""))
-    previous_fingerprint = _compact(str(previous.get("stable_body_fingerprint") or ""))
-    if not previous_fingerprint:
-        previous_fingerprint = _hash_compact(stable_activity_body(str(previous.get("raw_summary") or "")))
-    if current_fingerprint and previous_fingerprint and current_fingerprint == previous_fingerprint:
-        return True
-    current_identity = _compact(getattr(activity, "activity_identity", ""))
-    previous_identity = _compact(str(previous.get("activity_identity") or ""))
-    return bool(current_identity and previous_identity and current_identity == previous_identity)
+def _body(previous):
+    ref = previous.get("source_message_ref") or {}
+    return stable_activity_body(previous.get("raw_solitaire_text") or (ref.get("msgData") or {}).get("title")
+                                or previous.get("raw_summary") or "")
+
+
+def _body_fingerprint(previous):
+    return _hash_compact(_body(previous)) or previous.get("stable_body_fingerprint")
+
+
+def _same_except_location(old, new):
+    def without_place(body):
+        return _compact(re.sub(r"(?:地点|地址|场地)\s*[:：]?[^，,；;。\n]+|[东南西北]门", "", body))
+    return bool(without_place(old)) and without_place(old) == without_place(new)
+
+
+def _thread_key(previous: Dict[str, Any]) -> str:
+    return previous.get("solitaire_thread") or solitaire_thread_key(previous.get("source_message_ref"))
 
 
 def _planned_occurrence_key(value: str) -> str:

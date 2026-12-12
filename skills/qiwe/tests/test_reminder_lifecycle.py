@@ -477,7 +477,8 @@ class ReminderLifecycleTests(unittest.TestCase):
         self.service.upsert_activity(first)
         self.assertEqual(self.repo.get_activity(first.activity_id)["reminder_plan"]["state"], "needs_confirmation")
         self.assertFalse(self.ledger())
-        second = activity()
+        second = activity(timestamp=ANCHOR + timedelta(seconds=1))
+        second.source_message_id = "clarification"
         self.service.upsert_activity(second)
         self.assertEqual(first.activity_id, second.activity_id)
         self.assertEqual(second.reminder_plan["state"], "scheduled")
@@ -486,7 +487,8 @@ class ReminderLifecycleTests(unittest.TestCase):
         first = activity()
         self.service.upsert_activity(first)
         old_id = next(iter(self.ledger()))
-        edited = activity("今天晚上八点")
+        edited = activity("今天晚上八点", ANCHOR + timedelta(seconds=1))
+        edited.source_message_id = "reschedule"
         self.service.upsert_activity(edited)
         self.service.upsert_activity(copy.deepcopy(edited))
         jobs = self.ledger()
@@ -505,7 +507,8 @@ class ReminderLifecycleTests(unittest.TestCase):
     def test_ambiguous_edit_cancels_prior_plan_instead_of_reusing_old_time(self):
         item = activity()
         self.service.upsert_activity(item)
-        edited = activity("七点")
+        edited = activity("七点", ANCHOR + timedelta(seconds=1))
+        edited.source_message_id = "ambiguous-edit"
         self.service.upsert_activity(edited)
         self.assertEqual(edited.reminder_plan["state"], "needs_confirmation")
         self.assertFalse(self.repo.due_reminders(DUE))

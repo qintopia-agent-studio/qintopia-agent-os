@@ -766,6 +766,20 @@ Paths below are repository-relative; Sidecar subsections use `runtime/sidecar/`.
 
 二花按接龙正文顺序选第一个明确的集合或活动开始时刻，不按数字大小排序。人数范围、时长、报名截止和发布另一份接龙的时间不是活动开始。例如，明天先集合、下午另有游戏的总接龙，只按集合时间登记和提醒。首次发起日期用于解释“明天”，续报不顺延。
 
+一次解析同时提取首场时间证据和可选群回复正文。正文不进日记本，不得包含名单、执行承诺或无依据时间；正文异常改用短句，解析失败不回复。“今晚读书会，8 点左右开始”在原文能唯一核实时按约 20:00 登记并提醒，默认提前 30 分钟。只有“今晚”、多个候选或只有后续环节的时间都不排期。仅本群有实发权限且确有待发计划时，回复才说明配置时区的提醒时间。
+
+首报沿用 `QIWE_PASSIVE_ACK_ENABLED`
+和原有群权限。在此基础上，`QIWE_PASSIVE_TIME_CHANGE_ACK_ALLOWED_GROUPS`（逗号分隔群 ID，默认空）单独控制时间补充或变更确认；清空即关闭，不影响改期，不为其他群授权。只在同群同发起人、同首次发起时间的同一接龙里更新待发计划；续报、重复、旧快照及模型改写不另回。已发送、发送中或回执不明的任务不重放。
+
+本地验收：在本目录运行以下测试。
+
+```bash
+python3.12 -m unittest discover -s tests -p 'test_solitaire_reply_reminders.py'
+python3.12 -m unittest discover -s tests -p 'test_first_activity_diary.py'
+```
+
+用模拟群依次关闭、仅对本群开启、再关闭变更确认；检查只有开启时回复变更。将约 20:00 改为 20:15，核对日记本仍为一行，19:30 不发、19:45 只发一次。
+
 活动日记本与提醒分开验收：在已授权日记本同步的群，首次登记新增活动，后续报名更新同一行；即使提醒窗口已过仍要记录活动，不补发过期提醒。群内回复和内部台账都不能代替飞书日记本写入回执。
 
 The solitaire parser extracts time evidence; deterministic code resolves it against the

@@ -41,6 +41,7 @@ ACTIVITY_SCHEMA: Dict[str, Any] = {
                        "required": ["date_text", "time_text"]},
         "participant_names": {"type": "array", "items": {"type": "string"}},
         "promo_text": {"type": "string"},
+        "reply_body": {"type": "string"},
     },
     "required": ["is_activity", "activity_subject", "activity_type", "activity_detail", "start_time", "participant_names", "promo_text"],
 }
@@ -124,7 +125,7 @@ def _instructions() -> str:
         "\"start_time\": string, "
         "\"time_facts\": {\"date_text\": string, \"time_text\": string, \"clock_24h\": string}, "
         "\"participant_names\": string[], "
-        "\"promo_text\": string"
+        "\"promo_text\": string, \"reply_body\": string"
         "}\n"
         "规则：\n"
         "1. 如果不是活动接龙，is_activity=false，其它字段给空字符串或空数组。\n"
@@ -143,6 +144,7 @@ def _instructions() -> str:
         "start_time=‘10点集合’，date_text=‘明天’，time_text=‘10点’，clock_24h=‘10:00’。"
         "‘明早八点’是次日08:00。若日期、时段或场次仍有歧义（如‘七点或八点再定’），"
         "保留歧义原文证据、clock_24h 填空串，不猜测。完全没有活动时间证据时各时间字段均留空。\n"
+        "保留‘约、左右’的原文；只有后续环节有时刻时，首场只填已知日期，time_text 和 clock_24h 留空。\n"
         "7. participant_names 按接龙编号提取参与人。代报名要展开为占位名，"
         "例如“大羽带三个人”输出“大羽、大羽代报名1、大羽代报名2、大羽代报名3”；"
         "“阿城 2”表示阿城共 2 人，输出“阿城、阿城代报名1”。\n"
@@ -150,7 +152,10 @@ def _instructions() -> str:
         "9. activity_location 是首个实际活动或集合的地点，与所选场次一致。即使没有明确时刻，也取首场地点。"
         "从活动正文逐字摘录连续地点片段，不改写，不从报名名单、报名处或后续环节借用地点。"
         "例如‘9点在北门集合，下午去南馆观影’，只取‘北门’。原文有楼层和具体场地时保留完整片段。"
-        "首场地点待定、只有备选地点、未给出地点或归属不明确时填空字符串，不因为后面有明确地点就补上。"
+        "首场地点待定、只有备选地点、未给出地点或归属不明确时填空字符串，不因为后面有明确地点就补上。\n"
+        "10. 可选 reply_body 是二花发给群友的一句自然短回复，简述活动，区分先后环节。"
+        "用原文活动短语串联，不带名单、报名人数、提醒、承诺或执行结果，首场钟点由程序补充。"
+        "如‘今晚先吃火锅，再玩狼人杀，狼人杀约晚八点。’不确定就留空。"
     )
 
 
@@ -172,6 +177,7 @@ def _activity_from_fields(event: Any, title: str, fields: Dict[str, Any]) -> Opt
         activity_location=fields.get("activity_location", ""),
         start_time=_text(fields.get("start_time")),
         time_facts=fields.get("time_facts", {}),
+        reply_body=fields.get("reply_body", ""),
         participant_names=participants,
         promo_text=_text(fields.get("promo_text")),
     )
