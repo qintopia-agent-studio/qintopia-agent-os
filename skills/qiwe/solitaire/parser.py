@@ -126,7 +126,7 @@ def _grounded_location(title: str, candidate: str) -> str:
 _PRIVATE_OR_ACTION = re.compile(
     r"[\r\n@＠]|名单|参与人|报名|提醒|通知|闹钟|已安排|已记|记录|登记|写入|录入|同步|成功|飞书|日记本|日历|发送|定时|完成|承诺|\d+\s*人"
 )
-_CONNECTORS = re.compile(r"二花看到|大家|小伙伴们|一起来?|欢迎|来啦|先吃|再玩|然后|接着|先|再|吧|啦|哦|呀|呢|[，。,！!～、；：:「」\s]")
+_CONNECTORS = re.compile(r"二花看到|大家|小伙伴们|一起来?|欢迎|来啦|吧|啦|哦|呀|呢|[，。,！!～、；：:「」\s]")
 
 
 def safe_reply_fragment(value: str, activity: ActivityRecord, *, grounded: bool = True) -> str:

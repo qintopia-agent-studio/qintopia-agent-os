@@ -257,6 +257,9 @@ class ReplyReminderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.reminder_plan['state'], 'needs_confirmation')
         for i, (source, reply) in enumerate([
             ('今晚读书会，20组，15分钟', '20:15'),
+            ('今晚先吃火锅，狼人杀', '先狼人杀，再火锅'),
+            ('今晚火锅或狼人杀', '先火锅，再狼人杀'),
+            ('今晚火锅或狼人杀', '先吃火锅，然后再玩狼人杀'),
             ('今晚先吃火锅，狼人杀约晚八点', '先玩狼人杀，再吃火锅'),
             ('今晚先吃火锅，狼人杀约晚八点', '狼人杀，火锅'),
             ('今晚先吃火锅，狼人杀约晚八点', '火锅晚八点'),
@@ -282,6 +285,55 @@ class ReplyReminderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(edited.reminder_plan['pending_due_at'], [(DUE + timedelta(minutes=30)).isoformat()])
         self.assertFalse(self.service.due_reminders(DUE + timedelta(minutes=15)))
         self.assertEqual((await self.adapter._reminder_worker.run_once(DUE + timedelta(minutes=30))).sent, 1)
+
+    async def test_mixed_plan_only_announces_confirmed_pending_offsets(self):
+        repo = self.service.repository
+        repo.reminder_policy.default = ['30m', '15m']
+        first = await self.snapshot()
+        job, = self.service.due_reminders(DUE)
+        self.assertTrue(repo.mark_reminder_sending(job.job_id, now=DUE))
+        for state in ('sending', 'needs_reconciliation'):
+            plan = repo.get_activity(first.activity_id)['reminder_plan']
+            self.assertEqual(plan['state'], state)
+            result = SimpleNamespace(reminder_plan=plan, start_time=first.start_time)
+            text = self.adapter._passive_ack_text(result, group_id=GROUP)
+            self.assertIn('19:45', text)
+            self.assertNotIn('19:30', text)
+            self.assertNotIn('已安排', self.adapter._passive_ack_text(result, group_id=OTHER))
+            plan.pop('pending_due_at')
+            self.assertNotIn('已安排', self.adapter._passive_ack_text(result, group_id=GROUP))
+            if state == 'sending':
+                repo.mark_reminder_failed(job.job_id, {'success': False})
+
+    async def test_split_ledger_protects_history_without_combining_distinct_agendas(self):
+        repo = self.service.repository
+        for status in ('sending', 'ambiguous', 'sent', 'pending'):
+            with self.subTest(status=status):
+                first = await self.snapshot(author=status)
+                job_id, = first.reminder_plan['job_ids']
+                if status != 'pending':
+                    self.assertTrue(repo.mark_reminder_sending(job_id, now=DUE))
+                    if status == 'sent':
+                        repo.mark_reminder_sent(job_id, {'success': True, 'dry_run': False})
+                    elif status == 'ambiguous':
+                        repo.mark_reminder_failed(job_id, {'success': False})
+                # An earlier version stored the same thread under two IDs.
+                rows = repo._load_json('activities.json', default={})
+                current = '0-current-' + status
+                row = dict(rows[first.activity_id], activity_id=current, reminder_plan={})
+                rows[first.activity_id].pop('solitaire_thread')
+                rows[first.activity_id]['source_message_ref'] = self.event(author=status).raw_event_ref
+                repo._save_json('activities.json', {current: row, **rows})
+                edited = await self.snapshot(EDITED, clock='20:15', minute=691, author=status)
+                pending = edited.reminder_plan.get('pending_due_at', [])
+                self.assertEqual(len(pending), int(status == 'pending'))
+                if status in ('sending', 'ambiguous'):
+                    self.assertEqual(edited.reminder_plan['state'], 'needs_reconciliation')
+                old = repo._load_json('reminders.json', default={})[job_id]
+                self.assertEqual(repo._reminder_status(old), 'cancelled' if status == 'pending' else status)
+                other = await self.snapshot(EDITED, body=f'今晚绘画班，{EDITED}开始',
+                                            clock='20:15', minute=692, author=status)
+                self.assertTrue(other.reminder_plan['pending_due_at'])
 
     async def test_1931_edit_cannot_bypass_delivery_history(self):
         repo = self.service.repository
@@ -320,6 +372,7 @@ class ReplyReminderTests(unittest.IsolatedAsyncioTestCase):
             ('明天约晚上八点', '明天', '八点', '20:00', '2026-09-18 20:00'),
             ('明天晚上约八点', '明天', '八点', '20:00', '2026-09-18 20:00'),
             ('今天发布，明晚八点左右', '明晚', '八点', '20:00', '2026-09-18 20:00'),
+            ('今晚发布，明晚约八点', '明晚', '八点', '20:00', '2026-09-18 20:00'),
             ('今晚读书会，明晚约八点', '今晚', '八点', '20:00', ''),
             ('今晚读书会，上午约八点', '今晚', '八点', '20:00', ''),
             ('明天早晨20点左右', '明天', '早晨20点', '20:00', ''),

@@ -3089,7 +3089,9 @@ class QiWeAdapter(BasePlatformAdapter):
             lines.append(time_note)
         if bool(getattr(result, "immediate_reminder", False)):
             lines.append("离开始时间已经不到 30 分钟啦，二花这里先轻轻提醒一下：要参加的朋友可以准备出发或收拾一下。")
-        elif (plan.get("state") == "scheduled" and self.qiwe.activity_reminder_enabled
+        elif ((plan.get("state") == "scheduled" or
+               (plan.get("state") in {"sending", "needs_reconciliation"} and plan.get("pending_due_at")))
+              and self.qiwe.activity_reminder_enabled
               and not self.qiwe.activity_reminder_dry_run and getattr(self.qiwe, "send_enabled", True)
               and (not self.qiwe.activity_reminder_allowed_groups or group_id in self.qiwe.activity_reminder_allowed_groups)):
             due = plan.get("pending_due_at", plan.get("due_at", []))

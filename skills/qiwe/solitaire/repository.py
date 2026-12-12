@@ -100,8 +100,9 @@ class ActivityRepository:
         else:
             activity.reminder_eligible_since = activity.last_seen_at or activity.first_seen_at
         reminders = self._load_json("reminders.json", default={})
-        jobs = self._update_reminders(activity, reminders)
-        activity.reminder_plan = self._plan(activity, jobs, reminders)
+        history = self._reminder_history(activity, activities, reminders)
+        jobs = self._update_reminders(activity, reminders, history)
+        activity.reminder_plan = self._plan(activity, jobs, reminders, history)
         activities[activity.activity_id] = activity.to_internal_fields()
         self._commit_activity_reminders(activities, reminders)
         return ActivityUpsertResult(
@@ -318,15 +319,39 @@ class ActivityRepository:
         self.upsert_activity(activity)
         return self._build_reminder_jobs(activity)
 
-    def _update_reminders(self, activity: ActivityRecord, reminders: Dict[str, Any]) -> List[Dict[str, Any]]:
+    @staticmethod
+    def _reminder_history(activity, activities, reminders):
+        """Include split ledger rows only with positive thread, agenda and day evidence."""
+        aliases = set()
+        day = _planned_occurrence_key(activity.start_time)
+        if activity.solitaire_thread and activity.source_group_id and day:
+            body = stable_activity_body(activity.raw_solitaire_text)
+            core, _ = activity_time_signature(body)
+            for key, row in activities.items():
+                if (key == activity.activity_id or not isinstance(row, dict)
+                        or row.get("source_group_id") != activity.source_group_id
+                        or _thread_key(row) != activity.solitaire_thread):
+                    continue
+                old_body = _body(row)
+                if (core and core == activity_time_signature(old_body)[0]) or _same_except_location(old_body, body):
+                    aliases.add(key)
+        history = {}
+        for key, job in reminders.items():
+            if not isinstance(job, dict):
+                continue
+            if job.get("activity_id") == activity.activity_id or (
+                    job.get("activity_id") in aliases and job.get("group_id") == activity.source_group_id
+                    and _planned_occurrence_key(job.get("start_time")) == day):
+                history[key] = job
+        return history
+
+    def _update_reminders(self, activity: ActivityRecord, reminders: Dict[str, Any], history) -> List[Dict[str, Any]]:
         jobs = self._build_reminder_jobs(activity)
         # New job IDs must not bypass uncertain sends. A confirmed delivery
         # consumes the offset for this solitaire occurrence only; independent
         # calendar edits retain their own delivery and diary projection.
         protected = set()
-        for old in reminders.values():
-            if not isinstance(old, dict) or old.get("activity_id") != activity.activity_id:
-                continue
+        for old in history.values():
             if self._reminder_status(old) == "pending_retry":
                 self._terminalize(old, "ambiguous", "legacy_retry_needs_reconciliation")
             state = self._reminder_status(old)
@@ -336,11 +361,7 @@ class ActivityRepository:
         jobs = [job for job in jobs if job["reminder_type"] not in protected
                 or self._reminder_status(reminders.get(job["job_id"], {})) in {"sent", "sending", "ambiguous"}]
         job_ids = {str(job.get("job_id") or "") for job in jobs}
-        for existing_id, existing in list(reminders.items()):
-            if not isinstance(existing, dict):
-                continue
-            if str(existing.get("activity_id") or "") != activity.activity_id:
-                continue
+        for existing_id, existing in history.items():
             if existing_id in job_ids or bool(existing.get("sent", False)):
                 continue
             if self._reminder_status(existing) == "pending":
@@ -711,7 +732,7 @@ class ActivityRepository:
             activity["reminder_plan"] = plan
         self._commit_activity_reminders(activities, reminders)
 
-    def _plan(self, activity, jobs, reminders):
+    def _plan(self, activity, jobs, reminders, history):
         resolution = activity.time_resolution
         if activity.status != "active":
             return {"state": "not_scheduled", "reason": "activity_inactive", "due_at": []}
@@ -726,9 +747,8 @@ class ActivityRepository:
         if not jobs:
             if self._build_reminder_jobs(activity):
                 # A future offset was suppressed by history, not a missed window.
-                unknown = any(j.get("activity_id") == activity.activity_id and
-                              self._reminder_status(j) in {"ambiguous", "sending"}
-                              for j in reminders.values() if isinstance(j, dict))
+                unknown = any(self._reminder_status(j) in {"ambiguous", "sending"}
+                              for j in history.values())
                 return {"state": "needs_reconciliation" if unknown else "not_scheduled",
                         "reason": "send_outcome_unknown" if unknown else "delivery_already_recorded",
                         "due_at": [], "pending_due_at": []}
