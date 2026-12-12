@@ -364,6 +364,24 @@ class ReplyReminderTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(edited.reminder_plan['due_at']), count)
             self.assertEqual((await self.adapter._reminder_worker.run_once(DUE + timedelta(minutes=16))).sent, count)
 
+    async def test_publication_date_is_not_an_activity_date_in_full_quotes(self):
+        for source, date, expected in [
+            ('今晚发布，明晚约八点', '明晚', '2026-09-18 20:00'),
+            ('今晚发布，明晚约八点', '', '2026-09-18 20:00'),
+            ('今晚发布，明晚约八点', '今晚', ''),
+            ('今晚发布，晚上约八点', '今晚', ''),
+            ('今晚发布，明晚或后天晚上约八点', '明晚', ''),
+            ('今晚或明晚约八点', '明晚', ''),
+            ('今晚读书会，明晚约八点', '明晚', ''),
+        ]:
+            for clock in ('', '20:00'):
+                with self.subTest(source=source, date=date, clock=clock):
+                    result = resolve_time(source, anchor=CREATED, timezone='Asia/Shanghai', source=source,
+                                          facts={'date_text': date, 'time_text': '八点', 'clock_24h': clock})
+                    self.assertEqual(result.expression, source)
+                    self.assertEqual(result.start_time, expected)
+                    self.assertEqual(result.approximate, bool(expected))
+
     async def test_clock_role_alternatives_and_dayparts_with_both_model_outputs(self):
         cases = [
             ('今晚，先报名，八点左右开始', '今晚', '八点', '20:00', '2026-09-17 20:00'),

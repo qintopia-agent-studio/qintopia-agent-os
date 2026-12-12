@@ -123,6 +123,7 @@ def _selection_issue(source, expression, date_part, creation_day, approximate=Fa
 
 
 _DAYPART = re.compile(r"凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|今晚|明晚|明早|明晨|晚(?!饭|餐)")
+_PUBLICATION = re.compile(r"(?:^|(?<=[，,。；;\n]))\s*(?:" + _RELATIVE.pattern + r"|" + _DATE.pattern + r")\s*发布\s*[，,。；;\n]\s*")
 _TIME_MODIFIER = re.compile(r"大约|约|大概|差不多|左右|前后|上下|多|待定|待确认|二选一")
 
 
@@ -145,7 +146,7 @@ def _clock_context(source, expression):
         return False, "", ""
     offset = source.index(expression)
     start = offset + match.start() + len(match.group(1) or "")
-    left = source[:start].rsplit("发布", 1)[-1]
+    left = _PUBLICATION.sub(" ", source[:start])
     right = source[offset + match.end():]
     before = re.sub(r"(?:" + _DAYPART.pattern + r")\s*$", "", left)
     approximate = bool(_APPROX_BEFORE.search(before) or _APPROX_BEFORE.search(left) or _APPROX_AFTER.match(right))
@@ -221,7 +222,19 @@ def resolve_time(expression, *, anchor: datetime | None, timezone: str,
                 return pending("invalid_clock", date_text=date_part, time_text=time_part)
             if not time_part or time_part not in expression:
                 return pending("missing_clock_evidence", date_text=date_part, time_text=time_part)
-        text = " ".join(v for v in [date_part if date_part not in expression else "", expression,
+        # Keep the original quote for grounding and audit. A standalone publication
+        # clause is not evidence for either the activity date or its daypart.
+        activity_quote = expression
+        if selected_clock is not None and _PUBLICATION.search(source):
+            activity_source = _PUBLICATION.sub(" ", source)
+            if date_part and date_part not in activity_source:
+                return pending("conflicting_time_evidence", date_text=date_part, time_text=time_part)
+            activity_quote = _PUBLICATION.sub(" ", expression)
+            if activity_quote != expression and not date_part and not (
+                _RELATIVE.search(activity_quote) or _DATE.search(_clock_notation(activity_quote))
+            ):
+                return pending("missing_date_evidence")
+        text = " ".join(v for v in [date_part if date_part not in activity_quote else "", activity_quote,
                                    time_part if time_part not in expression else ""] if v)
     if issue:
         return pending(issue)
