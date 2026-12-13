@@ -184,7 +184,7 @@ def prop(unit, key):
 
 
 def isolated():
-    require(GUARD.read_text() == CONDITION and not GUARD.is_symlink() and
+    require(not GUARD.is_symlink() and GUARD.is_file() and GUARD.read_text() == CONDITION and
             (WINDOW / 'paused').is_file() and not os.path.lexists(WINDOW / 'closed'), 'guard')
     require(str(GUARD) in prop(SERVICE, 'DropInPaths').split() and
             prop(SERVICE, 'NeedDaemonReload') == 'no' and
@@ -212,6 +212,9 @@ def authorize(mode, rid):
     require(not os.path.lexists(WINDOW / 'closed'), 'closed window')
     since = stamp(json.loads((WINDOW / 'opened').read_bytes())['time'])
     require(0 <= (datetime.now(timezone.utc) - since).total_seconds() < 3600, 'stale window')
+    armed = json.loads((WINDOW / 'armed').read_bytes())
+    require(armed['target'] == TARGET and stamp(armed['time']) >= since, 'invalid dispatch intent')
+    since = stamp(armed['time'])
     raw = (STATE / 'requests/pending' / (rid + '.json')).read_bytes()
     request = check_request(json.loads(raw), rid, mode == 'preview', since)
     isolated()
@@ -329,7 +332,20 @@ def accept(mode):
     return proof
 
 
-def finish():
+def before_dispatch():
+    from release_evidence import collect
+    require(not any(os.path.lexists(WINDOW / key) for key in
+                    ('armed', 'preview', 'preview.ok', 'formal', 'formal.ok')),
+            'dispatch may have started')
+    require(not os.path.lexists(ROOT / TARGET) and not os.path.lexists(STATE / 'recovery/hold'),
+            'unexpected candidate or hold')
+    lineage(CURRENT, PREVIOUS)
+    opened = json.loads((WINDOW / 'opened').read_bytes())
+    require(json.loads(json.dumps(collect(ROOT, CURRENT, 0))) == opened['baseline'], 'baseline drift')
+    return opened['time']
+
+
+def finish(abort=False):
     closed = WINDOW / 'closed'
     resuming = os.path.lexists(closed)
     if not resuming:
@@ -338,9 +354,12 @@ def finish():
         require(prop(SERVICE, 'ActiveState') == 'inactive' and
                 prop(TIMER, 'ActiveState') in ('inactive', 'failed'), 'poller not stopped')
     require(prop(TIMER, 'UnitFileState') == 'enabled', 'timer configuration drift')
-    proof = reconcile('formal')
-    accepted = json.loads((WINDOW / 'formal.ok').read_bytes())
-    require(all(accepted[k] == v for k, v in proof.items()), 'formal drift')
+    if abort:
+        proof = dict(status='not_dispatched', opened=before_dispatch(), actual=CURRENT)
+    else:
+        proof = reconcile('formal')
+        accepted = json.loads((WINDOW / 'formal.ok').read_bytes())
+        require(all(accepted[k] == v for k, v in proof.items()), 'formal drift')
     if resuming:
         require(json.loads(closed.read_bytes()) == proof and not os.path.lexists(WINDOW / 'resumed'),
                 'closure drift or already resumed')
@@ -370,8 +389,14 @@ def lifecycle(action):
         require(prop(CONSUMER, 'ActiveState') in ('inactive', 'failed'), 'consumer active')
         if action == 'prepare':
             prepare()
-        elif action == 'finish':
-            finish()
+        elif action == 'arm-preview':
+            isolated()
+            opened = stamp(before_dispatch())
+            now = datetime.now(timezone.utc)
+            require(0 <= (now - opened).total_seconds() < 3600, 'stale window')
+            record_once(WINDOW / 'armed', dict(time=now.isoformat(), target=TARGET))
+        elif action in ('finish', 'abort-before-dispatch'):
+            finish(abort=action == 'abort-before-dispatch')
         elif action in ('accept-preview', 'accept-formal'):
             print(json.dumps(accept(action.split('-')[1])))
         else:
@@ -380,7 +405,7 @@ def lifecycle(action):
 
 if __name__ == '__main__':
     import sys
-    if len(sys.argv) == 2 and sys.argv[1] in ('prepare', 'accept-preview', 'accept-formal', 'finish'):
+    if len(sys.argv) == 2 and sys.argv[1] in ('prepare', 'arm-preview', 'abort-before-dispatch', 'accept-preview', 'accept-formal', 'finish'):
         lifecycle(sys.argv[1])
     elif len(sys.argv) == 4 and sys.argv[1] == 'authorize':
         authorize(*sys.argv[2:])

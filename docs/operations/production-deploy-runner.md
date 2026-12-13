@@ -395,7 +395,10 @@ Deployment。若环境新增依赖 Deployment 的自定义保护规则，暂停�
    `/var/lib/qintopia-agent-os-deploy/bootstrap-v2/build.zip`，父目录权限 0700。签名变量只由服务器现有环境注入，不打印或外传。
 2. 在工具包的 `deploy/runner` 下以 root 运行
    `python3 -B bootstrap_v2.py prepare`，确认旧服务受条件保护、计时器停止。维护窗口限一小时，超时不自动解除隔离。
-3. 手动触发生产工作流预演，四个 SHA 均为目标，范围
+3. 触发前先执行
+   `python3 -B bootstrap_v2.py arm-preview`，成功后才可手动触发一次生产工作流预演。若准备完成但尚未执行该命令，冻结其他入口并再次确认 GitHub 没有在途运行、远端最新请求仍为已结案的原请求后，可用
+   `python3 -B bootstrap_v2.py abort-before-dispatch`
+   退出并恢复轮询。一旦写入发起意图，即使未收到 GitHub 确认也禁止提前退出或重发。四个 SHA 均为目标，范围
    `sidecar-runtime,deploy-bundle,hermes-plugins`，重启组
    `qintopia-system-services`。核对工作流生成的新请求 ID 后，用
    `systemd-run --wait --collect --unit=qintopia-agent-os-bootstrap-v2.service`
