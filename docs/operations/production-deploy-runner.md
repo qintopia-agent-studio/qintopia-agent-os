@@ -384,7 +384,36 @@ Deployment。若环境新增依赖 Deployment 的自定义保护规则，暂停�
 - 受审入口就绪并获准后，记录执行的 Runner 摘要，使用新签名请求独立预演，确认原指针不变。正式切换后核对签名回执、九项进程、回退指针和自然轮询。结果未知时先按原请求核查，不能重发或解除隔离。
 
 参见
-[v0.3.25 预检记录](../reports/2026-12-13-v0325-runner-preflight.md)。本节是前置检查，不是可执行的接管入口或自动部署授权。
+[v0.3.25 预检记录](../reports/2026-12-13-v0325-runner-preflight.md)。接管仅针对报告中的三代提交，不构成自动部署授权。
+
+接管准备：使用受审提交中的 `deploy/runner/bootstrap_v2.py`
+验证原始构建 ZIP，在独立空目录装配两份运行时和部署包。不得从 ZIP 直接解压覆盖服务器目录。核对 Runner 摘要，确认原有回退材料与九项进程均正常。装配不等于领取请求，也不改变生产指针。
+
+#### 一次性维护窗口
+
+1. 冻结其他部署入口，重查预检报告中的三代身份、回退包、时钟、磁盘、队列、远端最新请求已结案及两个仓库环境开关。只使用已合并提交导出的完整受审工具包，在独立只读目录验证摘要；禁止覆盖现有发布。将原始构建保存到 root 独占的
+   `/var/lib/qintopia-agent-os-deploy/bootstrap-v2/build.zip`，父目录权限 0700。签名变量只由服务器现有环境注入，不打印或外传。
+2. 在工具包的 `deploy/runner` 下以 root 运行
+   `python3 -B bootstrap_v2.py prepare`，确认旧服务受条件保护、计时器停止。维护窗口限一小时，超时不自动解除隔离。
+3. 手动触发生产工作流预演，四个 SHA 均为目标，范围
+   `sidecar-runtime,deploy-bundle,hermes-plugins`，重启组
+   `qintopia-system-services`。核对工作流生成的新请求 ID 后，用
+   `systemd-run --wait --collect --unit=qintopia-agent-os-bootstrap-v2.service`
+   启动受审工具包中绝对路径的
+   `poll-deploy-requests.sh --bootstrap-v2 preview RID`。核对 GitHub 摘要、回执与服务退出状态，再执行
+   `python3 -B bootstrap_v2.py accept-preview`。预演目录单独保留，不能作为正式清单。
+4. 仅在预演验收后创建新的正式请求，核对 v2 基线，使用相同临时单元和
+   `--bootstrap-v2 formal RID`。核对结果后执行
+   `python3 -B bootstrap_v2.py accept-formal`。若为
+   `rolled_back`，须核实原两代指针、原九项服务和回退回执，记录失败，不得按部署成功交付。
+5. 核对远端指针未变化且没有新请求，再执行
+   `python3 -B bootstrap_v2.py finish`。观察下一次自然轮询的调用时间、退出状态、无重复领取及九项进程身份。仅当已写入
+   `closed`、未写入 `resumed` 且确认轮询未启动时，可再次执行 `finish`
+   恢复计时器；不重做部署。
+
+发生启动失败、断联、未完成领取、回退失败或证据不一致时，保留现场，核查原 ID 的本地与远端结果、临时单元日志及恢复锁。`python3 -B bootstrap_v2.py reconcile preview`
+或 `reconcile formal`
+只核对已归档证据。不得重发、手动切换链接、删除领取记录或强启旧轮询。无可验证结案记录时停止并单独评审恢复操作。
 
 ## Target Flow
 
