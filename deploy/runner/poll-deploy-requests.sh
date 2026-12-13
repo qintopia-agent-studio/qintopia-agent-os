@@ -16,6 +16,14 @@ idempotency state.
 USAGE
 }
 
+if [[ $# -gt 0 && "$1" != --bootstrap-v2 && "$1" != -h && "$1" != --help ]]; then exit 2; fi
+if [[ "${1:-}" == --bootstrap-v2 ]]; then
+  [[ $# == 3 && "$2" =~ ^(preview|formal)$ && -n "${INVOCATION_ID:-}" &&
+    "$STATE_DIR" == /var/lib/qintopia-agent-os-deploy && "$ENV_FILE" == /etc/qintopia/cos-artifacts.env ]] || exit 75
+  export QINTOPIA_BOOTSTRAP_UNIT=qintopia-agent-os-bootstrap-v2.service
+else
+  unset QINTOPIA_BOOTSTRAP_UNIT
+fi
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   usage
   exit 0
@@ -208,8 +216,15 @@ fi
 remaining_identity="${pointer_identity#*$'\t'}"
 request_key="${remaining_identity%%$'\t'*}"
 result_key="${remaining_identity#*$'\t'}"
+if [[ "${1:-}" == --bootstrap-v2 ]]; then
+  [[ $# == 3 && "$request_id" == "$3" && -z "$expected_request_id" ]] || exit 75
+  RUNNER=/home/ubuntu/qintopia-agent-os-releases/1cb7278c6cc100a39ceb47bbd359b7dfeec1a1a2/deploy/runner/qintopia-agent-os-deploy-runner
+fi
 request_name="${request_id}.json"
 request_file="${STATE_DIR}/requests/pending/${request_name}"
+if [[ "${1:-}" == --bootstrap-v2 ]]; then
+  [[ ! -e "$request_file" && ! -L "$request_file" ]] || exit 75
+fi
 remote_result_probe="${tmp_dir}/${request_id}-existing-result.json"
 remote_result_error="${tmp_dir}/${request_id}-result-cp.err"
 set +e
@@ -276,6 +291,13 @@ if [[ -n "$expected_request_id" && "$request_id" != "$expected_request_id" ]]; t
   exit 75
 fi
 result_file="${STATE_DIR}/results/${request_id}.json"
+if [[ "${1:-}" == --bootstrap-v2 ]]; then
+  [[ -n "$parsed_identity" && ! -e "$result_file" && "$STATE_DIR" == /var/lib/qintopia-agent-os-deploy ]] || exit 75
+  exec 7>"${STATE_DIR}/deploy.lock"
+  flock -n 7 || exit 75
+  python3 -B "$(dirname "$0")/bootstrap_v2.py" authorize "$2" "$3"
+  export QINTOPIA_FIXED_TAKEOVER_LOCK=1
+fi
 
 python3 - "$request_file" "$pointer_file" "${STATE_DIR}/requests/claimed/${request_name}" \
     "$RUNNER" "${QINTOPIA_EXPECTED_DEPLOY_REQUEST_ID:-}" \
@@ -312,7 +334,7 @@ if parsed:
     with runner.open("rb") as fh:
         execution_sha256 = hashlib.sha256(fh.read()).hexdigest()
     unit = ("qintopia-agent-os-fixed-takeover.service" if expected_id else
-            "qintopia-agent-os-deploy-runner.service")
+            os.environ.get("QINTOPIA_BOOTSTRAP_UNIT", "qintopia-agent-os-deploy-runner.service"))
     invocation = os.environ.get("INVOCATION_ID", "")
     if invocation and not re.fullmatch(r"[0-9a-f]{32}", invocation):
         raise SystemExit("consumer invocation identity is invalid")
