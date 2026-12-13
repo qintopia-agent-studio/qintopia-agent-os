@@ -197,8 +197,33 @@ class Lifecycle(unittest.TestCase):
         b.record_once(b.STATE/'results'/pending.name, sign(result, 'result'))
         b.lifecycle('accept-'+mode)
 
+    def test_abort_unstarted(self):
+        b.lifecycle('prepare')
+        b.lifecycle('abort-before-dispatch')
+        self.assertEqual(self.timer, 'active')
+        self.assertFalse(b.GUARD.exists())
+        with self.assertRaises(ValueError):
+            b.lifecycle('arm-preview')
+
+    def test_abort_refuses_uncertain_dispatch(self):
+        b.lifecycle('prepare')
+        b.lifecycle('arm-preview')
+        for action in ('arm-preview', 'abort-before-dispatch'):
+            with self.assertRaisesRegex(ValueError, 'dispatch may have started'):
+                b.lifecycle(action)
+        self.assertEqual(self.timer, 'inactive')
+        self.assertTrue(b.GUARD.exists())
+
+    def test_abort_refuses_drift(self):
+        b.lifecycle('prepare')
+        self.live['processes'].clear()
+        with self.assertRaisesRegex(ValueError, 'baseline drift'):
+            b.lifecycle('abort-before-dispatch')
+        self.assertTrue(b.GUARD.exists())
+
     def test_forward(self):
         b.lifecycle('prepare')
+        b.lifecycle('arm-preview')
         self.simulate('preview')
         self.simulate('formal')
         b.lifecycle('finish')
@@ -207,6 +232,7 @@ class Lifecycle(unittest.TestCase):
 
     def test_restored(self):
         b.lifecycle('prepare')
+        b.lifecycle('arm-preview')
         self.simulate('preview')
         self.simulate('formal', True)
         b.lifecycle('finish')
@@ -215,6 +241,7 @@ class Lifecycle(unittest.TestCase):
 
     def test_resume_timer_only(self):
         b.lifecycle('prepare')
+        b.lifecycle('arm-preview')
         self.simulate('preview')
         self.simulate('formal')
         def fail_start(action, *args):
