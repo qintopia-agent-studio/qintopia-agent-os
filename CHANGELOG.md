@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 repository uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) when packages
 become versioned.
 
+## [0.3.26](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.25...v0.3.26) (2026-12-13)
+
+
+### Bug Fixes
+
+* **deploy:** bootstrap the v0.3.25 runner under exclusive locks ([#801](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/801)) ([93d9080](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/93d9080e9a9fa191eecd327d3e262d30eaaf62bd))
+* **deploy:** restore polling before bootstrap dispatch intent ([#802](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/802)) ([b51e25c](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/b51e25ce4479b3236c6d2c7c8515afc2651dd8c0))
+
+
+### Documentation
+
+* **deploy:** record v0.3.25 preview and v2 runner bootstrap blocker ([#799](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/799)) ([fa7c04a](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/fa7c04a477f69c43aca12ba3d42de3cf4170e5d8))
+
 ## [0.3.25](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.24...v0.3.25) (2026-12-12)
 
 
