@@ -27,7 +27,7 @@ def point(minute, value, code="temp_current"):
 
 
 def batch(state, area, minute, points):
-    return evaluate(state, area, ORIGIN + minute * MINUTE, points, quiet=DAY)
+    return evaluate(state, area, ORIGIN + minute * MINUTE, points, quiet=DAY, archive=True)
 
 
 def decide(state, candidate, choice):

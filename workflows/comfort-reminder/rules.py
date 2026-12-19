@@ -7,10 +7,36 @@ FIREPLACE = "一楼壁炉区"
 SUNROOM = "三楼晴窗山房"
 MINUTE = 60_000
 BATCH = 15 * MINUTE
+# qintopia-erhua-comfort-delivery.timer 在每分钟第 10 秒轮询。
+LAST_POLL = BATCH - MINUTE + 10_000
 READING_MAX_AGE = 30 * MINUTE
 HOUR = 60 * MINUTE
 MAX_GAP = 20 * MINUTE
 TREND_WINDOW = 30 * MINUTE
+DEFAULTS = {FIREPLACE: (20, 30, 90), SUNROOM: (24, 30, 90)}
+
+
+def comfortable(area, temperature, policy):
+    return temperature <= policy["high"] and (
+        temperature > policy["low"]
+        or (area == SUNROOM and temperature == policy["low"])
+    )
+
+
+def day_start(tick):
+    return tick - (tick + 8 * HOUR) % (24 * HOUR)
+
+
+def default_cycle(area, last=None):
+    low, high, minutes = DEFAULTS[area]
+    return dict(low=low, high=high, minutes=minutes, version=None, last=last)
+
+
+def due_at(cycle):
+    # 回执未知只防重，不冒充舒适投递，也不把提前邀请算成首次。
+    return max(cycle["last"] or 0, cycle.get("uncertain") or 0) + (
+        cycle["minutes"] * MINUTE
+    )
 
 
 def reading_is_fresh(reported_ms, now):
@@ -47,7 +73,7 @@ def sustained(chain):
     return False
 
 
-def update_temperatures(state, area, temps, daylight):
+def update_temperatures(state, area, temps, daylight, *, archive=False):
     chain = deque(state.get("chain", []))
     recent = deque(state.get("recent", []))
     peak = state.get("peak")
@@ -61,6 +87,9 @@ def update_temperatures(state, area, temps, daylight):
             previous = None
         if previous and value < previous[1]:
             chain.clear()
+            if not archive:
+                state.pop("pending", None)
+                signal = None
         chain.append([ms, value])
         recent.append([ms, value])
         while ms - chain[0][0] > TREND_WINDOW:
@@ -102,7 +131,9 @@ def break_continuity(state):
         state.pop(key, None)
 
 
-def evaluate(state, area, tick, rows, *, quiet, daylight=(480, 1020), cycle=None):
+def evaluate(
+    state, area, tick, rows, *, quiet, daylight=(480, 1020), cycle=None, archive=False
+):
     """Advance one area through [tick-15m, tick), returning at most one candidate.
 
     All state fits in JSON. The caller commits it with the candidate and the batch
@@ -110,6 +141,8 @@ def evaluate(state, area, tick, rows, *, quiet, daylight=(480, 1020), cycle=None
     """
     if area not in (FIREPLACE, SUNROOM) or type(tick) is not int or tick % BATCH:
         raise ValueError("需要正式区域名和整刻钟批次")
+    if cycle is None and not archive:
+        cycle = default_cycle(area)
     quiet_now = in_local_window(tick, quiet)
     last_tick = state.get("last_tick")
     if last_tick is not None:
@@ -138,7 +171,9 @@ def evaluate(state, area, tick, rows, *, quiet, daylight=(480, 1020), cycle=None
         state.pop("pending", None)
     if not temps:
         return None
-    signal = update_temperatures(state, area, sorted(temps.items()), daylight)
+    signal = update_temperatures(
+        state, area, sorted(temps.items()), daylight, archive=archive
+    )
     reported_ms, temperature = state["recent"][-1]
     last_draft = state.get("last_draft_tick")
     if quiet_now or (
@@ -153,25 +188,42 @@ def evaluate(state, area, tick, rows, *, quiet, daylight=(480, 1020), cycle=None
         or temperature <= signal["start_temperature"]
     ):
         signal = None
-    if pending and pending["signal"] is None and temperature < 22:
-        state.pop("pending")
-        pending = None
-    if cycle and cycle["last"] is not None:
-        # Check the exact wall-clock interval again at delivery. Preparing the draft
-        # in this quarter lets the timer send when the interval actually elapses.
-        due = cycle["last"] + cycle["minutes"] * MINUTE
-        if due >= tick + BATCH or not cycle["low"] <= temperature <= cycle["high"]:
+    if cycle is not None:
+        if pending and not signal:
+            signal = pending["signal"]
+            if signal and (
+                temperature <= signal["start_temperature"]
+                or area == SUNROOM
+                and (temperature <= 20 or not in_local_window(reported_ms, daylight))
+            ):
+                signal = None
+        state.pop("pending", None)
+        if cycle.get("uncertain") and (
+            cycle["uncertain"] + cycle["minutes"] * MINUTE > tick + LAST_POLL
+        ):
             return None
-        kind = "repeat"
-    elif signal:
-        kind = signal["kind"]
-    elif pending:
-        kind = "observe"
-        signal = pending["signal"]
-    elif temperature >= 22:
-        kind = "aside"
+        if comfortable(area, temperature, cycle):
+            if cycle["last"] is not None and due_at(cycle) > tick + LAST_POLL:
+                return None
+            kind = "first" if cycle["last"] is None else "repeat"
+        elif signal and temperature <= cycle["high"]:
+            kind = signal["kind"]
+        else:
+            return None
     else:
-        return None
+        # 仅供原逐区审核样例回放，保留旧候选与“再观察”口径。
+        if pending and pending["signal"] is None and temperature < 22:
+            state.pop("pending")
+            pending = None
+        if signal:
+            kind = signal["kind"]
+        elif pending:
+            kind = "observe"
+            signal = pending["signal"]
+        elif temperature >= 22:
+            kind = "aside"
+        else:
+            return None
     # Keep the model's evidence compact even when a sensor repeats the same value
     # five times per burst. Each reading carries its own source timestamp.
     recent = state["recent"]

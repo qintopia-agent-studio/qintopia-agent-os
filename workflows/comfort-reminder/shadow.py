@@ -111,6 +111,13 @@ def main(argv=None):
                 "run": ledger.run_info(db, args.run),
                 "records": ledger.records(db, args.run),
                 "comparisons": ledger.comparisons(db, args.run),
+                "failures": [
+                    dict(row)
+                    for row in db.execute(
+                        "SELECT tick,stage,category FROM review_failures WHERE run_id=? ORDER BY tick",
+                        (args.run,),
+                    )
+                ],
                 "feedback": ledger.feedbacks(db, args.run),
             }
         if args.action == "feedback":
@@ -178,10 +185,13 @@ def main(argv=None):
                         matched.add(key)
                     if decide is not None:
                         summary["judgments"] += 1
-                    summary["drafts"] += r["decision"]["choice"] == "值得招呼"
+                        summary["drafts"] += r["decision"]["choice"] == "值得招呼"
                 if decide is None:
                     review = ledger.comparisons(db, args.run, tick)
                     summary["judgments"] += bool(review and review[0]["decision"])
+                    summary["drafts"] += bool(
+                        review and review[0]["decision"] and review[0]["decision"]["draft"]
+                    )
         missing = expected.keys() - matched
         if missing:
             raise ValueError(
@@ -195,10 +205,5 @@ if __name__ == "__main__":
         print(json.dumps(main(), ensure_ascii=False))
     except Exception as exc:  # noqa: BLE001 - redact failures at the operator CLI boundary.
         # Database driver and transport error strings can contain connection details.
-        detail = (
-            str(exc)
-            if type(exc) in (ValueError, PermissionError)
-            else type(exc).__name__
-        )
-        print(f"静默提醒执行未完成：{detail}", file=sys.stderr)
+        print(f"静默提醒执行未完成：{type(exc).__name__}", file=sys.stderr)
         sys.exit(1)

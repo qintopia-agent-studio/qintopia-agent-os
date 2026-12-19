@@ -16,6 +16,32 @@ def answer(draft):
 
 
 class Validation(unittest.TestCase):
+    def test_joint_measurements_are_local_and_each_location_is_required(self):
+        ctx = {"candidates": {
+            judge.FIREPLACE: {"kind": "first", "temperature": 20.1},
+            judge.SUNROOM: {"kind": "repeat", "temperature": 24},
+        }}
+        good = "三楼晴窗山房窗边24℃，一楼壁炉区20.1℃，书想去哪儿？"
+        self.assertEqual(judge.validate_comparison(ctx, {"draft": good})["draft"], good)
+        for bad in (
+            "一楼大厅20.1℃，三楼晴窗山房窗边24℃。",
+            "一楼壁炉区20.1℃，二楼书房，三楼晴窗山房窗边24℃。",
+            "一楼壁炉区20.1℃，三楼晴窗山房窗边有书门口24℃。",
+            good + "大家都围坐在这里了。",
+            good + "大家都围着喝茶呢。",
+            good + "窗外正下着大雪。",
+            "一楼壁炉区20.1℃，来翻书？",
+            "一楼壁炉区24℃，三楼晴窗山房窗边20.1℃。",
+            "一楼壁炉区窗边20.1℃，三楼晴窗山房24℃。",
+            "一楼壁炉区20.1℃，三楼晴窗山房窗边24℃，太阳正好。",
+            "一楼壁炉区20.1℃，三楼晴窗山房窗边24℃，火烧得正旺。",
+            "一楼壁炉区20.1℃，三楼晴窗山房窗边24℃，湿度50%。",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                judge.validate_comparison(ctx, {"draft": bad})
+        with self.assertRaises(ValueError):
+            judge.validate_comparison({**ctx, "drafts": [{"draft": good}]}, {"draft": good})
+
     def test_unitless_temperature_is_distinct_from_floor_time_and_counts(self):
         room = {"temperature": 20.6, "area": "三楼晴窗山房"}
         for text in (
@@ -85,7 +111,7 @@ class ModelProtocol(unittest.TestCase):
         self.requests = []
         self.response_status = 200
         self.response_text = json.dumps(
-            dict(answer("三楼活动区暖起来了。"), area="三楼晴窗山房"),
+            {"draft": "三楼活动区窗边暖起来了。"},
             ensure_ascii=False,
         )
 
@@ -188,7 +214,7 @@ class ModelProtocol(unittest.TestCase):
                 {"tick": 1001, "area": "一楼壁炉区", "draft": "未来。"},
             ],
         }
-        self.assertEqual(self.decide(context)["draft"], "三楼晴窗山房暖起来了。")
+        self.assertEqual(self.decide(context)["draft"], "三楼晴窗山房窗边暖起来了。")
         ((path, auth, body),) = self.requests
         self.assertEqual(
             (path, auth, body["model"]),
@@ -219,6 +245,21 @@ class ModelProtocol(unittest.TestCase):
         self.assertTrue(payload["candidates"]["三楼晴窗山房"]["temperature_required"])
         self.assertEqual(payload["candidates"]["三楼晴窗山房"]["draft_temperature"], 24)
 
+    def test_model_receives_exact_joint_due_and_measurements(self):
+        draft = "一楼壁炉区23℃，三楼晴窗山房窗边25℃，去哪儿看书好呢？"
+        self.response_text = json.dumps({"draft": draft})
+        due = {judge.FIREPLACE: "first", judge.SUNROOM: "repeat"}
+        candidates = {
+            area: {"area": area, "kind": due[area], "temperature": temp}
+            for area, temp in ((judge.FIREPLACE, 23), (judge.SUNROOM, 25))
+        }
+        self.assertEqual(self.decide({"candidates": candidates, "due": due})["draft"], draft)
+        payload = json.loads(self.requests[0][2]["messages"][1]["content"])
+        self.assertEqual(payload["due"], due)
+        for area, candidate in candidates.items():
+            self.assertTrue(payload["candidates"][area]["temperature_required"])
+            self.assertEqual(payload["candidates"][area]["draft_temperature"], candidate["temperature"])
+
     def test_uncertain_cause_and_invalid_response(self):
         self.response_text = json.dumps(
             dict(answer("三楼晴窗山房这会儿的阳光正好。"), area="三楼晴窗山房"),
@@ -226,10 +267,8 @@ class ModelProtocol(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "原因"):
             self.decide({"feedback": [self.feedback()]})
-        self.assertEqual(
-            self.decide({"feedback": [self.feedback(tick=1000)]})["choice"],
-            "值得招呼",
-        )
+        with self.assertRaisesRegex(ValueError, "原因"):
+            self.decide({"feedback": [self.feedback(tick=1000)]})
         for invalid in (
             '{"choice":"略过","reason":"a","draft":"","draft":"b"}',
             "I chose to say hello.",

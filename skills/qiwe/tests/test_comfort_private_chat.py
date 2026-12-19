@@ -169,10 +169,7 @@ class PrivateComfortIngress(unittest.IsolatedAsyncioTestCase):
                                 quiet=(1380, 420),
                                 mode="shadow",
                                 group_decide=lambda _: {
-                                    "choice": "略过",
-                                    "reason": "自动提醒未到点",
-                                    "area": None,
-                                    "draft": "",
+                                    "draft": "一楼壁炉区23℃，来坐坐吗？",
                                 },
                             )
                     finally:

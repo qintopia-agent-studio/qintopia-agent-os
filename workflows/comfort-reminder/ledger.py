@@ -12,7 +12,7 @@ import judge
 import rules
 import source
 
-MODEL_REPLAY = "model:comparison-v4"
+MODEL_REPLAY = "model:comparison-v5"
 
 
 def connect(path):
@@ -22,6 +22,7 @@ def connect(path):
     db = sqlite3.connect(path, isolation_level=None, timeout=60)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys = ON")
+    db.execute(comfort_settings.ATTEMPT_AREAS)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS runs (
             run_id TEXT PRIMARY KEY, mode TEXT NOT NULL, quiet TEXT NOT NULL);
@@ -38,6 +39,9 @@ def connect(path):
         CREATE TABLE IF NOT EXISTS comparisons (
             run_id TEXT REFERENCES runs, tick INTEGER, status TEXT NOT NULL,
             context TEXT NOT NULL, decision TEXT, PRIMARY KEY(run_id,tick));
+        CREATE TABLE IF NOT EXISTS review_failures (
+            run_id TEXT, tick INTEGER, stage TEXT NOT NULL, category TEXT NOT NULL,
+            PRIMARY KEY(run_id,tick));
         CREATE TABLE IF NOT EXISTS feedback (
             id INTEGER PRIMARY KEY, run_id TEXT REFERENCES runs, area TEXT NOT NULL,
             tick INTEGER NOT NULL, recorded_at INTEGER NOT NULL, kind TEXT NOT NULL,
@@ -74,9 +78,9 @@ def _feedback(db, run_id, area, tick):
 
 def _drafts(db, run_id, tick):
     drafts = db.execute(
-        """SELECT area,tick,decision FROM batches WHERE run_id=?
+        """SELECT MIN(area) AS area,tick,decision FROM batches WHERE run_id=?
            AND tick<? AND decision IS NOT NULL AND json_extract(decision,'$.choice')='值得招呼'
-           ORDER BY tick DESC,rowid DESC LIMIT 4""",
+           GROUP BY tick,decision ORDER BY tick DESC,rowid DESC LIMIT 4""",
         (run_id, tick),
     )
     return [
@@ -105,7 +109,8 @@ def _prepare(db, run_id, tick, area, batch, previous, quiet, joint, cycle=None):
     if previous and (
         previous["tick"] != tick - source.BATCH_MS
         or previous["device"] != batch.device
-        or previous["status"] in ("expired", "incomplete", "ambiguous")
+        or previous["status"] in ("incomplete", "ambiguous")
+        or (previous["status"] == "expired" and not state.get("pending"))
     ):
         rules.break_continuity(state)
     candidate, context = None, None
@@ -114,13 +119,19 @@ def _prepare(db, run_id, tick, area, batch, previous, quiet, joint, cycle=None):
         status = batch.status
     else:
         candidate = rules.evaluate(
-            state, area, tick, batch.rows, quiet=quiet, cycle=cycle
+            state, area, tick, batch.rows, quiet=quiet, cycle=cycle, archive=not joint
         )
         status = "quiet" if batch.rows else "empty"
         if joint and batch.rows and not rules.in_local_window(tick, quiet):
             status = "no_candidate"
         if candidate is not None:
             status = "ready"
+            if joint and candidate.get("signal"):
+                # 生成失败时，下一批仍须有新温度才能沿用短时升温证据。
+                state["pending"] = {
+                    "since": candidate["signal"]["reported_ms"],
+                    "signal": candidate["signal"],
+                }
             if not joint:
                 context = _context(db, run_id, area, tick)
     if joint:
@@ -223,13 +234,16 @@ def _stage(db, run_id, tick, batches, quiet, mode, judge_source, joint):
             (run_id, tick, area),
         ).fetchone()
         cycle = None
-        if (
-            joint
-            and mode == "shadow"
-            and run_id == "shadow"
-            and comfort_settings.binding(db)
-        ):
+        if joint and mode == "shadow" and run_id == "shadow":
             cycle = comfort_settings.cycle(db, area, tick)
+        elif joint:
+            last = db.execute(
+                """SELECT MAX(json_extract(decision,'$.simulated_ms')) FROM batches
+                   WHERE run_id=? AND area=? AND tick>=? AND tick<? AND status='decided'
+                   AND json_extract(candidate,'$.kind') IN ('first','repeat')""",
+                (run_id, area, rules.day_start(tick), tick),
+            ).fetchone()[0]
+            cycle = rules.default_cycle(area, last)
         _prepare(db, run_id, tick, area, batches[area], previous, quiet, joint, cycle)
 
 
@@ -307,14 +321,16 @@ def _freeze_comparison(db, run_id, tick, mode, quiet, as_of):
         )
     if not candidates:
         return
-    if any(c.get("cycle") for c in candidates.values()):
+    if mode == "shadow" and run_id == "shadow" and db.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='resident_attempts'"
+    ).fetchone():
         drafts = [
             dict(row)
             for row in db.execute(
                 """
             SELECT a.area,a.tick,json_extract(c.decision,'$.draft') AS draft
             FROM resident_attempts a JOIN comparisons c ON c.tick=a.tick AND c.run_id=?
-            WHERE a.status='accepted' AND a.receipt IS NOT NULL AND a.tick<?
+            WHERE a.status='accepted' AND a.receipt<>'' AND a.tick<?
             ORDER BY a.tick DESC LIMIT 4""",
                 (run_id, tick),
             )
@@ -332,6 +348,7 @@ def _freeze_comparison(db, run_id, tick, mode, quiet, as_of):
         "snapshot_ms": as_of if mode == "replay" else source.now_ms(),
         "areas": areas,
         "candidates": candidates,
+        "due": {area: c["kind"] for area, c in candidates.items()},
         "last_mentioned": drafts[-1] if drafts else None,
         "drafts": drafts,
         "feedback": sorted(feedback, key=lambda f: f["recorded_at"]),
@@ -363,15 +380,35 @@ def _review_comparison(db, run_id, tick, decide, mode, quiet):
         )
         decision = None
         if status is None:
-            output = judge.validate_comparison(context, decide(context))
-            target = output["area"]
-            relevant = [candidates[target]] if target else candidates.values()
+            stage = "generate"
+            try:
+                raw = decide(context)
+                stage = "validate"
+                output = judge.validate_comparison(context, raw)
+            except Exception as exc:
+                db.execute(
+                    "INSERT OR REPLACE INTO review_failures VALUES (?,?,?,?)",
+                    (*key, stage, type(exc).__name__),
+                )
+                # 保留已经冻结的待判批次，错误详情和模型原文都不写入账本。
+                db.commit()
+                raise
             status = next(
-                (s for c in relevant if (s := _suppression(c, mode, quiet, as_of))),
+                (
+                    s
+                    for c in candidates.values()
+                    if (s := _suppression(c, mode, quiet, as_of))
+                ),
                 None,
             )
             if status is None:
                 decision = output
+                if mode != "shadow" or run_id != "shadow":
+                    simulated = as_of or tick
+                    for c in candidates.values():
+                        if c["kind"] == "repeat":
+                            simulated = max(simulated, rules.due_at(c["cycle"]))
+                    decision["simulated_ms"] = simulated
         for area, candidate in candidates.items():
             state = json.loads(
                 db.execute(
@@ -379,19 +416,16 @@ def _review_comparison(db, run_id, tick, decide, mode, quiet):
                     (*key, area),
                 ).fetchone()[0]
             )
-            selected = decision is not None and decision["area"] == area
             if decision is not None:
-                rules.apply_decision(
-                    state, candidate, decision if selected else {"choice": "略过"}
-                )
+                rules.apply_decision(state, candidate, decision)
             elif status == "quiet":
                 state.pop("pending", None)
             db.execute(
                 "UPDATE batches SET state=?,status=?,decision=? WHERE run_id=? AND tick=? AND area=?",
                 (
                     encode(state),
-                    status or ("decided" if selected else "compared"),
-                    encode(decision) if selected else None,
+                    status or "decided",
+                    encode(decision) if decision is not None else None,
                     *key,
                     area,
                 ),
