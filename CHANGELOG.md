@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 repository uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) when packages
 become versioned.
 
+## [0.3.27](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.26...v0.3.27) (2026-12-19)
+
+
+### Bug Fixes
+
+* **comfort-reminder:** combine due areas and track comfort receipts independently ([#803](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/803)) ([5fbf69a](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/5fbf69a6d4a3a55fcea514b7c178f71d47475b92))
+
 ## [0.3.26](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.25...v0.3.26) (2026-12-13)
 
 
