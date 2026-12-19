@@ -17,6 +17,7 @@ B = source.BATCH_MS
 FIRE, SUN = source.AREAS
 QUIET = (1380, 420)
 SKIP = {"choice": "略过", "area": None, "reason": "刚提过了。", "draft": ""}
+BOTH = {"draft": "一楼壁炉区23℃，三楼晴窗山房窗边25℃，猫爪投哪边好呢？"}
 
 
 def warm(tick):
@@ -62,38 +63,38 @@ class ComparisonTests(unittest.TestCase):
             group_decide=decide,
         )
 
-    def test_compares_both_once_then_only_selected_area_enters_cooldown(self):
-        model = Mock(side_effect=[mention(SUN), mention(FIRE)])
+    def test_double_first_then_double_repeat_use_isolated_replay_clock(self):
+        model = Mock(side_effect=[BOTH, {"draft": "一楼壁炉区23℃，三楼晴窗山房窗边25℃，带本书来坐坐？"}])
         self.review(T, warm(T), model)
         self.review(T, warm(T), model)
-        self.review(T + B, warm(T + B), model)
+        for i in range(1, 7):
+            self.review(T + i * B, warm(T + i * B), model)
         self.assertEqual(model.call_count, 2)
         first, second = (call.args[0] for call in model.call_args_list)
         self.assertEqual(set(first["candidates"]), set(source.AREAS))
         self.assertEqual(first["areas"][FIRE]["humidity"]["latest"]["value"], 40)
         self.assertEqual(first["areas"][SUN]["temperature"]["latest"]["value"], 25)
         self.assertEqual(set(second["areas"]), set(source.AREAS))
-        self.assertEqual(list(second["candidates"]), [FIRE])
-        self.assertEqual(
-            second["last_mentioned"],
-            {"area": SUN, "tick": T, "draft": mention(SUN)["draft"]},
-        )
-        self.assertEqual(
-            [r["decision"]["area"] for r in ledger.comparisons(self.db, "trial")],
-            [SUN, FIRE],
-        )
+        self.assertEqual(first["due"], {FIRE: "first", SUN: "first"})
+        self.assertEqual(second["due"], {FIRE: "repeat", SUN: "repeat"})
+        self.assertEqual(second["last_mentioned"]["draft"], BOTH["draft"])
+        self.assertEqual(len(second["drafts"]), 1)
+        self.assertEqual(len(ledger.comparisons(self.db, "trial")), 2)
 
     def test_missing_metrics_have_independent_ages_and_uncertain_gaps(self):
-        self.review(T, warm(T), lambda _: SKIP)
+        initial = warm(T)
+        initial[FIRE] = source.Batch([], device=FIRE)
+        self.review(T, initial, lambda _: mention(SUN))
         expected = warm(T + B)
         expected[SUN] = source.Batch([], "incomplete")
+        expected[FIRE] = source.Batch([], device=FIRE)
         self.review(T + B, expected, lambda _: SKIP)
         bat = warm(T + 2 * B)
         bat[SUN] = source.Batch(
             [(T + 2 * B - 1000, "humidity_value", 42), (T + 2 * B, "temp_current", 50)],
             device=SUN,
         )
-        seen = Mock(return_value=SKIP)
+        seen = Mock(return_value=mention(FIRE))
         self.review(T + 2 * B, bat, seen)
         ctx = seen.call_args.args[0]
         self.assertEqual(list(ctx["candidates"]), [FIRE])
@@ -108,13 +109,13 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(hum["latest"]["value"], 42)
         self.assertFalse(hum["last_gap"]["coverage_known"])
         self.assertIsNone(hum["open_gap"])
-        self.assertIsNone(ctx["last_mentioned"])
+        self.assertEqual(ctx["last_mentioned"]["area"], SUN)
 
     def test_quote_permission_does_not_trigger_or_reuse_the_other_rooms_last_reading(
         self,
     ):
         bat = {
-            FIRE: source.Batch([(T - 1000, "temp_current", 20.8)], device=FIRE),
+            FIRE: source.Batch([(T - 1000, "temp_current", 20)], device=FIRE),
             SUN: source.Batch([(T - 1000, "temp_current", 19.0)], device=SUN),
         }
         quiet = Mock(side_effect=AssertionError("报温门槛不能单独触发模型"))
@@ -129,21 +130,22 @@ class ComparisonTests(unittest.TestCase):
             self.review(T + B, later, lambda _: wrong)
         right = {**mention(SUN), "draft": "三楼晴窗山房窗边有25.3度，我想去看看山。"}
         self.review(T + B, later, lambda _: right)
-        self.assertEqual(ledger.comparisons(self.db, "trial")[0]["decision"], right)
+        self.assertEqual(ledger.comparisons(self.db, "trial")[0]["decision"]["draft"], right["draft"])
 
     def test_known_silence_and_replacement_do_not_carry_a_trend(self):
         for i in range(3):
             tick = T + i * B
             bat = warm(tick)
+            bat[FIRE] = source.Batch([], device=FIRE)
             if i == 1:
                 bat[SUN] = source.Batch([], device=SUN)
-            self.review(tick, bat, lambda _: SKIP)
-        evidence = ledger.comparisons(self.db, "trial")[-1]["context"]["areas"][SUN]
+            self.review(tick, bat, lambda _: mention(SUN))
+        evidence = next(r["context"]["evidence"] for r in ledger.records(self.db, "trial", tick=T+2*B) if r["area"] == SUN)
         self.assertTrue(evidence["temperature"]["last_gap"]["coverage_known"])
         self.assertEqual(evidence["temperature"]["trend"]["start_ms"], T + 2 * B - 1000)
         bat = warm(T + 3 * B)
         bat[SUN] = source.Batch([], device="replacement")
-        seen = Mock(return_value=SKIP)
+        seen = Mock(return_value=mention(FIRE))
         self.review(T + 3 * B, bat, seen)
         self.assertIsNone(seen.call_args.args[0]["areas"][SUN]["temperature"]["latest"])
 
@@ -164,17 +166,17 @@ class ComparisonTests(unittest.TestCase):
                 note="后来才核实",
                 known_at=T + 50,
             )
-            succeeded = Mock(return_value=SKIP)
+            succeeded = Mock(return_value=mention(FIRE))
             with closing(ledger.connect(self.path)) as reopened:
                 self.review(T, warm(T), succeeded, mode="shadow", db=reopened)
             self.assertEqual(succeeded.call_args, failing.call_args)
             self.assertEqual(succeeded.call_args.args[0]["feedback"], [])
             self.review(T, warm(T), Mock(side_effect=AssertionError), mode="shadow")
-        self.assertEqual(ledger.comparisons(self.db, "trial")[0]["decision"], SKIP)
+        self.assertEqual(ledger.comparisons(self.db, "trial")[0]["decision"]["areas"], [FIRE])
 
     def test_concurrent_workers_commit_one_choice_and_reject_stale_model_results(self):
         barrier = threading.Barrier(2)
-        model = Mock(return_value=mention(FIRE))
+        model = Mock(return_value=BOTH)
 
         def worker():
             with closing(ledger.connect(self.path)) as db:
@@ -189,7 +191,7 @@ class ComparisonTests(unittest.TestCase):
 
         def slow(_):
             now[0] += B
-            return mention(SUN)
+            return BOTH
 
         with patch.object(source, "now_ms", side_effect=lambda: now[0]):
             ledger.run_tick(
@@ -204,24 +206,13 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(ledger.comparisons(self.db, "live")[0]["status"], "expired")
         self.assertIsNone(ledger.comparisons(self.db, "live")[0]["decision"])
 
-    def test_observe_revisits_one_area_and_skip_leaves_no_destination(self):
-        self.review(
-            T,
-            warm(T),
-            lambda _: {
-                "choice": "再观察",
-                "area": FIRE,
-                "draft": "",
-                "reason": "再等一批。",
-            },
-        )
-        model = Mock(return_value=SKIP)
-        self.review(T + B, warm(T + B), model)
-        ctx = model.call_args.args[0]
-        self.assertEqual(ctx["candidates"][FIRE]["kind"], "observe")
-        self.assertEqual(ctx["candidates"][SUN]["kind"], "aside")
-        self.assertIsNone(ctx["last_mentioned"])
-        self.assertIsNone(ledger.comparisons(self.db, "trial")[-1]["decision"]["area"])
+    def test_model_cannot_skip_or_select_one_area(self):
+        for invalid in (SKIP, mention(FIRE), {"draft": mention(SUN)["draft"]}):
+            with self.assertRaises(ValueError):
+                self.review(T, warm(T), lambda _: invalid)
+        self.assertIsNone(ledger.comparisons(self.db, "trial")[0]["decision"])
+        self.review(T, warm(T), lambda _: BOTH)
+        self.assertEqual(ledger.comparisons(self.db, "trial")[0]["decision"]["areas"], [FIRE, SUN])
 
     def test_old_completed_tick_survives_upgrade_and_draft_carries_forward(self):
         bat = warm(T)
@@ -231,21 +222,21 @@ class ComparisonTests(unittest.TestCase):
             self.db, "trial", T, bat, quiet=QUIET, decide=lambda c, ctx: old
         )
         self.review(T, warm(T), Mock(side_effect=AssertionError))
-        new = Mock(return_value=SKIP)
+        new = Mock(return_value=BOTH)
         self.review(T + B, warm(T + B), new)
         ctx = new.call_args.args[0]
         self.assertEqual(ctx["last_mentioned"]["area"], FIRE)
-        self.assertEqual(list(ctx["candidates"]), [SUN])
+        self.assertEqual(list(ctx["candidates"]), [FIRE, SUN])
 
 
 class ResidentDraftTests(unittest.TestCase):
     def test_current_comfort_range_requires_exact_temperature_including_endpoints(self):
         for area, reading, wording, permitted, required in (
             (FIRE, 20, "20度", False, False),
-            (FIRE, 20.8, "二十点八度", True, False),
+            (FIRE, 20.8, "二十点八度", True, True),
             (FIRE, 22, "22℃", True, True),
             (FIRE, 28, "28度", True, True),
-            (FIRE, 28.1, "28.1℃", True, False),
+            (FIRE, 30, "30℃", True, True),
             (SUN, 23.9, "23.9度", False, False),
             (SUN, 24, "二十四度", True, True),
             (SUN, 24.1, "２４．１℃", True, True),
@@ -267,7 +258,7 @@ class ResidentDraftTests(unittest.TestCase):
                 for decision, valid in ((plain, not required), (numbered, permitted)):
                     if valid:
                         self.assertEqual(
-                            judge.validate_comparison(ctx, decision), decision
+                            judge.validate_comparison(ctx, decision)["draft"], decision["draft"]
                         )
                     else:
                         with self.assertRaises(ValueError):
@@ -283,7 +274,7 @@ class ResidentDraftTests(unittest.TestCase):
             **mention(SUN),
             "draft": "三楼晴窗山房窗边23℃，书带上，读不读都算有备而来。",
         }
-        self.assertEqual(judge.validate_comparison(ctx, draft), draft)
+        self.assertEqual(judge.validate_comparison(ctx, draft)["draft"], draft["draft"])
         for text in (
             draft["draft"].replace("窗边", ""),
             draft["draft"].replace("23℃", "24℃"),
@@ -293,13 +284,13 @@ class ResidentDraftTests(unittest.TestCase):
                 judge.validate_comparison(ctx, {**draft, "draft": text})
         ctx["candidates"][SUN]["temperature"] = 28
         plain = {**draft, "draft": "三楼晴窗山房窗边刚刚回暖。"}
-        self.assertEqual(judge.validate_comparison(ctx, plain), plain)
+        self.assertEqual(judge.validate_comparison(ctx, plain)["draft"], plain["draft"])
 
     def test_signed_reading_uses_confirmed_custom_range(self):
         candidate = {"temperature": -0.5, "cycle": {"low": -1, "high": 1}}
         ctx = {"tick": T, "feedback": [], "candidates": {SUN: candidate}}
         draft = {**mention(SUN), "draft": "三楼晴窗山房窗边现在是−0.5℃。"}
-        self.assertEqual(judge.validate_comparison(ctx, draft), draft)
+        self.assertEqual(judge.validate_comparison(ctx, draft)["draft"], draft["draft"])
 
     def test_uses_selected_latest_temperature_even_when_both_rooms_qualify(self):
         ctx = {
@@ -345,10 +336,11 @@ class ResidentDraftTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 judge.validate_comparison(ctx, result)
-        self.assertEqual(judge.validate_comparison(ctx, mention(FIRE)), mention(FIRE))
-        self.assertEqual(judge.validate_comparison(ctx, SKIP), SKIP)
+        self.assertEqual(judge.validate_comparison(ctx, mention(FIRE))["areas"], [FIRE])
+        with self.assertRaises(ValueError):
+            judge.validate_comparison(ctx, SKIP)
         counts = {
             **mention(FIRE),
             "draft": "一楼壁炉边23℃，刚好够我坐二十分钟，翻几页书。",
         }
-        self.assertEqual(judge.validate_comparison(ctx, counts), counts)
+        self.assertEqual(judge.validate_comparison(ctx, counts)["draft"], counts["draft"])

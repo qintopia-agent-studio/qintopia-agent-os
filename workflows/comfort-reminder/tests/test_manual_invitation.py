@@ -12,7 +12,7 @@ import ledger
 import manual_invitation as manual
 import resident_delivery
 import rules
-from test_comparison import FIRE, QUIET, SKIP, SUN, B, T, warm
+from test_comparison import BOTH, FIRE, QUIET, SUN, B, T, warm
 
 
 class ManualInvitations(unittest.TestCase):
@@ -42,7 +42,7 @@ class ManualInvitations(unittest.TestCase):
                 T,
                 warm(T),
                 quiet=QUIET,
-                group_decide=lambda _: SKIP,
+                group_decide=lambda _: BOTH,
                 mode="shadow",
             )
         self.event = {
@@ -58,7 +58,7 @@ class ManualInvitations(unittest.TestCase):
             self.db, self.event | event, now, self.send, action="send-invitation"
         )
 
-    def test_send_despite_automatic_skip_and_cooldown_then_replay(self):
+    def test_manual_during_cooldown_counts_once_and_invalidates_automatic_draft(self):
         self.db.execute(
             "INSERT INTO resident_attempts VALUES(?,?,?,'accepted','old-receipt')",
             (T - B, SUN, T - 1000),
@@ -71,6 +71,11 @@ class ManualInvitations(unittest.TestCase):
         self.assertIn("℃", draft)
         self.assertEqual(self.command(), result)
         self.assertEqual(self.send.call_count, 1)
+        self.assertEqual(comfort_settings.cycle(self.db, SUN, T)["last"], T)
+        self.assertIsNone(comfort_settings.cycle(self.db, FIRE, T)["last"])
+        cfg = {"QIWE_HOME_GROUP": "sim-room", "QIWE_GUID": "sim-guid"}
+        self.assertEqual(resident_delivery.deliver(self.db, cfg, self.send, lambda: T+1), "settings-changed")
+        self.send.assert_called_once()
         self.assertEqual(
             self.db.execute(
                 "SELECT COUNT(*) FROM resident_attempts WHERE receipt='73101'"
@@ -114,3 +119,13 @@ class ManualInvitations(unittest.TestCase):
         self.db.execute("UPDATE comfort_policy SET low=24 WHERE area=?", (FIRE,))
         self.assertIn("73101", self.command())
         self.assertIn("三楼晴窗山房窗边实测 25℃", self.send.call_args.args[1])
+
+    def test_custom_fireplace_lower_limit_is_exclusive_for_manual_send(self):
+        self.db.execute("UPDATE comfort_policy SET low=23 WHERE area=?", (FIRE,))
+        self.db.execute("UPDATE comfort_policy SET low=26 WHERE area=?", (SUN,))
+        self.assertIn("没有发送", self.command())
+        self.send.assert_not_called()
+        self.assertIsNone(self.db.execute("SELECT 1 FROM resident_attempts").fetchone())
+        self.db.execute("UPDATE comfort_policy SET low=22 WHERE area=?", (FIRE,))
+        self.assertIn("73101", self.command(event="lower-limit-changed"))
+        self.assertIn("一楼壁炉区实测 23℃", self.send.call_args.args[1])

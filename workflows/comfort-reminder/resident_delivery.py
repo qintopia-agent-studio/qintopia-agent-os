@@ -33,6 +33,7 @@ def initialize(db):
             tick INTEGER PRIMARY KEY, area TEXT NOT NULL, attempted_ms INTEGER NOT NULL,
             status TEXT NOT NULL DEFAULT 'unconfirmed', receipt TEXT);
     """)
+    db.execute(comfort_settings.ATTEMPT_AREAS)
 
 
 def profile():
@@ -129,6 +130,19 @@ def send(room, draft):
     return None
 
 
+def reserve(db, tick, now, kinds):
+    # 旧字段保留一个正式区域，全部关联随预留一起提交，共享父记录的回执。
+    db.execute(comfort_settings.ATTEMPT_AREAS)
+    db.execute(
+        "INSERT INTO resident_attempts(tick,area,attempted_ms) VALUES (?,?,?)",
+        (tick, next(iter(kinds)), now),
+    )
+    db.executemany(
+        "INSERT INTO resident_attempt_areas VALUES(?,?,?)",
+        [(tick, area, kind) for area, kind in kinds.items()],
+    )
+
+
 def deliver(db, cfg, transport=send, clock=source.now_ms):
     with ledger.transaction(db):
         now = clock()
@@ -161,50 +175,62 @@ def deliver(db, cfg, transport=send, clock=source.now_ms):
             or decision["choice"] != "值得招呼"
         ):
             return "idle"
-        area = decision["area"]
-        candidate = reviews[0]["context"]["candidates"][area]
-        reported = candidate["reported_ms"]
-        if (
-            not grant["enabled_ms"] < reported <= tick
-            or not rules.reading_is_fresh(reported, now)
-            or rules.in_local_window(now, info["quiet"])
-        ):
+        context = reviews[0]["context"]
+        if rules.in_local_window(now, info["quiet"]):
             return "idle"
-        draft = decision["draft"]
-        if not draft.strip() or re.search(
-            r"MEDIA\s*:|@|<|>|[\x00-\x1f]", draft, re.IGNORECASE
-        ):
-            return "unsafe-text"
-        # A still-fresh draft may have been written by the previous release.
         try:
-            judge.validate_comparison(reviews[0]["context"], decision)
+            checked = judge.validate_comparison(context, decision)
         except ValueError:
             return "unsafe-text"
-        last = db.execute(
-            "SELECT MAX(attempted_ms) FROM resident_attempts WHERE area=?", (area,)
-        ).fetchone()[0]
-        interval = rules.HOUR
-        if comfort_settings.configured_binding(db) or candidate.get("cycle"):
-            if not comfort_settings.binding(db):
-                return "settings-changed"
+        if comfort_settings.configured_binding(db) and not comfort_settings.binding(db):
+            return "settings-changed"
+        kinds = {}
+        for area in checked["areas"]:
+            candidate = context["candidates"][area]
+            reported = candidate["reported_ms"]
+            if not (
+                grant["enabled_ms"] < reported
+                and tick - rules.BATCH <= reported < tick
+                and rules.reading_is_fresh(reported, now)
+                and candidate["area"] == area
+                and candidate["tick"] == tick
+            ):
+                return "idle"
             active = comfort_settings.cycle(db, area, tick)
             if candidate.get("cycle") != active:
                 return "settings-changed"
-            interval = active["minutes"] * rules.MINUTE
-            if (
-                active["last"] is not None
-                and not active["low"] <= candidate["temperature"] <= active["high"]
+            kind = candidate["kind"]
+            temp = candidate["temperature"]
+            if rules.comfortable(area, temp, active):
+                expected = "first" if active["last"] is None else "repeat"
+                if kind != expected:
+                    return "settings-changed"
+                if (
+                    active["last"] is not None or active.get("uncertain")
+                ) and now < rules.due_at(active):
+                    return "cooldown"
+            elif (
+                temp > active["high"]
+                or kind != ("warming" if area == rules.FIREPLACE else "sun")
+                or not candidate.get("signal")
             ):
                 return "outside-range"
-        if last is not None and now - last < interval:
-            return "cooldown"
-        db.execute(
-            "INSERT INTO resident_attempts(tick,area,attempted_ms) VALUES (?,?,?)",
-            (tick, area, now),
-        )
+            elif active.get("uncertain") and now < (
+                active["uncertain"] + active["minutes"] * rules.MINUTE
+            ):
+                return "cooldown"
+            kinds[area] = kind
+        draft = checked["draft"]
+        reserve(db, tick, now, kinds)
     # Reservation survives a timeout, lost acknowledgement, process crash or restart.
     try:
         receipt = transport(grant["room"], draft)
+    except DeliveryRejected:
+        with ledger.transaction(db):
+            db.execute(
+                "UPDATE resident_attempts SET status='rejected' WHERE tick=?", (tick,)
+            )
+        return "rejected"
     except (ValueError, OSError, subprocess.SubprocessError):
         receipt = None
     if not receipt:
@@ -237,7 +263,13 @@ def main():
         return {
             "enabled_ms": grant[0] if grant else None,
             "attempts": [
-                dict(row)
+                dict(
+                    row,
+                    areas=dict(db.execute(
+                        "SELECT area,kind FROM resident_attempt_areas WHERE tick=?",
+                        (row["tick"],),
+                    )) or {row["area"]: "legacy"},
+                )
                 for row in db.execute(
                     "SELECT tick,area,attempted_ms,status,receipt FROM resident_attempts ORDER BY tick DESC LIMIT 5"
                 )
@@ -249,7 +281,7 @@ if __name__ == "__main__":
     try:
         result = main()
         print(json.dumps(result, ensure_ascii=False))
-        sys.exit(int(result == "unconfirmed"))
+        sys.exit(int(result in ("unconfirmed", "rejected")))
     except Exception as error:  # noqa: BLE001 - keep private profile and transport details out of service logs.
         print("居民群提醒执行失败", type(error).__name__, file=sys.stderr)
         sys.exit(1)

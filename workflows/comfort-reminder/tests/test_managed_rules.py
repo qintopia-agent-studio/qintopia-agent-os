@@ -14,7 +14,7 @@ import ledger
 import resident_delivery as delivery
 import rules
 import source
-from test_comparison import FIRE, QUIET, SUN, B, T, mention, warm
+from test_comparison import BOTH, FIRE, QUIET, SUN, B, T, mention, warm
 
 
 class ManagedReminderTests(unittest.TestCase):
@@ -94,7 +94,7 @@ class ManagedReminderTests(unittest.TestCase):
         self.assertIn("未绑定", self.chat("owner", "谁能改提醒"))
 
     def test_both_ranges_clock_boundaries_and_stale_data(self):
-        for area, lo, hi, period in ((FIRE, 22, 28, 60), (SUN, 24, 30, 120)):
+        for area, lo, hi, period in ((FIRE, 20, 30, 90), (SUN, 24, 30, 90)):
             cycle = {
                 "low": lo,
                 "high": hi,
@@ -102,7 +102,8 @@ class ManagedReminderTests(unittest.TestCase):
                 "last": T - period * rules.MINUTE + 4 * rules.MINUTE,
             }
             for temp, ok in (
-                (lo, True),
+                (lo, area == SUN),
+                (lo + 0.1, True),
                 (hi, True),
                 (lo - 0.1, False),
                 (hi + 0.1, False),
@@ -128,11 +129,78 @@ class ManagedReminderTests(unittest.TestCase):
                 )
             )
 
+    def test_first_uses_latest_admin_range_without_restart_or_rebinding_reset(self):
+        settings.bind(self.db, "owner")
+        for area in (FIRE, SUN):
+            self.assertEqual(settings.policy(self.db, area)["minutes"], 90)
+        for i, temp in enumerate((20, 20.1, 20.1, 31)):
+            tick = T + i * B
+            if i == 2:
+                code = self.proposal("owner", "把一楼舒适范围改为21到29度，每45分钟一次")
+                self.assertIn("下限不含", self.chat("owner", "确认提醒 " + code))
+                settings.bind(self.db, "owner")
+                self.assertEqual(settings.policy(self.db, FIRE)["minutes"], 45)
+                self.assertEqual(settings.policy(self.db, SUN)["minutes"], 90)
+            model = Mock(return_value={"draft": "一楼壁炉区20.1℃，书带上了吗？"})
+            with patch.object(source, "now_ms", return_value=tick):
+                ledger.run_tick(
+                    self.db, "shadow", tick,
+                    {FIRE: source.Batch([(tick - 1, "temp_current", temp)], device=FIRE),
+                     SUN: source.Batch([], device=SUN)},
+                    quiet=QUIET, mode="shadow", group_decide=model,
+                )
+            if i == 1:
+                self.assertEqual(model.call_args.args[0]["due"], {FIRE: "first"})
+                self.assertIsNone(model.call_args.args[0]["candidates"][FIRE]["signal"])
+            else:
+                model.assert_not_called()
+
+    def test_early_then_first_then_repeat_and_same_tick_overlap(self):
+        settings.bind(self.db, "owner")
+        start = T - 7 * rules.HOUR  # 09:00
+        self.db.execute("UPDATE resident_grant SET enabled_ms=?", (start - B,))
+        transport = Mock(return_value="12345")
+        for i, values, kind, text in (
+            (0, (18, 18.3, 19), "warming", "一楼壁炉区在回暖，来翻翻书？"),
+            (1, (19.1, 19.4, 19.8), None, ""),
+            (3, (21,), "first", "一楼壁炉区21℃，来歇歇猫爪。"),
+            (8, (21,), None, ""),
+            (9, (), None, ""),
+            (10, (22,), "repeat", "一楼壁炉区22℃，带本书坐坐？"),
+        ):
+            tick = start + i * B
+            model = Mock(return_value={"draft": text})
+            rows = [(tick - (12 - j * 5) * rules.MINUTE, "temp_current", v)
+                    for j, v in enumerate(values)]
+            with patch.object(source, "now_ms", return_value=tick):
+                ledger.run_tick(
+                    self.db, "shadow", tick,
+                    {FIRE: source.Batch(rows, device=FIRE), SUN: source.Batch([], device=SUN)},
+                    quiet=QUIET, mode="shadow", group_decide=model,
+                )
+            if kind:
+                self.assertEqual(model.call_args.args[0]["due"], {FIRE: kind})
+                self.assertEqual(delivery.deliver(self.db, self.cfg, transport, lambda: tick), "accepted")
+            else:
+                model.assert_not_called()
+            if i == 0:
+                self.assertIsNone(settings.cycle(self.db, FIRE, tick)["last"])
+            if i == 3:
+                self.assertEqual(rules.due_at(settings.cycle(self.db, FIRE, tick)), start + 9 * B)
+        self.assertEqual(transport.call_count, 3)
+        self.assertIsNone(settings.cycle(self.db, FIRE, start + 24 * rules.HOUR)["last"])
+        for area in (FIRE, SUN):
+            rows = [(T - (12 - j * 5) * rules.MINUTE, "temp_current", value)
+                    for j, value in enumerate((19.5, 20, 24))]
+            c = rules.evaluate({}, area, T, rows, quiet=QUIET)
+            self.assertEqual(c["kind"], "first")
+            self.assertIsNotNone(c["signal"])
+
     def test_full_repeat_tied_to_delivery_receipt_and_updated_policy(self):
         settings.bind(self.db, "owner")
         self.db.execute(
             "INSERT INTO resident_attempts VALUES(?,?,?,'accepted','sim-receipt')",
-            (T - 8 * B, SUN, T - 8 * B + 4 * rules.MINUTE),
+            (T - 6 * B, SUN, T - 6 * B + 4 * rules.MINUTE),
         )
         with patch.object(source, "now_ms", return_value=T + 3 * rules.MINUTE):
             ledger.run_tick(
@@ -142,7 +210,7 @@ class ManagedReminderTests(unittest.TestCase):
                 warm(T),
                 quiet=QUIET,
                 mode="shadow",
-                group_decide=lambda ctx: mention(SUN),
+                group_decide=lambda ctx: BOTH,
             )
         sent = Mock(return_value="sim-new")
         self.assertEqual(
@@ -157,9 +225,55 @@ class ManagedReminderTests(unittest.TestCase):
             delivery.deliver(self.db, self.cfg, sent, lambda: T + 5 * rules.MINUTE),
             "already-attempted",
         )
-        sent.assert_called_once_with("sim-room", mention(SUN)["draft"])
+        sent.assert_called_once_with("sim-room", BOTH["draft"])
+        self.assertEqual(dict(self.db.execute("SELECT area,kind FROM resident_attempt_areas")), {FIRE: "first", SUN: "repeat"})
+        for area in (FIRE, SUN):
+            self.assertEqual(settings.cycle(self.db, area, T + B)["last"], T + 4 * rules.MINUTE)
 
-    def test_profile_voice_and_earliest_due_target(self):
+    def test_cooling_cancels_signal_in_same_batch_or_after_failure(self):
+        for area, values in ((FIRE, (18, 18.4, 18.8)), (SUN, (19.6, 20, 20.3))):
+            rows = [
+                (T - n * rules.MINUTE, "temp_current", value)
+                for n, value in zip((12, 8, 4), values)
+            ]
+            cooled = values[-1] - 0.1
+            self.assertIsNone(rules.evaluate(
+                {}, area, T, rows + [(T - 1, "temp_current", cooled)], quiet=QUIET
+            ))
+            state = {}
+            signal = rules.evaluate(state, area, T, rows, quiet=QUIET)["signal"]
+            state["pending"] = {"signal": signal, "since": signal["reported_ms"]}
+            self.assertIsNone(rules.evaluate(
+                state, area, T + B,
+                [(T + 1, "temp_current", cooled),
+                 (T + B - 1, "temp_current", values[-1] + 0.1)], quiet=QUIET,
+            ))
+            self.assertNotIn("pending", state)
+
+    def test_unconfirmed_survives_beijing_midnight_but_success_does_not(self):
+        settings.bind(self.db, "owner")
+        self.db.execute("UPDATE comfort_policy SET minutes=720")
+        night = T + 6 * rules.HOUR
+        morning = night + 9 * rules.HOUR
+        self.db.execute(
+            "INSERT INTO resident_attempts VALUES(?,?,?,'unconfirmed',NULL)",
+            (night, FIRE, night),
+        )
+        self.db.execute(
+            "INSERT INTO resident_attempts VALUES(?,?,?,'accepted','1234')",
+            (night - 1, SUN, night - 1),
+        )
+        with patch.object(source, "now_ms", return_value=morning + 1):
+            ledger.run_tick(
+                self.db, "shadow", morning, warm(morning), quiet=QUIET,
+                mode="shadow", group_decide=lambda _: mention(SUN),
+            )
+        ctx = ledger.comparisons(self.db, "shadow", morning)[0]["context"]
+        self.assertEqual(ctx["due"], {SUN: "first"})
+        self.assertEqual(settings.cycle(self.db, FIRE, morning)["uncertain"], night)
+        self.assertNotIn("uncertain", settings.cycle(self.db, FIRE, night + 12 * rules.HOUR))
+
+    def test_profile_voice_and_all_due_targets(self):
         with tempfile.TemporaryDirectory() as tmp:
             soul = Path(tmp) / ".hermes/profiles/erhua/SOUL.md"
             soul.parent.mkdir(parents=True)
@@ -200,7 +314,8 @@ class ManagedReminderTests(unittest.TestCase):
             messages = post.call_args.args[0]["messages"]
             self.assertIn("模拟二花口吻", messages[0]["content"])
             self.assertNotIn("私有资料", messages[0]["content"])
-            self.assertIn("due_invitation", messages[1]["content"])
+            self.assertIn('"due":', messages[1]["content"])
+            self.assertNotIn("只选一处", messages[0]["content"])
             with self.assertRaises(ValueError):
                 judge.validate_comparison(ctx, mention(SUN))
             for draft in ("一楼壁炉区想下去坐坐。",):

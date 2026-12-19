@@ -13,7 +13,10 @@ from pathlib import Path
 import rules
 
 STATE = Path.home() / ".local/state/qintopia-agentos/erhua-comfort/ledger.sqlite3"
-DEFAULTS = {rules.FIREPLACE: (22, 28, 60), rules.SUNROOM: (24, 30, 120)}
+DEFAULTS = rules.DEFAULTS
+ATTEMPT_AREAS = """CREATE TABLE IF NOT EXISTS resident_attempt_areas (
+    tick INTEGER REFERENCES resident_attempts, area TEXT NOT NULL, kind TEXT NOT NULL,
+    PRIMARY KEY(tick,area))"""
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS comfort_binding (
     singleton INTEGER PRIMARY KEY CHECK(singleton=1), guid TEXT NOT NULL, room TEXT NOT NULL, owner TEXT NOT NULL);
@@ -103,26 +106,49 @@ def policy(db, area):
 
 
 def cycle(db, area, tick):
-    row = policy(db, area)
-    day_start = (tick + 8 * rules.HOUR) // (24 * rules.HOUR) * (
-        24 * rules.HOUR
-    ) - 8 * rules.HOUR
-    prior = db.execute(
-        """SELECT MAX(attempted_ms) FROM resident_attempts
-                         WHERE area=? AND status='accepted' AND receipt IS NOT NULL AND attempted_ms>=?""",
-        (area, day_start),
-    ).fetchone()[0]
-    return {
-        "low": row["low"],
-        "high": row["high"],
-        "minutes": row["minutes"],
-        "version": row["version"],
-        "last": prior,
-    }
+    active = rules.default_cycle(area)
+    if binding(db):
+        row = policy(db, area)
+        active.update({k: row[k] for k in ("low", "high", "minutes", "version")})
+    elif not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='resident_attempts'"
+    ).fetchone():
+        return active
+    # 新记录按关联表取区，旧记录按原单区字段及当时冻结的候选识别。
+    rows = db.execute(
+        """SELECT a.attempted_ms,a.status,a.receipt,x.kind,b.candidate
+           FROM resident_attempts a LEFT JOIN resident_attempt_areas x ON x.tick=a.tick
+           LEFT JOIN batches b ON b.run_id='shadow' AND b.tick=a.tick AND b.area=?
+           WHERE COALESCE(x.area,a.area)=? AND (a.attempted_ms>=? OR a.status='unconfirmed')
+           ORDER BY a.attempted_ms DESC""",
+        (area, area, rules.day_start(tick)),
+    )
+    for ms, status, receipt, kind, raw in rows:
+        if status == "unconfirmed" and ms + active["minutes"] * rules.MINUTE > tick:
+            active.setdefault("uncertain", ms)
+        if status != "accepted" or not receipt:
+            continue
+        if not kind and raw:
+            old = json.loads(raw)
+            # 旧版 aside 也可能在舒适区之外；有冻结读数时不能靠名称猜测。
+            frozen = old.get("cycle")
+            # 旧续提醒按当时两端均含的区间发出，不追溯改写其回执。
+            if frozen and old["kind"] == "repeat":
+                if not frozen["low"] <= old["temperature"] <= frozen["high"]:
+                    continue
+            elif not rules.comfortable(
+                area, old["temperature"], frozen or rules.default_cycle(area)
+            ):
+                continue
+        if kind not in ("warming", "sun"):
+            active["last"] = ms
+            break
+    return active
 
 
 def describe(area, low, high, minutes):
-    return f"{area} {low:g}–{high:g}℃，每 {minutes} 分钟一次"
+    bounds = "下限不含，上限含" if area == rules.FIREPLACE else "两端含"
+    return f"{area} {low:g}–{high:g}℃（{bounds}），每 {minutes} 分钟一次"
 
 
 def number(value):

@@ -40,7 +40,7 @@ def invitation(db, now, enabled_ms):
         if (
             ms > enabled_ms
             and rules.reading_is_fresh(ms, now)
-            and row["low"] <= temp <= row["high"]
+            and rules.comfortable(row["area"], temp, row)
         ):
             options.append((ms, row["area"], temp))
     if not options:
@@ -121,10 +121,7 @@ def handle(db, event, now, transport=resident_delivery.send, *, action):
                 ).fetchone()
             ):
                 attempt += 1
-            db.execute(
-                "INSERT INTO resident_attempts(tick,area,attempted_ms) VALUES(?,?,?)",
-                (attempt, area, now),
-            )
+            resident_delivery.reserve(db, attempt, now, {area: "manual"})
         db.execute(
             "INSERT INTO manual_invitations VALUES(?,?,?,?,?)",
             (*key, event["actor"], attempt, result or UNKNOWN),
