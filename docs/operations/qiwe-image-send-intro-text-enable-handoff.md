@@ -33,7 +33,7 @@ QINTOPIA_QIWE_IMAGE_SEND_INTRO_TEXT_ENABLED=1
 **前提：这次仓库改动已合并并发布到生产 release**（脚本
 `deploy/sidecar/scripts/enable-qiwe-image-send-intro-text-production.sh` 已上线）。
 
-操作：在 GitHub 触发 workflow **`Run Production Runtime One-Shot`**，填：
+操作：在 GitHub 触发 workflow **`Operations` (operation `once`)**，填：
 
 ```text
 release_sha=<当前生产 release 的 40 位 SHA>
@@ -93,7 +93,7 @@ grep '^QINTOPIA_QIWE_IMAGE_SEND_INTRO_TEXT_ENABLED=1$' /etc/qintopia/message-sid
 | `deploy/sidecar/scripts/enable-qiwe-image-send-intro-text-production.sh` | 新增：写 env 的 fail-closed 脚本              |
 | `deploy/runner/qintopia-agent-os-deploy-runner`                          | 注册目标 + approval 映射 + 预演/执行两个 case |
 | `deploy/runner/deploy-request.schema.json`                               | targets / approval 枚举加入新值               |
-| `.github/workflows/run-production-runtime-one-shot.yml`                  | workflow 下拉选项 + 校验 case                 |
+| `.github/workflows/operations.yml`                                       | workflow 下拉选项 + 校验 case                 |
 | `tools/deploy/test-production-runtime-one-shot-runner.mjs`               | 新增端到端用例（已通过）                      |
 | `tools/deploy/check-deploy-runner.mjs`                                   | 同步各清单                                    |
 | `AGENTS.md`、`docs/operations/production-runtime-one-shot-runbook.md`    | 边界与操作文档                                |

@@ -79,7 +79,7 @@ queries, or evidence files.
 
 ## Apply
 
-Run `Run Production Runtime One-Shot` against the exact current Release SHA:
+Run `Operations` (operation `once`) against the exact current Release SHA:
 
 ```text
 runtime_one_shot_target=qiwe-webhook-ingress-apply

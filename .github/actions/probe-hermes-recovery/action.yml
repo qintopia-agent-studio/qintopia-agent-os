@@ -1,0 +1,57 @@
+name: Probe Hermes recovery
+description: Build, check and retain the candidate without production access.
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v6
+      with:
+        node-version: "24"
+    - uses: pnpm/action-setup@v6
+      with:
+        version: "10.29.2"
+    - uses: actions/setup-python@v6
+      with:
+        python-version: "3.12"
+    - uses: astral-sh/setup-uv@v7
+    - name: Install repository dependencies
+      shell: bash
+      run: pnpm install --frozen-lockfile
+    - uses: ./.github/actions/build-hermes-dashboard
+    - name: Install locked official Python runtime
+      working-directory: .local-workspace/official-core
+      shell: bash
+      run: uv sync --frozen --extra messaging --extra wecom --no-dev --python 3.12
+    - name: Validate artifact and activation transaction fixtures
+      shell: bash
+      run:
+        python3 -m unittest discover -s runtime/hermes/tests -p 'test_dashboard*.py' -v
+    - name: Verify consistent server-local backup fixtures
+      shell: bash
+      run:
+        python3 -m unittest discover -s runtime/hermes/tests -p test_recovery_backup.py
+        -v
+    - name: Verify root installation and Ubuntu script readability
+      shell: bash
+      run: |
+        id -u ubuntu >/dev/null 2>&1 || sudo useradd --create-home ubuntu
+        sudo python3 -m unittest discover -s runtime/hermes/tests -p 'test_repair_snapshot_permissions.py' -v
+    - name: Probe real official dashboard with synthetic profile
+      shell: bash
+      run:
+        .local-workspace/official-core/.venv/bin/python
+        runtime/hermes/check_dashboard_http.py --core-dir .local-workspace/official-core
+        --dist dist/hermes-dashboard/web_dist
+    - name: Build payload and discover packaged QiWe in fresh processes
+      env:
+        QINTOPIA_HERMES_DASHBOARD_ARTIFACT_DIR: dist/hermes-dashboard
+      shell: bash
+      run: |
+        node tools/deploy/test-deploy-bundle-runtime-dependencies.mjs
+        .local-workspace/official-core/.venv/bin/python runtime/hermes/check_core_plugin_compatibility.py --core-dir .local-workspace/official-core --plugin-dir dist/deploy-bundles/qintopia-agent-os-deploy-bundle/payload/skills/qiwe
+    - name: Upload complete candidate (not production activation)
+      uses: actions/upload-artifact@v7
+      with:
+        name: hermes-dashboard-2237be3-${{ github.sha }}
+        path: dist/hermes-dashboard/
+        if-no-files-found: error
+        retention-days: 14

@@ -9,7 +9,7 @@ of ad-hoc SSH commands.
 
 ## Workflow
 
-Use the `Apply Production Hermes Crons` workflow from `master`.
+Use the `Operations` (operation `apply`) workflow from `master`.
 
 Required inputs:
 
@@ -70,8 +70,8 @@ a cryptographic signature over `jobs.json`.
    the live declarations exist and no unreviewed drift is present.
 4. Run this workflow again with `apply_mode=enable`, preferably one target or one small
    profile group at a time.
-5. After the first scheduled run, use `Observe Production Runtime` worker-run targets to
-   confirm the reviewed Hermes wrapper wrote `run=ok` evidence.
+5. After the first scheduled run, use `Operations` (operation `observe`) worker-run
+   targets to confirm the reviewed Hermes wrapper wrote `run=ok` evidence.
 
 ## Preconditions
 

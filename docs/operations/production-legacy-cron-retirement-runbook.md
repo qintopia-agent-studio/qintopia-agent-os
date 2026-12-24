@@ -9,7 +9,7 @@ SSH commands.
 
 ## Workflow
 
-Use the `Retire Production Legacy Crons` workflow from `master`.
+Use the `Operations` (operation `retire`) workflow from `master`.
 
 Required inputs:
 

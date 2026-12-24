@@ -117,19 +117,18 @@ Paths below are repository-relative; Sidecar subsections use `runtime/sidecar/`.
   promoted. When ordinary release smoke fails, expose only the bounded
   `qintopia_smoke_release_safe_failure=` marker in deploy-result detail; never retain
   raw systemctl output, journal lines, env, prompts, or live Hermes cron content.
-- Production legacy Hermes cron retirement should use the
-  `Retire Production Legacy Crons` GitHub workflow after the reviewed release containing
-  the runner support is deployed. It creates a signed
-  `production-legacy-cron-retirement` deploy-runner request and accepts only these fixed
-  targets: `erhua-legacy-cron` and `xiaoman-legacy-cron`. Retirement is explicit and
-  must not be triggered as an automatic side effect of timer activation or observation
-  failure. Xiaoman retirement depends on the deployed runner unit keeping
-  `ProtectHome=read-only` while granting `ReadWritePaths` only to the fixed
-  `/home/ubuntu/.hermes/profiles/xiaoman/cron` directory; do not grant write access to
-  the whole Xiaoman profile. Erhua and Xiaoman retirement hash mismatches may emit only
-  sanitized `actual_sha256`, reviewed `expected_sha256`, and declaration-count evidence;
-  use that evidence for a follow-up reviewed expected-hash PR, never to bypass review or
-  retire an unreviewed cron file.
+- Production legacy Hermes cron retirement should use the `Operations` (operation
+  `retire`) GitHub workflow after the reviewed release containing the runner support is
+  deployed. It creates a signed `production-legacy-cron-retirement` deploy-runner
+  request and accepts only these fixed targets: `erhua-legacy-cron` and
+  `xiaoman-legacy-cron`. Retirement is explicit and must not be triggered as an
+  automatic side effect of timer activation or observation failure. Xiaoman retirement
+  depends on the deployed runner unit keeping `ProtectHome=read-only` while granting
+  `ReadWritePaths` only to the fixed `/home/ubuntu/.hermes/profiles/xiaoman/cron`
+  directory; do not grant write access to the whole Xiaoman profile. Erhua and Xiaoman
+  retirement hash mismatches may emit only sanitized `actual_sha256`, reviewed
+  `expected_sha256`, and declaration-count evidence; use that evidence for a follow-up
+  reviewed expected-hash PR, never to bypass review or retire an unreviewed cron file.
 - Hermes cron production apply scripts under
   `deploy/sidecar/scripts/apply-*-hermes-cron.sh` must remain executable (`100755`): the
   deploy runner executes the fixed script path directly, so a missing execute bit fails

@@ -51,11 +51,8 @@ const hasDangerousInputInterpolationInRun = (workflowText) => {
 const requiredFiles = [
   ".github/workflows/deploy-production.yml",
   ".github/workflows/rollback-production.yml",
-  ".github/workflows/activate-production-timers.yml",
-  ".github/workflows/observe-production-runtime.yml",
-  ".github/workflows/apply-production-hermes-crons.yml",
-  ".github/workflows/retire-production-legacy-crons.yml",
-  ".github/workflows/run-production-runtime-one-shot.yml",
+  ".github/workflows/operations.yml",
+  "tools/deploy/operation-inputs.sh",
   "deploy/runner/README.md",
   "deploy/runner/check-hermes-core-readiness.sh",
   "deploy/runner/check-hermes-wecom-readiness.sh",
@@ -1125,6 +1122,25 @@ if (exists("deploy/runner/deploy-result.schema.json")) {
   }
 }
 
+function operationText(id) {
+  const source = readText(".github/workflows/operations.yml");
+  const block = source.split("\n  " + id + ":")[1]?.split(/\n  [a-z-]+:/)[0];
+  if (!block) throw Error("Missing operation " + id);
+  if (!block.includes("source tools/deploy/operation-inputs.sh"))
+    throw Error("Missing shared input validation");
+  const job = readYaml(".github/workflows/operations.yml").jobs[id];
+  const waits = job.steps.filter((step) => step.run?.includes("wait-deploy-result.sh"));
+  if (
+    waits.length !== 1 ||
+    waits[0].if !== undefined ||
+    waits[0].env?.DEPLOY_REQUEST_SIGNING_KEY !==
+      "${{ secrets.DEPLOY_REQUEST_SIGNING_KEY }}" ||
+    waits[0].env?.DEPLOY_REQUEST_SIGNING_KEY_ID !== "production"
+  ) {
+    addError(id + ": mandatory signed receipt missing");
+  }
+  return block + "\n" + readText("tools/deploy/operation-inputs.sh");
+}
 if (exists(".github/workflows/deploy-production.yml")) {
   const workflow = YAML.parse(readText(".github/workflows/deploy-production.yml"));
   if (!workflow?.on?.workflow_dispatch) {
@@ -1138,10 +1154,19 @@ if (exists(".github/workflows/deploy-production.yml")) {
   const productionJobNames = Object.keys(workflow?.jobs || {}).sort();
   if (
     JSON.stringify(productionJobNames) !==
-    JSON.stringify(["build-release-artifacts", "request-deploy"])
+    JSON.stringify([
+      "build-and-probe",
+      "build-release-artifacts",
+      "deploy-bundle-artifact",
+      "publish-plan",
+      "qiwe-sidecar-artifact",
+      "request-deploy",
+      "sidecar-artifact",
+      "staging-sidecar-artifact",
+    ])
   ) {
     addError(
-      ".github/workflows/deploy-production.yml: dual-runtime publication must stay within the existing two jobs"
+      ".github/workflows/deploy-production.yml: unexpected production or build jobs"
     );
   }
   const runtimeProfileInput =
@@ -1218,10 +1243,12 @@ if (exists(".github/workflows/deploy-production.yml")) {
       ".github/workflows/deploy-production.yml: production deploy must not require contents: write"
     );
   }
-  const workflowText = readText(".github/workflows/deploy-production.yml");
+  const workflowText = readText(".github/workflows/deploy-production.yml").split(
+    "\n  build-and-probe:"
+  )[0];
   if (
     job?.if !==
-    "${{ always() && (github.ref == 'refs/heads/master' || (github.event_name == 'release' && !github.event.release.prerelease && needs.build-release-artifacts.result == 'success')) }}"
+    "${{ !cancelled() && ((github.event_name == 'workflow_dispatch' && inputs.mode == 'deploy' && needs.publish-plan.result == 'success' && github.ref == 'refs/heads/master' && !inputs.build_sidecar && !inputs.build_qiwe_sidecar && !inputs.build_staging_sidecar && !inputs.build_deploy_bundle && !inputs.upload_cos) || (github.event_name == 'release' && !github.event.release.prerelease && needs.build-release-artifacts.result == 'success')) }}"
   ) {
     addError(
       ".github/workflows/deploy-production.yml: request-deploy must require built Release artifacts before Release deploy requests"
@@ -1595,47 +1622,40 @@ if (exists(".github/workflows/rollback-production.yml")) {
   }
 }
 
-if (exists(".github/workflows/activate-production-timers.yml")) {
-  const workflow = YAML.parse(
-    readText(".github/workflows/activate-production-timers.yml")
-  );
-  const workflowText = readText(".github/workflows/activate-production-timers.yml");
+{
+  const workflow = readYaml(".github/workflows/operations.yml");
+  const workflowText = operationText("request-activation");
   const job = workflow?.jobs?.["request-activation"];
   const activationTargetsInput =
     workflow?.on?.workflow_dispatch?.inputs?.activation_targets;
   const releaseShaInput = workflow?.on?.workflow_dispatch?.inputs?.release_sha;
 
   if (!workflow?.on?.workflow_dispatch) {
-    addError(
-      ".github/workflows/activate-production-timers.yml: must use workflow_dispatch"
-    );
+    addError(".github/workflows/operations.yml: must use workflow_dispatch");
   }
   if (workflow?.concurrency?.group !== "production-deploy") {
     addError(
-      ".github/workflows/activate-production-timers.yml: must share production-deploy concurrency"
+      ".github/workflows/operations.yml: must share production-deploy concurrency"
     );
   }
   if (job?.environment !== "production") {
     addError(
-      ".github/workflows/activate-production-timers.yml: request-activation must use production environment"
+      ".github/workflows/operations.yml: request-activation must use production environment"
     );
   }
   if (job?.permissions?.contents !== "read") {
     addError(
-      ".github/workflows/activate-production-timers.yml: request-activation must keep contents permission read-only"
+      ".github/workflows/operations.yml: request-activation must keep contents permission read-only"
     );
   }
   if (releaseShaInput?.required !== true || releaseShaInput?.type !== "string") {
     addError(
-      ".github/workflows/activate-production-timers.yml: release_sha must be a required string input"
+      ".github/workflows/operations.yml: release_sha must be a required string input"
     );
   }
-  if (
-    activationTargetsInput?.default !==
-    "erhua-morning-brief,xiaoman-weekly-recruitment,xiaoman-weekly-plan-confirmation,xiaoman-weekly-preview"
-  ) {
+  if (activationTargetsInput?.default !== undefined) {
     addError(
-      ".github/workflows/activate-production-timers.yml: default activation targets must stay limited to Erhua and Xiaoman weekly loop timers"
+      ".github/workflows/operations.yml: no operation target may be selected implicitly"
     );
   }
   const waitStep = job?.steps?.find(
@@ -1643,7 +1663,7 @@ if (exists(".github/workflows/activate-production-timers.yml")) {
   );
   if (!waitStep || waitStep.if !== undefined) {
     addError(
-      ".github/workflows/activate-production-timers.yml: signed server activation result wait must be mandatory"
+      ".github/workflows/operations.yml: signed server activation result wait must be mandatory"
     );
   }
   if (
@@ -1652,12 +1672,12 @@ if (exists(".github/workflows/activate-production-timers.yml")) {
     waitStep?.env?.DEPLOY_REQUEST_SIGNING_KEY_ID !== "production"
   ) {
     addError(
-      ".github/workflows/activate-production-timers.yml: server activation result wait must verify the fixed result signature"
+      ".github/workflows/operations.yml: server activation result wait must verify the fixed result signature"
     );
   }
   if (workflowText.includes("WAIT_FOR_SERVER_DEPLOY_RESULT")) {
     addError(
-      ".github/workflows/activate-production-timers.yml: must not permit server result wait opt-out"
+      ".github/workflows/operations.yml: must not permit server result wait opt-out"
     );
   }
   const uploadJobNames = Object.entries(workflow?.jobs || {})
@@ -1665,19 +1685,17 @@ if (exists(".github/workflows/activate-production-timers.yml")) {
     .map(([jobName]) => jobName);
   if (uploadJobNames.length !== 0) {
     addError(
-      ".github/workflows/activate-production-timers.yml: timer activation must not require contents: write"
+      ".github/workflows/operations.yml: timer activation must not require contents: write"
     );
   }
   if (hasDangerousInputInterpolationInRun(workflowText)) {
     addError(
-      ".github/workflows/activate-production-timers.yml: workflow_dispatch inputs must not be interpolated directly inside run scripts"
+      ".github/workflows/operations.yml: workflow_dispatch inputs must not be interpolated directly inside run scripts"
     );
   }
   for (const forbidden of ["ssh ", "bash -c", "eval ", "gh release upload"]) {
     if (workflowText.includes(forbidden)) {
-      addError(
-        `.github/workflows/activate-production-timers.yml: forbidden ${forbidden}`
-      );
+      addError(`.github/workflows/operations.yml: forbidden ${forbidden}`);
     }
   }
   for (const fragment of [
@@ -1703,52 +1721,45 @@ if (exists(".github/workflows/activate-production-timers.yml")) {
     "wait-deploy-result.sh",
   ]) {
     if (!workflowText.includes(fragment)) {
-      addError(`.github/workflows/activate-production-timers.yml: missing ${fragment}`);
+      addError(`.github/workflows/operations.yml: missing ${fragment}`);
     }
   }
 }
 
-if (exists(".github/workflows/observe-production-runtime.yml")) {
-  const workflow = YAML.parse(
-    readText(".github/workflows/observe-production-runtime.yml")
-  );
-  const workflowText = readText(".github/workflows/observe-production-runtime.yml");
+{
+  const workflow = readYaml(".github/workflows/operations.yml");
+  const workflowText = operationText("request-observation");
   const job = workflow?.jobs?.["request-observation"];
   const observationTargetsInput =
     workflow?.on?.workflow_dispatch?.inputs?.observation_targets;
   const releaseShaInput = workflow?.on?.workflow_dispatch?.inputs?.release_sha;
 
   if (!workflow?.on?.workflow_dispatch) {
-    addError(
-      ".github/workflows/observe-production-runtime.yml: must use workflow_dispatch"
-    );
+    addError(".github/workflows/operations.yml: must use workflow_dispatch");
   }
   if (workflow?.concurrency?.group !== "production-deploy") {
     addError(
-      ".github/workflows/observe-production-runtime.yml: must share production-deploy concurrency"
+      ".github/workflows/operations.yml: must share production-deploy concurrency"
     );
   }
   if (job?.environment !== "production") {
     addError(
-      ".github/workflows/observe-production-runtime.yml: request-observation must use production environment"
+      ".github/workflows/operations.yml: request-observation must use production environment"
     );
   }
   if (job?.permissions?.contents !== "read") {
     addError(
-      ".github/workflows/observe-production-runtime.yml: request-observation must keep contents permission read-only"
+      ".github/workflows/operations.yml: request-observation must keep contents permission read-only"
     );
   }
   if (releaseShaInput?.required !== true || releaseShaInput?.type !== "string") {
     addError(
-      ".github/workflows/observe-production-runtime.yml: release_sha must be a required string input"
+      ".github/workflows/operations.yml: release_sha must be a required string input"
     );
   }
-  if (
-    observationTargetsInput?.default !==
-    "qiwe-image-send,xiaoman-daily-case-report-auto-publish"
-  ) {
+  if (observationTargetsInput?.default !== undefined) {
     addError(
-      ".github/workflows/observe-production-runtime.yml: default observation targets must stay limited to QiWe image-send and Xiaoman daily report"
+      ".github/workflows/operations.yml: no operation target may be selected implicitly"
     );
   }
   const waitStep = job?.steps?.find(
@@ -1756,7 +1767,7 @@ if (exists(".github/workflows/observe-production-runtime.yml")) {
   );
   if (!waitStep || waitStep.if !== undefined) {
     addError(
-      ".github/workflows/observe-production-runtime.yml: signed server observation result wait must be mandatory"
+      ".github/workflows/operations.yml: signed server observation result wait must be mandatory"
     );
   }
   if (
@@ -1765,12 +1776,12 @@ if (exists(".github/workflows/observe-production-runtime.yml")) {
     waitStep?.env?.DEPLOY_REQUEST_SIGNING_KEY_ID !== "production"
   ) {
     addError(
-      ".github/workflows/observe-production-runtime.yml: server observation result wait must verify the fixed result signature"
+      ".github/workflows/operations.yml: server observation result wait must verify the fixed result signature"
     );
   }
   if (workflowText.includes("WAIT_FOR_SERVER_DEPLOY_RESULT")) {
     addError(
-      ".github/workflows/observe-production-runtime.yml: must not permit server result wait opt-out"
+      ".github/workflows/operations.yml: must not permit server result wait opt-out"
     );
   }
   const uploadJobNames = Object.entries(workflow?.jobs || {})
@@ -1778,19 +1789,17 @@ if (exists(".github/workflows/observe-production-runtime.yml")) {
     .map(([jobName]) => jobName);
   if (uploadJobNames.length !== 0) {
     addError(
-      ".github/workflows/observe-production-runtime.yml: observation must not require contents: write"
+      ".github/workflows/operations.yml: observation must not require contents: write"
     );
   }
   if (hasDangerousInputInterpolationInRun(workflowText)) {
     addError(
-      ".github/workflows/observe-production-runtime.yml: workflow_dispatch inputs must not be interpolated directly inside run scripts"
+      ".github/workflows/operations.yml: workflow_dispatch inputs must not be interpolated directly inside run scripts"
     );
   }
   for (const forbidden of ["ssh ", "bash -c", "eval ", "gh release upload"]) {
     if (workflowText.includes(forbidden)) {
-      addError(
-        `.github/workflows/observe-production-runtime.yml: forbidden ${forbidden}`
-      );
+      addError(`.github/workflows/operations.yml: forbidden ${forbidden}`);
     }
   }
   for (const fragment of [
@@ -1800,7 +1809,7 @@ if (exists(".github/workflows/observe-production-runtime.yml")) {
     "normalize_csv_allowlist()",
     "release_sha must be a lowercase 40-character git SHA.",
     "git merge-base --is-ancestor",
-    "qiwe-image-send,xiaoman-daily-case-report-auto-publish",
+    "qiwe-image-send,space-automation-runtime,xiaoman-daily-case-report-auto-publish,hermes-cron-snapshot,hermes-cron-live-parity,erhua-morning-brief-worker-run,xiaoman-daily-case-report-worker-run,xiaoman-weekly-recruitment-worker-run,xiaoman-weekly-plan-confirmation-worker-run,xiaoman-weekly-preview-worker-run",
     "space-automation-runtime",
     "hermes-cron-snapshot",
     "hermes-cron-live-parity",
@@ -1818,16 +1827,14 @@ if (exists(".github/workflows/observe-production-runtime.yml")) {
     "wait-deploy-result.sh",
   ]) {
     if (!workflowText.includes(fragment)) {
-      addError(`.github/workflows/observe-production-runtime.yml: missing ${fragment}`);
+      addError(`.github/workflows/operations.yml: missing ${fragment}`);
     }
   }
 }
 
-if (exists(".github/workflows/apply-production-hermes-crons.yml")) {
-  const workflow = YAML.parse(
-    readText(".github/workflows/apply-production-hermes-crons.yml")
-  );
-  const workflowText = readText(".github/workflows/apply-production-hermes-crons.yml");
+{
+  const workflow = readYaml(".github/workflows/operations.yml");
+  const workflowText = operationText("request-hermes-cron-apply");
   const job = workflow?.jobs?.["request-hermes-cron-apply"];
   const targetsInput =
     workflow?.on?.workflow_dispatch?.inputs?.hermes_cron_apply_targets;
@@ -1835,53 +1842,46 @@ if (exists(".github/workflows/apply-production-hermes-crons.yml")) {
   const releaseShaInput = workflow?.on?.workflow_dispatch?.inputs?.release_sha;
 
   if (!workflow?.on?.workflow_dispatch) {
-    addError(
-      ".github/workflows/apply-production-hermes-crons.yml: must use workflow_dispatch"
-    );
+    addError(".github/workflows/operations.yml: must use workflow_dispatch");
   }
   if (workflow?.concurrency?.group !== "production-deploy") {
     addError(
-      ".github/workflows/apply-production-hermes-crons.yml: must share production-deploy concurrency"
+      ".github/workflows/operations.yml: must share production-deploy concurrency"
     );
   }
   if (job?.environment !== "production") {
     addError(
-      ".github/workflows/apply-production-hermes-crons.yml: request-hermes-cron-apply must use production environment"
+      ".github/workflows/operations.yml: request-hermes-cron-apply must use production environment"
     );
   }
   if (job?.permissions?.contents !== "read") {
     addError(
-      ".github/workflows/apply-production-hermes-crons.yml: request-hermes-cron-apply must keep contents permission read-only"
+      ".github/workflows/operations.yml: request-hermes-cron-apply must keep contents permission read-only"
     );
   }
   if (releaseShaInput?.required !== true || releaseShaInput?.type !== "string") {
     addError(
-      ".github/workflows/apply-production-hermes-crons.yml: release_sha must be a required string input"
+      ".github/workflows/operations.yml: release_sha must be a required string input"
     );
   }
   if (
-    modeInput?.required !== true ||
+    modeInput?.required !== false ||
     modeInput?.type !== "choice" ||
-    modeInput?.default !== "install"
+    modeInput?.default !== "none"
   ) {
     addError(
-      ".github/workflows/apply-production-hermes-crons.yml: apply_mode must be a required install-default choice"
+      ".github/workflows/operations.yml: apply_mode must be a explicit choice without implicit install"
     );
   }
   const modeOptions = modeInput?.options || [];
   for (const expectedMode of ["install", "enable"]) {
     if (!modeOptions.includes(expectedMode)) {
-      addError(
-        `.github/workflows/apply-production-hermes-crons.yml: missing mode option ${expectedMode}`
-      );
+      addError(`.github/workflows/operations.yml: missing mode option ${expectedMode}`);
     }
   }
-  if (
-    targetsInput?.default !==
-    "erhua-morning-brief,erhua-activity-recruitment,xiaoman-daily-case-report,xiaoman-weekly-recruitment,xiaoman-weekly-plan-confirmation,xiaoman-weekly-preview"
-  ) {
+  if (targetsInput?.default !== undefined) {
     addError(
-      ".github/workflows/apply-production-hermes-crons.yml: default targets must stay limited to the reviewed Hermes cron jobs"
+      ".github/workflows/operations.yml: no operation target may be selected implicitly"
     );
   }
   const uploadJobNames = Object.entries(workflow?.jobs || {})
@@ -1889,19 +1889,17 @@ if (exists(".github/workflows/apply-production-hermes-crons.yml")) {
     .map(([jobName]) => jobName);
   if (uploadJobNames.length !== 0) {
     addError(
-      ".github/workflows/apply-production-hermes-crons.yml: Hermes cron apply must not require contents: write"
+      ".github/workflows/operations.yml: Hermes cron apply must not require contents: write"
     );
   }
   if (hasDangerousInputInterpolationInRun(workflowText)) {
     addError(
-      ".github/workflows/apply-production-hermes-crons.yml: workflow_dispatch inputs must not be interpolated directly inside run scripts"
+      ".github/workflows/operations.yml: workflow_dispatch inputs must not be interpolated directly inside run scripts"
     );
   }
   for (const forbidden of ["ssh ", "bash -c", "eval ", "gh release upload"]) {
     if (workflowText.includes(forbidden)) {
-      addError(
-        `.github/workflows/apply-production-hermes-crons.yml: forbidden ${forbidden}`
-      );
+      addError(`.github/workflows/operations.yml: forbidden ${forbidden}`);
     }
   }
   for (const fragment of [
@@ -1925,54 +1923,47 @@ if (exists(".github/workflows/apply-production-hermes-crons.yml")) {
     "create-deploy-request.mjs",
     "upload-deploy-request.sh",
     "wait-deploy-result.sh",
-    "WAIT_FOR_SERVER_DEPLOY_RESULT",
   ]) {
     if (!workflowText.includes(fragment)) {
-      addError(
-        `.github/workflows/apply-production-hermes-crons.yml: missing ${fragment}`
-      );
+      addError(`.github/workflows/operations.yml: missing ${fragment}`);
     }
   }
 }
 
-if (exists(".github/workflows/retire-production-legacy-crons.yml")) {
-  const workflow = YAML.parse(
-    readText(".github/workflows/retire-production-legacy-crons.yml")
-  );
-  const workflowText = readText(".github/workflows/retire-production-legacy-crons.yml");
+{
+  const workflow = readYaml(".github/workflows/operations.yml");
+  const workflowText = operationText("request-retirement");
   const job = workflow?.jobs?.["request-retirement"];
   const targetsInput =
     workflow?.on?.workflow_dispatch?.inputs?.legacy_cron_retirement_targets;
   const releaseShaInput = workflow?.on?.workflow_dispatch?.inputs?.release_sha;
 
   if (!workflow?.on?.workflow_dispatch) {
-    addError(
-      ".github/workflows/retire-production-legacy-crons.yml: must use workflow_dispatch"
-    );
+    addError(".github/workflows/operations.yml: must use workflow_dispatch");
   }
   if (workflow?.concurrency?.group !== "production-deploy") {
     addError(
-      ".github/workflows/retire-production-legacy-crons.yml: must share production-deploy concurrency"
+      ".github/workflows/operations.yml: must share production-deploy concurrency"
     );
   }
   if (job?.environment !== "production") {
     addError(
-      ".github/workflows/retire-production-legacy-crons.yml: request-retirement must use production environment"
+      ".github/workflows/operations.yml: request-retirement must use production environment"
     );
   }
   if (job?.permissions?.contents !== "read") {
     addError(
-      ".github/workflows/retire-production-legacy-crons.yml: request-retirement must keep contents permission read-only"
+      ".github/workflows/operations.yml: request-retirement must keep contents permission read-only"
     );
   }
   if (releaseShaInput?.required !== true || releaseShaInput?.type !== "string") {
     addError(
-      ".github/workflows/retire-production-legacy-crons.yml: release_sha must be a required string input"
+      ".github/workflows/operations.yml: release_sha must be a required string input"
     );
   }
-  if (targetsInput?.default !== "erhua-legacy-cron,xiaoman-legacy-cron") {
+  if (targetsInput?.default !== undefined) {
     addError(
-      ".github/workflows/retire-production-legacy-crons.yml: default targets must stay limited to Erhua and Xiaoman legacy crons"
+      ".github/workflows/operations.yml: no operation target may be selected implicitly"
     );
   }
   const uploadJobNames = Object.entries(workflow?.jobs || {})
@@ -1980,19 +1971,17 @@ if (exists(".github/workflows/retire-production-legacy-crons.yml")) {
     .map(([jobName]) => jobName);
   if (uploadJobNames.length !== 0) {
     addError(
-      ".github/workflows/retire-production-legacy-crons.yml: legacy cron retirement must not require contents: write"
+      ".github/workflows/operations.yml: legacy cron retirement must not require contents: write"
     );
   }
   if (hasDangerousInputInterpolationInRun(workflowText)) {
     addError(
-      ".github/workflows/retire-production-legacy-crons.yml: workflow_dispatch inputs must not be interpolated directly inside run scripts"
+      ".github/workflows/operations.yml: workflow_dispatch inputs must not be interpolated directly inside run scripts"
     );
   }
   for (const forbidden of ["ssh ", "bash -c", "eval ", "gh release upload"]) {
     if (workflowText.includes(forbidden)) {
-      addError(
-        `.github/workflows/retire-production-legacy-crons.yml: forbidden ${forbidden}`
-      );
+      addError(`.github/workflows/operations.yml: forbidden ${forbidden}`);
     }
   }
   for (const fragment of [
@@ -2014,23 +2003,16 @@ if (exists(".github/workflows/retire-production-legacy-crons.yml")) {
     "create-deploy-request.mjs",
     "upload-deploy-request.sh",
     "wait-deploy-result.sh",
-    "WAIT_FOR_SERVER_DEPLOY_RESULT",
   ]) {
     if (!workflowText.includes(fragment)) {
-      addError(
-        `.github/workflows/retire-production-legacy-crons.yml: missing ${fragment}`
-      );
+      addError(`.github/workflows/operations.yml: missing ${fragment}`);
     }
   }
 }
 
-if (exists(".github/workflows/run-production-runtime-one-shot.yml")) {
-  const workflow = YAML.parse(
-    readText(".github/workflows/run-production-runtime-one-shot.yml")
-  );
-  const workflowText = readText(
-    ".github/workflows/run-production-runtime-one-shot.yml"
-  );
+{
+  const workflow = readYaml(".github/workflows/operations.yml");
+  const workflowText = operationText("request-runtime-one-shot");
   const job = workflow?.jobs?.["request-runtime-one-shot"];
   const targetInput = workflow?.on?.workflow_dispatch?.inputs?.runtime_one_shot_target;
   const releaseShaInput = workflow?.on?.workflow_dispatch?.inputs?.release_sha;
@@ -2038,43 +2020,41 @@ if (exists(".github/workflows/run-production-runtime-one-shot.yml")) {
   const approvalInput = workflow?.on?.workflow_dispatch?.inputs?.approval;
 
   if (!workflow?.on?.workflow_dispatch) {
-    addError(
-      ".github/workflows/run-production-runtime-one-shot.yml: must use workflow_dispatch"
-    );
+    addError(".github/workflows/operations.yml: must use workflow_dispatch");
   }
   if (workflow?.concurrency?.group !== "production-deploy") {
     addError(
-      ".github/workflows/run-production-runtime-one-shot.yml: must share production-deploy concurrency"
+      ".github/workflows/operations.yml: must share production-deploy concurrency"
     );
   }
   if (job?.environment !== "production") {
     addError(
-      ".github/workflows/run-production-runtime-one-shot.yml: request-runtime-one-shot must use production environment"
+      ".github/workflows/operations.yml: request-runtime-one-shot must use production environment"
     );
   }
   if (job?.permissions?.contents !== "read") {
     addError(
-      ".github/workflows/run-production-runtime-one-shot.yml: request-runtime-one-shot must keep contents permission read-only"
+      ".github/workflows/operations.yml: request-runtime-one-shot must keep contents permission read-only"
     );
   }
   if (releaseShaInput?.required !== true || releaseShaInput?.type !== "string") {
     addError(
-      ".github/workflows/run-production-runtime-one-shot.yml: release_sha must be a required string input"
+      ".github/workflows/operations.yml: release_sha must be a required string input"
     );
   }
-  if (approvalInput?.required !== true || approvalInput?.type !== "string") {
+  if (approvalInput?.required !== false || approvalInput?.type !== "string") {
     addError(
-      ".github/workflows/run-production-runtime-one-shot.yml: approval must be a required string input"
+      ".github/workflows/operations.yml: approval must be validated for one-shot only"
     );
   }
   if (payloadSha256Input?.required !== false || payloadSha256Input?.type !== "string") {
     addError(
-      ".github/workflows/run-production-runtime-one-shot.yml: payload_sha256 must be an optional string input"
+      ".github/workflows/operations.yml: payload_sha256 must be an optional string input"
     );
   }
-  if (targetInput?.default !== "xiaoman-daily-case-report-auto-publish-backfill") {
+  if (targetInput?.default !== "none") {
     addError(
-      ".github/workflows/run-production-runtime-one-shot.yml: default target must stay limited to Xiaoman daily report backfill"
+      ".github/workflows/operations.yml: no operation target may be selected implicitly"
     );
   }
   const targetOptions = targetInput?.options || [];
@@ -2097,7 +2077,7 @@ if (exists(".github/workflows/run-production-runtime-one-shot.yml")) {
   ]) {
     if (!targetOptions.includes(expectedTarget)) {
       addError(
-        `.github/workflows/run-production-runtime-one-shot.yml: missing target option ${expectedTarget}`
+        `.github/workflows/operations.yml: missing target option ${expectedTarget}`
       );
     }
   }
@@ -2106,7 +2086,7 @@ if (exists(".github/workflows/run-production-runtime-one-shot.yml")) {
   );
   if (!waitStep || waitStep.if !== undefined) {
     addError(
-      ".github/workflows/run-production-runtime-one-shot.yml: signed server runtime one-shot result wait must be mandatory"
+      ".github/workflows/operations.yml: signed server runtime one-shot result wait must be mandatory"
     );
   }
   if (
@@ -2115,12 +2095,12 @@ if (exists(".github/workflows/run-production-runtime-one-shot.yml")) {
     waitStep?.env?.DEPLOY_REQUEST_SIGNING_KEY_ID !== "production"
   ) {
     addError(
-      ".github/workflows/run-production-runtime-one-shot.yml: server runtime one-shot result wait must verify the fixed result signature"
+      ".github/workflows/operations.yml: server runtime one-shot result wait must verify the fixed result signature"
     );
   }
   if (workflowText.includes("WAIT_FOR_SERVER_DEPLOY_RESULT")) {
     addError(
-      ".github/workflows/run-production-runtime-one-shot.yml: must not permit server result wait opt-out"
+      ".github/workflows/operations.yml: must not permit server result wait opt-out"
     );
   }
   const uploadJobNames = Object.entries(workflow?.jobs || {})
@@ -2128,19 +2108,17 @@ if (exists(".github/workflows/run-production-runtime-one-shot.yml")) {
     .map(([jobName]) => jobName);
   if (uploadJobNames.length !== 0) {
     addError(
-      ".github/workflows/run-production-runtime-one-shot.yml: runtime one-shot must not require contents: write"
+      ".github/workflows/operations.yml: runtime one-shot must not require contents: write"
     );
   }
   if (hasDangerousInputInterpolationInRun(workflowText)) {
     addError(
-      ".github/workflows/run-production-runtime-one-shot.yml: workflow_dispatch inputs must not be interpolated directly inside run scripts"
+      ".github/workflows/operations.yml: workflow_dispatch inputs must not be interpolated directly inside run scripts"
     );
   }
   for (const forbidden of ["ssh ", "bash -c", "eval ", "gh release upload"]) {
     if (workflowText.includes(forbidden)) {
-      addError(
-        `.github/workflows/run-production-runtime-one-shot.yml: forbidden ${forbidden}`
-      );
+      addError(`.github/workflows/operations.yml: forbidden ${forbidden}`);
     }
   }
   for (const fragment of [
@@ -2176,9 +2154,7 @@ if (exists(".github/workflows/run-production-runtime-one-shot.yml")) {
     "wait-deploy-result.sh",
   ]) {
     if (!workflowText.includes(fragment)) {
-      addError(
-        `.github/workflows/run-production-runtime-one-shot.yml: missing ${fragment}`
-      );
+      addError(`.github/workflows/operations.yml: missing ${fragment}`);
     }
   }
 }

@@ -230,7 +230,7 @@ const runProvisionWithoutTestMode = (extraEnv = {}) =>
       ...process.env,
       QINTOPIA_STAGING_SIDECAR_PROVISION_APPROVAL: "approved-staging-sidecar-provision",
       GITHUB_REPOSITORY: "qintopia-agent-studio/qintopia-agent-os",
-      GITHUB_WORKFLOW: "artifacts.yml",
+      GITHUB_WORKFLOW: "deploy-production.yml",
       ...extraEnv,
     },
     encoding: "utf8",

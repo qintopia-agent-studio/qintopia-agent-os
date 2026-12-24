@@ -263,7 +263,7 @@ if (!exists(stagingArtifactProvisionPath)) {
     "fetch-cos-artifact.sh",
     "approved-staging-sidecar-provision",
     'repo="qintopia-agent-studio/qintopia-agent-os"',
-    'workflow="artifacts.yml"',
+    'workflow="deploy-production.yml"',
     "GITHUB_REPOSITORY override is not allowed",
     "GITHUB_WORKFLOW override is not allowed",
     "validate_timeout_seconds",
@@ -5663,7 +5663,7 @@ if (!exists(sidecarArtifactBoundaryHelperPath)) {
   }
 }
 
-const artifactsWorkflowPath = ".github/workflows/artifacts.yml";
+const artifactsWorkflowPath = ".github/workflows/deploy-production.yml";
 if (exists(artifactsWorkflowPath)) {
   const workflow = readText(artifactsWorkflowPath);
   for (const fragment of [

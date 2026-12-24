@@ -1,14 +1,14 @@
 # Production Runtime One-Shot Runbook
 
-Use the `Run Production Runtime One-Shot` GitHub workflow only after the reviewed
-Release has been deployed. Erhua immediate runs still require the corresponding
-production timer to be enabled. Xiaoman daily case-report backfill is different after
-the Hermes cutover: it runs the fixed release-local worker directly for one reviewed
-date and must not require the retired systemd timer to be enabled. The QiWe ingress
-targets instead require the fixed disabled nginx include, server-local secrets, and
-authenticated loopback adapter preflight described in the dedicated ingress runbook.
-This path is for an explicit, owner-approved immediate recovery or control execution of
-a fixed production target.
+Use the `Operations` (operation `once`) GitHub workflow only after the reviewed Release
+has been deployed. Erhua immediate runs still require the corresponding production timer
+to be enabled. Xiaoman daily case-report backfill is different after the Hermes cutover:
+it runs the fixed release-local worker directly for one reviewed date and must not
+require the retired systemd timer to be enabled. The QiWe ingress targets instead
+require the fixed disabled nginx include, server-local secrets, and authenticated
+loopback adapter preflight described in the dedicated ingress runbook. This path is for
+an explicit, owner-approved immediate recovery or control execution of a fixed
+production target.
 
 ## Scope
 
@@ -249,7 +249,7 @@ approval=approved-production-hermes-cron-snapshot
 
 This writes only the fixed Hermes snapshot systemd user units and the server-local
 snapshot repo. It must not print live cron JSON, group ids, prompts, env values, raw
-script output, or raw logs. Verify with `Observe Production Runtime` using
+script output, or raw logs. Verify with `Operations` (operation `observe`) using
 `observation_targets=hermes-cron-snapshot,hermes-cron-live-parity`.
 
 ### Qiwe Authenticated Webhook Ingress
@@ -297,6 +297,6 @@ This workflow must not:
   scheduler is now Hermes and the one-shot calls the worker boundary directly;
 - repair any other persistent config value.
 
-Use `Activate Production Timers` for timer activation, `Retire Production Legacy Crons`
-for legacy cron retirement, and target-specific rollback workflows or scripts for
-rollback.
+Use `Operations` (operation `activate`) for timer activation, `Operations` (operation
+`retire`) for legacy cron retirement, and target-specific rollback workflows or scripts
+for rollback.

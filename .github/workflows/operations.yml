@@ -1,0 +1,957 @@
+name: Operations
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Select one reviewed operation and supply only its fields.
+        required: true
+        type: choice
+        options: [none, activate, apply, retire, observe, once]
+        default: none
+      release_sha:
+        description: Current production release SHA to bind the selected operation to.
+        required: true
+        type: string
+      activation_targets:
+        description: >-
+          Comma-separated fixed targets: erhua-morning-brief,xiaoman-weekly-recruitment,
+          xiaoman-weekly-plan-confirmation,xiaoman-weekly-preview,
+          xiaoman-daily-case-report-auto-publish,space-automation-runtime.
+        required: false
+        type: string
+      notes:
+        description: Operator notes for the selected operation request.
+        required: false
+        type: string
+      space_automation_runtime_approval:
+        description:
+          Required request-bound owner approval phrase for Space automation runtime
+          activation.
+        required: false
+        type: string
+      apply_mode:
+        description:
+          Fixed apply mode. Use install first, then enable in a later request.
+        required: false
+        type: choice
+        default: none
+        options:
+          - none
+          - install
+          - enable
+      hermes_cron_apply_targets:
+        description: >-
+          Comma-separated fixed targets: erhua-morning-brief,
+          erhua-activity-recruitment,
+          xiaoman-daily-case-report,xiaoman-weekly-recruitment,
+          xiaoman-weekly-plan-confirmation,xiaoman-weekly-preview.
+        required: false
+        type: string
+      observation_targets:
+        description: >-
+          Comma-separated fixed targets: qiwe-image-send, space-automation-runtime,
+          xiaoman-daily-case-report-auto-publish, hermes-cron-snapshot,
+          hermes-cron-live-parity, erhua-morning-brief-worker-run,
+          xiaoman-daily-case-report-worker-run, xiaoman-weekly-recruitment-worker-run,
+          xiaoman-weekly-plan-confirmation-worker-run,
+          xiaoman-weekly-preview-worker-run.
+        required: false
+        type: string
+      legacy_cron_retirement_targets:
+        description: >-
+          Comma-separated fixed targets: erhua-legacy-cron,xiaoman-legacy-cron.
+        required: false
+        type: string
+      runtime_one_shot_target:
+        description: Fixed one-shot target to run.
+        required: false
+        type: choice
+        default: none
+        options:
+          - none
+          - xiaoman-daily-case-report-auto-publish-backfill
+          - xiaoman-daily-case-report-approval-repair
+          - xiaoman-daily-case-report-read-through-repair
+          - xiaoman-daily-case-report-chat-id-repair
+          - xiaoman-daily-case-report-target-group-id-repair
+          - xiaoman-daily-case-report-storage-backend-repair
+          - xiaoman-creative-profile-candidates-apply
+          - erhua-morning-brief
+          - hermes-cron-snapshot-install
+          - qiwe-image-send-intro-text-enable
+          - qiwe-webhook-ingress-apply
+          - qiwe-webhook-ingress-rollback
+          - space-automation-runtime-rollback
+          - welcome-card-install
+          - welcome-card-rollback
+      backfill_date:
+        description: YYYY-MM-DD, required only for Xiaoman daily report backfill.
+        required: false
+        type: string
+      payload_sha256:
+        description:
+          64-character SHA-256 for the fixed server-local reviewed payload, required
+          only for Xiaoman creative-profile candidates apply.
+        required: false
+        type: string
+      approval:
+        description: Target-specific owner approval phrase.
+        required: false
+        type: string
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: "24"
+  PNPM_VERSION: "10.29.2"
+  TENCENT_COS_BUCKET:
+    ${{ vars.TENCENT_COS_BUCKET || 'qintopia-agent-os-artifacts-1305166808' }}
+  TENCENT_COS_REGION: ${{ vars.TENCENT_COS_REGION || 'ap-shanghai' }}
+  TENCENT_COS_ENDPOINT: ${{ vars.TENCENT_COS_ENDPOINT || '' }}
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: master
+      - name: Validate operation
+        run: |
+          test "$GITHUB_REF" = refs/heads/master
+          node tools/ci/dispatch.mjs
+
+  request-activation:
+    name: Activate Production Timers
+    needs: validate
+    if: ${{ needs.validate.result == 'success' && inputs.operation == 'activate' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - uses: ./.github/actions/prepare-operation
+
+      - name: Resolve activation inputs
+        id: resolve
+        shell: bash
+        env:
+          INPUT_RELEASE_SHA: ${{ github.event.inputs.release_sha || '' }}
+          INPUT_ACTIVATION_TARGETS: ${{ github.event.inputs.activation_targets || '' }}
+          INPUT_NOTES: ${{ github.event.inputs.notes || '' }}
+          INPUT_SPACE_AUTOMATION_RUNTIME_APPROVAL:
+            ${{ github.event.inputs.space_automation_runtime_approval || '' }}
+        run: |
+          set -euo pipefail
+
+          source tools/deploy/operation-inputs.sh
+
+          activation_targets="$(normalize_csv_allowlist \
+            activation_targets \
+            "$INPUT_ACTIVATION_TARGETS" \
+            "erhua-morning-brief,xiaoman-weekly-recruitment,xiaoman-weekly-plan-confirmation,xiaoman-weekly-preview,xiaoman-daily-case-report-auto-publish,space-automation-runtime")"
+          if [[ "$activation_targets" == *"space-automation-runtime"* && "$activation_targets" != "space-automation-runtime" ]]; then
+            echo "space-automation-runtime must be the sole activation target when selected." >&2
+            exit 2
+          fi
+          if [[ "$activation_targets" == "space-automation-runtime" && "$INPUT_SPACE_AUTOMATION_RUNTIME_APPROVAL" != "approved-production-space-automation-runtime" ]]; then
+            echo "space_automation_runtime_approval must be the exact request-bound owner approval phrase when Space automation runtime is selected." >&2
+            exit 2
+          fi
+          if [[ "$activation_targets" != "space-automation-runtime" && -n "$INPUT_SPACE_AUTOMATION_RUNTIME_APPROVAL" ]]; then
+            echo "space_automation_runtime_approval is only valid for Space automation runtime." >&2
+            exit 2
+          fi
+
+          notes_delimiter="activation_notes_$(uuidgen | tr '[:upper:]' '[:lower:]')"
+          {
+            echo "release-sha=${release_sha}"
+            echo "activation-targets=${activation_targets}"
+            echo "space-automation-runtime-approval=${INPUT_SPACE_AUTOMATION_RUNTIME_APPROVAL}"
+            echo "notes<<${notes_delimiter}"
+            echo "$INPUT_NOTES"
+            echo "${notes_delimiter}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Validate deploy runner contracts
+        run: pnpm deploy:runner:check
+
+      - name: Validate Tencent COS upload configuration
+        shell: bash
+        env:
+          TENCENT_COS_SECRET_ID: ${{ secrets.TENCENT_COS_SECRET_ID }}
+          TENCENT_COS_SECRET_KEY: ${{ secrets.TENCENT_COS_SECRET_KEY }}
+          DEPLOY_REQUEST_SIGNING_KEY: ${{ secrets.DEPLOY_REQUEST_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$TENCENT_COS_SECRET_ID" || -z "$TENCENT_COS_SECRET_KEY" || -z "$DEPLOY_REQUEST_SIGNING_KEY" ]]; then
+            echo "TENCENT_COS_SECRET_ID, TENCENT_COS_SECRET_KEY, and DEPLOY_REQUEST_SIGNING_KEY are required in the production environment." >&2
+            exit 2
+          fi
+
+      - name: Create activation request
+        run:
+          node tools/deploy/create-deploy-request.mjs --output
+          dist/deploy-requests/request.json
+        env:
+          DEPLOY_COMMIT_SHA: ${{ steps.resolve.outputs.release-sha }}
+          DEPLOY_RUNTIME_SHA: ${{ steps.resolve.outputs.release-sha }}
+          DEPLOY_RUNTIME_ARTIFACT_PROFILE: huabaosi-production
+          DEPLOY_BUNDLE_SHA: ${{ steps.resolve.outputs.release-sha }}
+          DEPLOY_RELEASE_SHA: ${{ steps.resolve.outputs.release-sha }}
+          DEPLOY_RELEASE_SCOPE: production-activation
+          DEPLOY_RESTART_TARGETS: qintopia-system-services
+          DEPLOY_DRY_RUN: "false"
+          DEPLOY_ROLLBACK_ON_SMOKE_FAILURE: "false"
+          DEPLOY_ACTIVATION_TARGETS: ${{ steps.resolve.outputs.activation-targets }}
+          DEPLOY_SPACE_AUTOMATION_RUNTIME_APPROVAL:
+            ${{ steps.resolve.outputs.space-automation-runtime-approval }}
+          DEPLOY_NOTES: ${{ steps.resolve.outputs.notes }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          TENCENT_COS_BUCKET: ${{ env.TENCENT_COS_BUCKET }}
+          TENCENT_COS_REGION: ${{ env.TENCENT_COS_REGION }}
+          DEPLOY_REQUEST_SIGNING_KEY: ${{ secrets.DEPLOY_REQUEST_SIGNING_KEY }}
+          DEPLOY_REQUEST_SIGNING_KEY_ID: production
+
+      - name: Upload activation request to Tencent COS
+        run:
+          deploy/runner/upload-deploy-request.sh --request-file
+          dist/deploy-requests/request.json
+        env:
+          TENCENT_COS_BUCKET: ${{ env.TENCENT_COS_BUCKET }}
+          TENCENT_COS_REGION: ${{ env.TENCENT_COS_REGION }}
+          TENCENT_COS_SECRET_ID: ${{ secrets.TENCENT_COS_SECRET_ID }}
+          TENCENT_COS_SECRET_KEY: ${{ secrets.TENCENT_COS_SECRET_KEY }}
+          TENCENT_COS_ENDPOINT: ${{ env.TENCENT_COS_ENDPOINT }}
+
+      - name: Wait for server activation result
+        run:
+          deploy/runner/wait-deploy-result.sh --request-file
+          dist/deploy-requests/request.json
+        env:
+          TENCENT_COS_BUCKET: ${{ env.TENCENT_COS_BUCKET }}
+          TENCENT_COS_REGION: ${{ env.TENCENT_COS_REGION }}
+          TENCENT_COS_SECRET_ID: ${{ secrets.TENCENT_COS_SECRET_ID }}
+          TENCENT_COS_SECRET_KEY: ${{ secrets.TENCENT_COS_SECRET_KEY }}
+          TENCENT_COS_ENDPOINT: ${{ env.TENCENT_COS_ENDPOINT }}
+          DEPLOY_REQUEST_SIGNING_KEY: ${{ secrets.DEPLOY_REQUEST_SIGNING_KEY }}
+          DEPLOY_REQUEST_SIGNING_KEY_ID: production
+          DEPLOY_RESULT_TIMEOUT_SECONDS:
+            ${{ vars.DEPLOY_RESULT_TIMEOUT_SECONDS || '900' }}
+          DEPLOY_RESULT_POLL_SECONDS: ${{ vars.DEPLOY_RESULT_POLL_SECONDS || '15' }}
+
+      - name: Upload activation request audit artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: qintopia-agent-os-activation-request
+          path: dist/deploy-requests/request.json
+          retention-days: 30
+          if-no-files-found: error
+
+  request-hermes-cron-apply:
+    name: Apply Production Hermes Crons
+    needs: validate
+    if: ${{ needs.validate.result == 'success' && inputs.operation == 'apply' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - uses: ./.github/actions/prepare-operation
+
+      - name: Resolve Hermes cron apply inputs
+        id: resolve
+        shell: bash
+        env:
+          INPUT_RELEASE_SHA: ${{ github.event.inputs.release_sha || '' }}
+          INPUT_APPLY_MODE: ${{ github.event.inputs.apply_mode || '' }}
+          INPUT_HERMES_CRON_APPLY_TARGETS:
+            ${{ github.event.inputs.hermes_cron_apply_targets || '' }}
+          INPUT_NOTES: ${{ github.event.inputs.notes || '' }}
+        run: |
+          set -euo pipefail
+
+          source tools/deploy/operation-inputs.sh
+
+          apply_mode="$INPUT_APPLY_MODE"
+          require_single_line apply_mode "$apply_mode"
+          case "$apply_mode" in
+            install | enable)
+              ;;
+            *)
+              echo "apply_mode must be install or enable." >&2
+              exit 2
+              ;;
+          esac
+
+          hermes_cron_apply_targets="$(normalize_csv_allowlist \
+            hermes_cron_apply_targets \
+            "$INPUT_HERMES_CRON_APPLY_TARGETS" \
+            "erhua-morning-brief,erhua-activity-recruitment,xiaoman-daily-case-report,xiaoman-weekly-recruitment,xiaoman-weekly-plan-confirmation,xiaoman-weekly-preview")"
+
+          notes_delimiter="hermes_cron_apply_notes_$(uuidgen | tr '[:upper:]' '[:lower:]')"
+          {
+            echo "release-sha=${release_sha}"
+            echo "apply-mode=${apply_mode}"
+            echo "hermes-cron-apply-targets=${hermes_cron_apply_targets}"
+            echo "notes<<${notes_delimiter}"
+            echo "$INPUT_NOTES"
+            echo "${notes_delimiter}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Validate deploy runner contracts
+        run: pnpm deploy:runner:check
+
+      - name: Validate Tencent COS upload configuration
+        shell: bash
+        env:
+          TENCENT_COS_SECRET_ID: ${{ secrets.TENCENT_COS_SECRET_ID }}
+          TENCENT_COS_SECRET_KEY: ${{ secrets.TENCENT_COS_SECRET_KEY }}
+          DEPLOY_REQUEST_SIGNING_KEY: ${{ secrets.DEPLOY_REQUEST_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$TENCENT_COS_SECRET_ID" || -z "$TENCENT_COS_SECRET_KEY" || -z "$DEPLOY_REQUEST_SIGNING_KEY" ]]; then
+            echo "TENCENT_COS_SECRET_ID, TENCENT_COS_SECRET_KEY, and DEPLOY_REQUEST_SIGNING_KEY are required in the production environment." >&2
+            exit 2
+          fi
+
+      - name: Create Hermes cron apply request
+        run:
+          node tools/deploy/create-deploy-request.mjs --output
+          dist/deploy-requests/request.json
+        env:
+          DEPLOY_COMMIT_SHA: ${{ steps.resolve.outputs.release-sha }}
+          DEPLOY_RUNTIME_SHA: ${{ steps.resolve.outputs.release-sha }}
+          DEPLOY_RUNTIME_ARTIFACT_PROFILE: huabaosi-production
+          DEPLOY_BUNDLE_SHA: ${{ steps.resolve.outputs.release-sha }}
+          DEPLOY_RELEASE_SHA: ${{ steps.resolve.outputs.release-sha }}
+          DEPLOY_RELEASE_SCOPE: production-hermes-cron-apply
+          DEPLOY_RESTART_TARGETS: qintopia-system-services
+          DEPLOY_DRY_RUN: "false"
+          DEPLOY_ROLLBACK_ON_SMOKE_FAILURE: "false"
+          DEPLOY_HERMES_CRON_APPLY_TARGETS:
+            ${{ steps.resolve.outputs.hermes-cron-apply-targets }}
+          DEPLOY_HERMES_CRON_APPLY_MODE: ${{ steps.resolve.outputs.apply-mode }}
+          DEPLOY_NOTES: ${{ steps.resolve.outputs.notes }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          TENCENT_COS_BUCKET: ${{ env.TENCENT_COS_BUCKET }}
+          TENCENT_COS_REGION: ${{ env.TENCENT_COS_REGION }}
+          DEPLOY_REQUEST_SIGNING_KEY: ${{ secrets.DEPLOY_REQUEST_SIGNING_KEY }}
+          DEPLOY_REQUEST_SIGNING_KEY_ID: production
+
+      - name: Upload Hermes cron apply request to Tencent COS
+        run:
+          deploy/runner/upload-deploy-request.sh --request-file
+          dist/deploy-requests/request.json
+        env:
+          TENCENT_COS_BUCKET: ${{ env.TENCENT_COS_BUCKET }}
+          TENCENT_COS_REGION: ${{ env.TENCENT_COS_REGION }}
+          TENCENT_COS_SECRET_ID: ${{ secrets.TENCENT_COS_SECRET_ID }}
+          TENCENT_COS_SECRET_KEY: ${{ secrets.TENCENT_COS_SECRET_KEY }}
+          TENCENT_COS_ENDPOINT: ${{ env.TENCENT_COS_ENDPOINT }}
+
+      - name: Wait for server Hermes cron apply result
+        run:
+          deploy/runner/wait-deploy-result.sh --request-file
+          dist/deploy-requests/request.json
+        env:
+          TENCENT_COS_BUCKET: ${{ env.TENCENT_COS_BUCKET }}
+          TENCENT_COS_REGION: ${{ env.TENCENT_COS_REGION }}
+          TENCENT_COS_SECRET_ID: ${{ secrets.TENCENT_COS_SECRET_ID }}
+          TENCENT_COS_SECRET_KEY: ${{ secrets.TENCENT_COS_SECRET_KEY }}
+          TENCENT_COS_ENDPOINT: ${{ env.TENCENT_COS_ENDPOINT }}
+          DEPLOY_REQUEST_SIGNING_KEY: ${{ secrets.DEPLOY_REQUEST_SIGNING_KEY }}
+          DEPLOY_REQUEST_SIGNING_KEY_ID: production
+          DEPLOY_RESULT_TIMEOUT_SECONDS:
+            ${{ vars.DEPLOY_RESULT_TIMEOUT_SECONDS || '900' }}
+          DEPLOY_RESULT_POLL_SECONDS: ${{ vars.DEPLOY_RESULT_POLL_SECONDS || '15' }}
+
+      - name: Upload Hermes cron apply request audit artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: qintopia-agent-os-hermes-cron-apply-request
+          path: dist/deploy-requests/request.json
+          retention-days: 30
+          if-no-files-found: error
+
+  request-observation:
+    name: Observe Production Runtime
+    needs: validate
+    if: ${{ needs.validate.result == 'success' && inputs.operation == 'observe' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - uses: ./.github/actions/prepare-operation
+
+      - name: Resolve observation inputs
+        id: resolve
+        shell: bash
+        env:
+          INPUT_RELEASE_SHA: ${{ github.event.inputs.release_sha || '' }}
+          INPUT_OBSERVATION_TARGETS:
+            ${{ github.event.inputs.observation_targets || '' }}
+          INPUT_NOTES: ${{ github.event.inputs.notes || '' }}
+        run: |
+          set -euo pipefail
+
+          source tools/deploy/operation-inputs.sh
+
+          observation_targets="$(normalize_csv_allowlist \
+            observation_targets \
+            "$INPUT_OBSERVATION_TARGETS" \
+            "qiwe-image-send,space-automation-runtime,xiaoman-daily-case-report-auto-publish,hermes-cron-snapshot,hermes-cron-live-parity,erhua-morning-brief-worker-run,xiaoman-daily-case-report-worker-run,xiaoman-weekly-recruitment-worker-run,xiaoman-weekly-plan-confirmation-worker-run,xiaoman-weekly-preview-worker-run")"
+
+          notes_delimiter="observation_notes_$(uuidgen | tr '[:upper:]' '[:lower:]')"
+          {
+            echo "release-sha=${release_sha}"
+            echo "observation-targets=${observation_targets}"
+            echo "notes<<${notes_delimiter}"
+            echo "$INPUT_NOTES"
+            echo "${notes_delimiter}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Validate deploy runner contracts
+        run: pnpm deploy:runner:check
+
+      - name: Validate Tencent COS upload configuration
+        shell: bash
+        env:
+          TENCENT_COS_SECRET_ID: ${{ secrets.TENCENT_COS_SECRET_ID }}
+          TENCENT_COS_SECRET_KEY: ${{ secrets.TENCENT_COS_SECRET_KEY }}
+          DEPLOY_REQUEST_SIGNING_KEY: ${{ secrets.DEPLOY_REQUEST_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$TENCENT_COS_SECRET_ID" || -z "$TENCENT_COS_SECRET_KEY" || -z "$DEPLOY_REQUEST_SIGNING_KEY" ]]; then
+            echo "TENCENT_COS_SECRET_ID, TENCENT_COS_SECRET_KEY, and DEPLOY_REQUEST_SIGNING_KEY are required in the production environment." >&2
+            exit 2
+          fi
+
+      - name: Create observation request
+        run:
+          node tools/deploy/create-deploy-request.mjs --output
+          dist/deploy-requests/request.json
+        env:
+          DEPLOY_COMMIT_SHA: ${{ steps.resolve.outputs.release-sha }}
+          DEPLOY_RUNTIME_SHA: ${{ steps.resolve.outputs.release-sha }}
+          DEPLOY_RUNTIME_ARTIFACT_PROFILE: huabaosi-production
+          DEPLOY_BUNDLE_SHA: ${{ steps.resolve.outputs.release-sha }}
+          DEPLOY_RELEASE_SHA: ${{ steps.resolve.outputs.release-sha }}
+          DEPLOY_RELEASE_SCOPE: production-observation
+          DEPLOY_RESTART_TARGETS: qintopia-system-services
+          DEPLOY_DRY_RUN: "false"
+          DEPLOY_ROLLBACK_ON_SMOKE_FAILURE: "false"
+          DEPLOY_OBSERVATION_TARGETS: ${{ steps.resolve.outputs.observation-targets }}
+          DEPLOY_NOTES: ${{ steps.resolve.outputs.notes }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          TENCENT_COS_BUCKET: ${{ env.TENCENT_COS_BUCKET }}
+          TENCENT_COS_REGION: ${{ env.TENCENT_COS_REGION }}
+          DEPLOY_REQUEST_SIGNING_KEY: ${{ secrets.DEPLOY_REQUEST_SIGNING_KEY }}
+          DEPLOY_REQUEST_SIGNING_KEY_ID: production
+
+      - name: Upload observation request to Tencent COS
+        run:
+          deploy/runner/upload-deploy-request.sh --request-file
+          dist/deploy-requests/request.json
+        env:
+          TENCENT_COS_BUCKET: ${{ env.TENCENT_COS_BUCKET }}
+          TENCENT_COS_REGION: ${{ env.TENCENT_COS_REGION }}
+          TENCENT_COS_SECRET_ID: ${{ secrets.TENCENT_COS_SECRET_ID }}
+          TENCENT_COS_SECRET_KEY: ${{ secrets.TENCENT_COS_SECRET_KEY }}
+          TENCENT_COS_ENDPOINT: ${{ env.TENCENT_COS_ENDPOINT }}
+
+      - name: Wait for server observation result
+        run:
+          deploy/runner/wait-deploy-result.sh --request-file
+          dist/deploy-requests/request.json
+        env:
+          TENCENT_COS_BUCKET: ${{ env.TENCENT_COS_BUCKET }}
+          TENCENT_COS_REGION: ${{ env.TENCENT_COS_REGION }}
+          TENCENT_COS_SECRET_ID: ${{ secrets.TENCENT_COS_SECRET_ID }}
+          TENCENT_COS_SECRET_KEY: ${{ secrets.TENCENT_COS_SECRET_KEY }}
+          TENCENT_COS_ENDPOINT: ${{ env.TENCENT_COS_ENDPOINT }}
+          DEPLOY_REQUEST_SIGNING_KEY: ${{ secrets.DEPLOY_REQUEST_SIGNING_KEY }}
+          DEPLOY_REQUEST_SIGNING_KEY_ID: production
+          DEPLOY_RESULT_TIMEOUT_SECONDS:
+            ${{ vars.DEPLOY_RESULT_TIMEOUT_SECONDS || '900' }}
+          DEPLOY_RESULT_POLL_SECONDS: ${{ vars.DEPLOY_RESULT_POLL_SECONDS || '15' }}
+
+      - name: Upload observation request audit artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: qintopia-agent-os-observation-request
+          path: dist/deploy-requests/request.json
+          retention-days: 30
+          if-no-files-found: error
+
+  request-retirement:
+    name: Retire Production Legacy Crons
+    needs: validate
+    if: ${{ needs.validate.result == 'success' && inputs.operation == 'retire' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - uses: ./.github/actions/prepare-operation
+
+      - name: Resolve legacy cron retirement inputs
+        id: resolve
+        shell: bash
+        env:
+          INPUT_RELEASE_SHA: ${{ github.event.inputs.release_sha || '' }}
+          INPUT_LEGACY_CRON_RETIREMENT_TARGETS:
+            ${{ github.event.inputs.legacy_cron_retirement_targets || '' }}
+          INPUT_NOTES: ${{ github.event.inputs.notes || '' }}
+        run: |
+          set -euo pipefail
+
+          source tools/deploy/operation-inputs.sh
+
+          legacy_cron_retirement_targets="$(normalize_csv_allowlist \
+            legacy_cron_retirement_targets \
+            "$INPUT_LEGACY_CRON_RETIREMENT_TARGETS" \
+            "erhua-legacy-cron,xiaoman-legacy-cron")"
+
+          notes_delimiter="legacy_cron_retirement_notes_$(uuidgen | tr '[:upper:]' '[:lower:]')"
+          {
+            echo "release-sha=${release_sha}"
+            echo "legacy-cron-retirement-targets=${legacy_cron_retirement_targets}"
+            echo "notes<<${notes_delimiter}"
+            echo "$INPUT_NOTES"
+            echo "${notes_delimiter}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Validate deploy runner contracts
+        run: pnpm deploy:runner:check
+
+      - name: Validate Tencent COS upload configuration
+        shell: bash
+        env:
+          TENCENT_COS_SECRET_ID: ${{ secrets.TENCENT_COS_SECRET_ID }}
+          TENCENT_COS_SECRET_KEY: ${{ secrets.TENCENT_COS_SECRET_KEY }}
+          DEPLOY_REQUEST_SIGNING_KEY: ${{ secrets.DEPLOY_REQUEST_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$TENCENT_COS_SECRET_ID" || -z "$TENCENT_COS_SECRET_KEY" || -z "$DEPLOY_REQUEST_SIGNING_KEY" ]]; then
+            echo "TENCENT_COS_SECRET_ID, TENCENT_COS_SECRET_KEY, and DEPLOY_REQUEST_SIGNING_KEY are required in the production environment." >&2
+            exit 2
+          fi
+
+      - name: Create legacy cron retirement request
+        run:
+          node tools/deploy/create-deploy-request.mjs --output
+          dist/deploy-requests/request.json
+        env:
+          DEPLOY_COMMIT_SHA: ${{ steps.resolve.outputs.release-sha }}
+          DEPLOY_RUNTIME_SHA: ${{ steps.resolve.outputs.release-sha }}
+          DEPLOY_RUNTIME_ARTIFACT_PROFILE: huabaosi-production
+          DEPLOY_BUNDLE_SHA: ${{ steps.resolve.outputs.release-sha }}
+          DEPLOY_RELEASE_SHA: ${{ steps.resolve.outputs.release-sha }}
+          DEPLOY_RELEASE_SCOPE: production-legacy-cron-retirement
+          DEPLOY_RESTART_TARGETS: qintopia-system-services
+          DEPLOY_DRY_RUN: "false"
+          DEPLOY_ROLLBACK_ON_SMOKE_FAILURE: "false"
+          DEPLOY_LEGACY_CRON_RETIREMENT_TARGETS:
+            ${{ steps.resolve.outputs.legacy-cron-retirement-targets }}
+          DEPLOY_NOTES: ${{ steps.resolve.outputs.notes }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          TENCENT_COS_BUCKET: ${{ env.TENCENT_COS_BUCKET }}
+          TENCENT_COS_REGION: ${{ env.TENCENT_COS_REGION }}
+          DEPLOY_REQUEST_SIGNING_KEY: ${{ secrets.DEPLOY_REQUEST_SIGNING_KEY }}
+          DEPLOY_REQUEST_SIGNING_KEY_ID: production
+
+      - name: Upload legacy cron retirement request to Tencent COS
+        run:
+          deploy/runner/upload-deploy-request.sh --request-file
+          dist/deploy-requests/request.json
+        env:
+          TENCENT_COS_BUCKET: ${{ env.TENCENT_COS_BUCKET }}
+          TENCENT_COS_REGION: ${{ env.TENCENT_COS_REGION }}
+          TENCENT_COS_SECRET_ID: ${{ secrets.TENCENT_COS_SECRET_ID }}
+          TENCENT_COS_SECRET_KEY: ${{ secrets.TENCENT_COS_SECRET_KEY }}
+          TENCENT_COS_ENDPOINT: ${{ env.TENCENT_COS_ENDPOINT }}
+
+      - name: Wait for server legacy cron retirement result
+        run:
+          deploy/runner/wait-deploy-result.sh --request-file
+          dist/deploy-requests/request.json
+        env:
+          TENCENT_COS_BUCKET: ${{ env.TENCENT_COS_BUCKET }}
+          TENCENT_COS_REGION: ${{ env.TENCENT_COS_REGION }}
+          TENCENT_COS_SECRET_ID: ${{ secrets.TENCENT_COS_SECRET_ID }}
+          TENCENT_COS_SECRET_KEY: ${{ secrets.TENCENT_COS_SECRET_KEY }}
+          TENCENT_COS_ENDPOINT: ${{ env.TENCENT_COS_ENDPOINT }}
+          DEPLOY_REQUEST_SIGNING_KEY: ${{ secrets.DEPLOY_REQUEST_SIGNING_KEY }}
+          DEPLOY_REQUEST_SIGNING_KEY_ID: production
+          DEPLOY_RESULT_TIMEOUT_SECONDS:
+            ${{ vars.DEPLOY_RESULT_TIMEOUT_SECONDS || '900' }}
+          DEPLOY_RESULT_POLL_SECONDS: ${{ vars.DEPLOY_RESULT_POLL_SECONDS || '15' }}
+
+      - name: Upload legacy cron retirement request audit artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: qintopia-agent-os-legacy-cron-retirement-request
+          path: dist/deploy-requests/request.json
+          retention-days: 30
+          if-no-files-found: error
+
+  request-runtime-one-shot:
+    name: Run Production Runtime One-Shot
+    needs: validate
+    if: ${{ needs.validate.result == 'success' && inputs.operation == 'once' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - uses: ./.github/actions/prepare-operation
+
+      - name: Resolve runtime one-shot inputs
+        id: resolve
+        shell: bash
+        env:
+          INPUT_RELEASE_SHA: ${{ github.event.inputs.release_sha || '' }}
+          INPUT_RUNTIME_ONE_SHOT_TARGET:
+            ${{ github.event.inputs.runtime_one_shot_target || '' }}
+          INPUT_BACKFILL_DATE: ${{ github.event.inputs.backfill_date || '' }}
+          INPUT_PAYLOAD_SHA256: ${{ github.event.inputs.payload_sha256 || '' }}
+          INPUT_APPROVAL: ${{ github.event.inputs.approval || '' }}
+          INPUT_NOTES: ${{ github.event.inputs.notes || '' }}
+        run: |
+          set -euo pipefail
+
+          source tools/deploy/operation-inputs.sh
+
+          runtime_one_shot_target="$(require_allowed_value \
+            runtime_one_shot_target \
+            "$INPUT_RUNTIME_ONE_SHOT_TARGET" \
+            "xiaoman-daily-case-report-auto-publish-backfill,xiaoman-daily-case-report-approval-repair,xiaoman-daily-case-report-read-through-repair,xiaoman-daily-case-report-chat-id-repair,xiaoman-daily-case-report-target-group-id-repair,xiaoman-daily-case-report-storage-backend-repair,xiaoman-creative-profile-candidates-apply,erhua-morning-brief,hermes-cron-snapshot-install,qiwe-image-send-intro-text-enable,qiwe-webhook-ingress-apply,qiwe-webhook-ingress-rollback,space-automation-runtime-rollback,welcome-card-install,welcome-card-rollback")"
+
+          require_single_line backfill_date "$INPUT_BACKFILL_DATE"
+          require_single_line payload_sha256 "$INPUT_PAYLOAD_SHA256"
+          require_single_line approval "$INPUT_APPROVAL"
+
+          case "$runtime_one_shot_target" in
+            xiaoman-daily-case-report-auto-publish-backfill)
+              if [[ ! "$INPUT_BACKFILL_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+                echo "backfill_date must be YYYY-MM-DD for Xiaoman daily report backfill." >&2
+                exit 2
+              fi
+              if [[ "$INPUT_APPROVAL" != "approved-production-xiaoman-daily-case-report-auto-publish-backfill" ]]; then
+                echo "approval does not match Xiaoman daily report backfill." >&2
+                exit 2
+              fi
+              if [[ -n "$INPUT_PAYLOAD_SHA256" ]]; then
+                echo "payload_sha256 must be empty for Xiaoman daily report backfill." >&2
+                exit 2
+              fi
+              ;;
+            xiaoman-daily-case-report-approval-repair)
+              if [[ -n "$INPUT_BACKFILL_DATE" ]]; then
+                echo "backfill_date must be empty for Xiaoman daily report approval repair." >&2
+                exit 2
+              fi
+              if [[ -n "$INPUT_PAYLOAD_SHA256" ]]; then
+                echo "payload_sha256 must be empty for Xiaoman daily report approval repair." >&2
+                exit 2
+              fi
+              if [[ "$INPUT_APPROVAL" != "approved-production-xiaoman-daily-case-report-config-v1" ]]; then
+                echo "approval does not match Xiaoman daily report approval repair." >&2
+                exit 2
+              fi
+              ;;
+            xiaoman-daily-case-report-read-through-repair)
+              if [[ -n "$INPUT_BACKFILL_DATE" ]]; then
+                echo "backfill_date must be empty for Xiaoman daily report read-through repair." >&2
+                exit 2
+              fi
+              if [[ -n "$INPUT_PAYLOAD_SHA256" ]]; then
+                echo "payload_sha256 must be empty for Xiaoman daily report read-through repair." >&2
+                exit 2
+              fi
+              if [[ "$INPUT_APPROVAL" != "approved-production-xiaoman-daily-case-report-config-v1" ]]; then
+                echo "approval does not match Xiaoman daily report read-through repair." >&2
+                exit 2
+              fi
+              ;;
+            xiaoman-daily-case-report-chat-id-repair)
+              if [[ -n "$INPUT_BACKFILL_DATE" ]]; then
+                echo "backfill_date must be empty for Xiaoman daily report chat-id repair." >&2
+                exit 2
+              fi
+              if [[ -n "$INPUT_PAYLOAD_SHA256" ]]; then
+                echo "payload_sha256 must be empty for Xiaoman daily report chat-id repair." >&2
+                exit 2
+              fi
+              if [[ "$INPUT_APPROVAL" != "approved-production-xiaoman-daily-case-report-config-v1" ]]; then
+                echo "approval does not match Xiaoman daily report chat-id repair." >&2
+                exit 2
+              fi
+              ;;
+            qiwe-image-send-intro-text-enable)
+              if [[ -n "$INPUT_BACKFILL_DATE" ]]; then
+                echo "backfill_date must be empty for QiWe image send intro-text enable." >&2
+                exit 2
+              fi
+              if [[ -n "$INPUT_PAYLOAD_SHA256" ]]; then
+                echo "payload_sha256 must be empty for QiWe image send intro-text enable." >&2
+                exit 2
+              fi
+              if [[ "$INPUT_APPROVAL" != "approved-production-qiwe-image-send-intro-text-v1" ]]; then
+                echo "approval does not match QiWe image send intro-text enable." >&2
+                exit 2
+              fi
+              ;;
+            xiaoman-daily-case-report-target-group-id-repair)
+              if [[ -n "$INPUT_BACKFILL_DATE" ]]; then
+                echo "backfill_date must be empty for Xiaoman daily report target group id repair." >&2
+                exit 2
+              fi
+              if [[ -n "$INPUT_PAYLOAD_SHA256" ]]; then
+                echo "payload_sha256 must be empty for Xiaoman daily report target group id repair." >&2
+                exit 2
+              fi
+              if [[ "$INPUT_APPROVAL" != "approved-production-xiaoman-daily-case-report-config-v1" ]]; then
+                echo "approval does not match Xiaoman daily report target group id repair." >&2
+                exit 2
+              fi
+              ;;
+            xiaoman-daily-case-report-storage-backend-repair)
+              if [[ -n "$INPUT_BACKFILL_DATE" ]]; then
+                echo "backfill_date must be empty for Xiaoman daily report storage backend repair." >&2
+                exit 2
+              fi
+              if [[ -n "$INPUT_PAYLOAD_SHA256" ]]; then
+                echo "payload_sha256 must be empty for Xiaoman daily report storage backend repair." >&2
+                exit 2
+              fi
+              if [[ "$INPUT_APPROVAL" != "approved-production-xiaoman-daily-case-report-config-v1" ]]; then
+                echo "approval does not match Xiaoman daily report storage backend repair." >&2
+                exit 2
+              fi
+              ;;
+            xiaoman-creative-profile-candidates-apply)
+              if [[ -n "$INPUT_BACKFILL_DATE" ]]; then
+                echo "backfill_date must be empty for Xiaoman creative-profile candidates apply." >&2
+                exit 2
+              fi
+              if [[ ! "$INPUT_PAYLOAD_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+                echo "payload_sha256 must be a lowercase 64-character SHA-256 for Xiaoman creative-profile candidates apply." >&2
+                exit 2
+              fi
+              if [[ "$INPUT_APPROVAL" != "approved-production-xiaoman-creative-profile-candidates" ]]; then
+                echo "approval does not match Xiaoman creative-profile candidates apply." >&2
+                exit 2
+              fi
+              ;;
+            erhua-morning-brief)
+              if [[ -n "$INPUT_BACKFILL_DATE" ]]; then
+                echo "backfill_date must be empty for Erhua morning brief one-shot." >&2
+                exit 2
+              fi
+              if [[ -n "$INPUT_PAYLOAD_SHA256" ]]; then
+                echo "payload_sha256 must be empty for Erhua morning brief one-shot." >&2
+                exit 2
+              fi
+              if [[ "$INPUT_APPROVAL" != "approved-production-erhua-morning-brief-one-shot" ]]; then
+                echo "approval does not match Erhua morning brief one-shot." >&2
+                exit 2
+              fi
+              ;;
+            hermes-cron-snapshot-install)
+              if [[ -n "$INPUT_BACKFILL_DATE" ]]; then
+                echo "backfill_date must be empty for Hermes cron snapshot install." >&2
+                exit 2
+              fi
+              if [[ -n "$INPUT_PAYLOAD_SHA256" ]]; then
+                echo "payload_sha256 must be empty for Hermes cron snapshot install." >&2
+                exit 2
+              fi
+              if [[ "$INPUT_APPROVAL" != "approved-production-hermes-cron-snapshot" ]]; then
+                echo "approval does not match Hermes cron snapshot install." >&2
+                exit 2
+              fi
+              ;;
+            qiwe-webhook-ingress-apply)
+              if [[ -n "$INPUT_BACKFILL_DATE" || -n "$INPUT_PAYLOAD_SHA256" ]]; then
+                echo "backfill_date and payload_sha256 must be empty for Qiwe webhook ingress apply." >&2
+                exit 2
+              fi
+              if [[ "$INPUT_APPROVAL" != "approved-production-qiwe-webhook-ingress-apply" ]]; then
+                echo "approval does not match Qiwe webhook ingress apply." >&2
+                exit 2
+              fi
+              ;;
+            qiwe-webhook-ingress-rollback)
+              if [[ -n "$INPUT_BACKFILL_DATE" || -n "$INPUT_PAYLOAD_SHA256" ]]; then
+                echo "backfill_date and payload_sha256 must be empty for Qiwe webhook ingress rollback." >&2
+                exit 2
+              fi
+              if [[ "$INPUT_APPROVAL" != "approved-production-qiwe-webhook-ingress-rollback" ]]; then
+                echo "approval does not match Qiwe webhook ingress rollback." >&2
+                exit 2
+              fi
+              ;;
+            welcome-card-install|welcome-card-rollback)
+              if [[ -n "$INPUT_BACKFILL_DATE" || -n "$INPUT_PAYLOAD_SHA256" ]]; then
+                echo "Welcome card actions do not take a backfill date or payload." >&2
+                exit 2
+              fi
+              if [[ "$INPUT_APPROVAL" != "approved-production-$runtime_one_shot_target" ]]; then
+                echo "Approval does not match the requested welcome card action." >&2
+                exit 2
+              fi
+              ;;
+            space-automation-runtime-rollback)
+              if [[ -n "$INPUT_BACKFILL_DATE" || -n "$INPUT_PAYLOAD_SHA256" ]]; then
+                echo "backfill_date and payload_sha256 must be empty for Space automation runtime rollback." >&2
+                exit 2
+              fi
+              if [[ "$INPUT_APPROVAL" != "approved-production-space-automation-runtime-rollback" ]]; then
+                echo "approval does not match Space automation runtime rollback." >&2
+                exit 2
+              fi
+              ;;
+          esac
+
+          notes_delimiter="runtime_one_shot_notes_$(uuidgen | tr '[:upper:]' '[:lower:]')"
+          {
+            echo "release-sha=${release_sha}"
+            echo "runtime-one-shot-target=${runtime_one_shot_target}"
+            echo "backfill-date=${INPUT_BACKFILL_DATE}"
+            echo "payload-sha256=${INPUT_PAYLOAD_SHA256}"
+            echo "approval=${INPUT_APPROVAL}"
+            echo "notes<<${notes_delimiter}"
+            echo "$INPUT_NOTES"
+            echo "${notes_delimiter}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Validate deploy runner contracts
+        run: pnpm deploy:runner:check
+
+      - name: Validate Tencent COS upload configuration
+        shell: bash
+        env:
+          TENCENT_COS_SECRET_ID: ${{ secrets.TENCENT_COS_SECRET_ID }}
+          TENCENT_COS_SECRET_KEY: ${{ secrets.TENCENT_COS_SECRET_KEY }}
+          DEPLOY_REQUEST_SIGNING_KEY: ${{ secrets.DEPLOY_REQUEST_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$TENCENT_COS_SECRET_ID" || -z "$TENCENT_COS_SECRET_KEY" || -z "$DEPLOY_REQUEST_SIGNING_KEY" ]]; then
+            echo "TENCENT_COS_SECRET_ID, TENCENT_COS_SECRET_KEY, and DEPLOY_REQUEST_SIGNING_KEY are required in the production environment." >&2
+            exit 2
+          fi
+
+      - name: Create runtime one-shot request
+        run:
+          node tools/deploy/create-deploy-request.mjs --output
+          dist/deploy-requests/request.json
+        env:
+          DEPLOY_COMMIT_SHA: ${{ steps.resolve.outputs.release-sha }}
+          DEPLOY_RUNTIME_SHA: ${{ steps.resolve.outputs.release-sha }}
+          DEPLOY_RUNTIME_ARTIFACT_PROFILE: huabaosi-production
+          DEPLOY_BUNDLE_SHA: ${{ steps.resolve.outputs.release-sha }}
+          DEPLOY_RELEASE_SHA: ${{ steps.resolve.outputs.release-sha }}
+          DEPLOY_RELEASE_SCOPE: production-runtime-one-shot
+          DEPLOY_RESTART_TARGETS: qintopia-system-services
+          DEPLOY_DRY_RUN: "false"
+          DEPLOY_ROLLBACK_ON_SMOKE_FAILURE: "false"
+          DEPLOY_RUNTIME_ONE_SHOT_TARGETS:
+            ${{ steps.resolve.outputs.runtime-one-shot-target }}
+          DEPLOY_RUNTIME_ONE_SHOT_BACKFILL_DATE:
+            ${{ steps.resolve.outputs.backfill-date }}
+          DEPLOY_RUNTIME_ONE_SHOT_PAYLOAD_SHA256:
+            ${{ steps.resolve.outputs.payload-sha256 }}
+          DEPLOY_RUNTIME_ONE_SHOT_APPROVAL: ${{ steps.resolve.outputs.approval }}
+          DEPLOY_NOTES: ${{ steps.resolve.outputs.notes }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          TENCENT_COS_BUCKET: ${{ env.TENCENT_COS_BUCKET }}
+          TENCENT_COS_REGION: ${{ env.TENCENT_COS_REGION }}
+          DEPLOY_REQUEST_SIGNING_KEY: ${{ secrets.DEPLOY_REQUEST_SIGNING_KEY }}
+          DEPLOY_REQUEST_SIGNING_KEY_ID: production
+
+      - name: Upload runtime one-shot request to Tencent COS
+        run:
+          deploy/runner/upload-deploy-request.sh --request-file
+          dist/deploy-requests/request.json
+        env:
+          TENCENT_COS_BUCKET: ${{ env.TENCENT_COS_BUCKET }}
+          TENCENT_COS_REGION: ${{ env.TENCENT_COS_REGION }}
+          TENCENT_COS_SECRET_ID: ${{ secrets.TENCENT_COS_SECRET_ID }}
+          TENCENT_COS_SECRET_KEY: ${{ secrets.TENCENT_COS_SECRET_KEY }}
+          TENCENT_COS_ENDPOINT: ${{ env.TENCENT_COS_ENDPOINT }}
+
+      - name: Wait for server runtime one-shot result
+        run:
+          deploy/runner/wait-deploy-result.sh --request-file
+          dist/deploy-requests/request.json
+        env:
+          TENCENT_COS_BUCKET: ${{ env.TENCENT_COS_BUCKET }}
+          TENCENT_COS_REGION: ${{ env.TENCENT_COS_REGION }}
+          TENCENT_COS_SECRET_ID: ${{ secrets.TENCENT_COS_SECRET_ID }}
+          TENCENT_COS_SECRET_KEY: ${{ secrets.TENCENT_COS_SECRET_KEY }}
+          TENCENT_COS_ENDPOINT: ${{ env.TENCENT_COS_ENDPOINT }}
+          DEPLOY_REQUEST_SIGNING_KEY: ${{ secrets.DEPLOY_REQUEST_SIGNING_KEY }}
+          DEPLOY_REQUEST_SIGNING_KEY_ID: production
+          DEPLOY_RESULT_TIMEOUT_SECONDS:
+            ${{ vars.DEPLOY_RESULT_TIMEOUT_SECONDS || '900' }}
+          DEPLOY_RESULT_POLL_SECONDS: ${{ vars.DEPLOY_RESULT_POLL_SECONDS || '15' }}
+
+      - name: Upload runtime one-shot request audit artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: qintopia-agent-os-runtime-one-shot-request
+          path: dist/deploy-requests/request.json
+          retention-days: 30
+          if-no-files-found: error

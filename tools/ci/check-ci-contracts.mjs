@@ -444,9 +444,9 @@ const ciWorkflow = fs.existsSync(path.join(repoRoot, ".github/workflows/ci.yml")
   ? readText(".github/workflows/ci.yml")
   : "";
 const artifactsWorkflow = fs.existsSync(
-  path.join(repoRoot, ".github/workflows/artifacts.yml")
+  path.join(repoRoot, ".github/workflows/deploy-production.yml")
 )
-  ? readText(".github/workflows/artifacts.yml")
+  ? readText(".github/workflows/deploy-production.yml")
   : "";
 const prAgentWorkflow = fs.existsSync(
   path.join(repoRoot, ".github/workflows/pr-agent.yml")
@@ -460,7 +460,7 @@ if (ciWorkflow && !ciWorkflow.includes("fetch-depth: 0")) {
 }
 
 for (const [workflowName, workflowText, expectedEvent] of [
-  ["artifacts.yml", artifactsWorkflow, "workflow_dispatch"],
+  ["deploy-production.yml", artifactsWorkflow, "workflow_dispatch"],
 ]) {
   if (!workflowText) continue;
   try {
@@ -471,7 +471,7 @@ for (const [workflowName, workflowText, expectedEvent] of [
         `.github/workflows/${workflowName}: must retain ${expectedEvent} trigger`
       );
     }
-    if (workflowName === "artifacts.yml") {
+    if (workflowName === "deploy-production.yml") {
       const steps = parsed?.jobs?.["deploy-bundle-artifact"]?.steps ?? [];
       const install = steps.findIndex(
         (step) => step.run === "pnpm install --frozen-lockfile"
@@ -481,13 +481,13 @@ for (const [workflowName, workflowText, expectedEvent] of [
       );
       if (install < 0 || build < 0 || install >= build) {
         errors.push(
-          ".github/workflows/artifacts.yml: deploy bundle must install locked repository dependencies before building"
+          ".github/workflows/deploy-production.yml: deploy bundle must install locked repository dependencies before building"
         );
       }
     }
-    if (workflowName === "artifacts.yml" && events.includes("push")) {
+    if (workflowName === "deploy-production.yml" && events.includes("push")) {
       errors.push(
-        ".github/workflows/artifacts.yml: Artifacts must not publish automatically on push"
+        ".github/workflows/deploy-production.yml: Artifacts must not publish automatically on push"
       );
     }
   } catch (error) {
@@ -514,10 +514,9 @@ if (ciWorkflow && !ciWorkflow.includes("release-please-pr")) {
 for (const requiredFragment of [
   "rust-quality-check",
   "postgres-integration-check",
-  ".github/workflows/**",
-  "runtime/sidecar/**",
-  "runtime/postgres/**",
-  "deploy/sidecar/**",
+  "node tools/ci/impact.mjs",
+  "heavy=true",
+  "tier=full",
 ]) {
   if (ciWorkflow && !ciWorkflow.includes(requiredFragment)) {
     errors.push(
