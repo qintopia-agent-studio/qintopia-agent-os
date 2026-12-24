@@ -1,3 +1,5 @@
+import YAML from "yaml";
+import { isDeepStrictEqual } from "node:util";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { matchesAny, readRules, resolveTargets } from "./resolve-restart-targets.mjs";
@@ -81,5 +83,51 @@ for (const file of workers) {
   )
     stop("按次读取入口增加、删除或类型变化需重新核验");
 }
-if (!impact.matched.length && !workers.length) stop("无运行版本变更，无需切换");
+const comfort = "workflows/comfort-reminder/";
+const manifest = comfort + "workflow.yaml";
+if (workers.includes(manifest)) {
+  const metadata = (ref) => {
+    const { description, ...fields } = YAML.parse(git("show", ref + ":" + manifest));
+    return fields;
+  };
+  if (!isDeepStrictEqual(metadata(base), metadata(commit)))
+    stop("二花工作流入口或契约变化");
+}
+const scripts = workers.filter((file) => file !== manifest);
+if (scripts.some((file) => file.startsWith(comfort))) {
+  const prior = YAML.parse(git("show", base + ":deploy/restart-target-rules.yaml"));
+  if (!Number.isSafeInteger(rules.comfort_ledger_version)) stop("二花账本版本缺失");
+  if (prior.comfort_ledger_version !== rules.comfort_ledger_version) {
+    fs.appendFileSync(
+      process.env.GITHUB_STEP_SUMMARY,
+      "\n首次账本切换需按二花运行手册停写、备份和人工核验。\n"
+    );
+    if (
+      process.env.ADMISSION_PHASE !== "build" &&
+      process.env.FORMAL_DEPLOYMENT !== "false"
+    ) {
+      const [prefix, old, next, time, digest, ...extra] = (
+        process.env.INPUT_NOTES || ""
+      ).split(":");
+      const age = Math.floor(Date.now() / 1000) - Number(time);
+      if (
+        process.env.GITHUB_EVENT_NAME !== "workflow_dispatch" ||
+        process.env.FORMAL_DEPLOYMENT !== "true" ||
+        process.env.ROLLBACK_ENABLED !== "true" ||
+        scope !== "sidecar-runtime,deploy-bundle,hermes-plugins" ||
+        targets !== "qintopia-system-services" ||
+        prefix !== "held" ||
+        old !== base ||
+        next !== commit ||
+        extra.length ||
+        !/^\d{10}$/.test(time) ||
+        age < 0 ||
+        age > 1800 ||
+        !/^[a-f0-9]{64}$/.test(digest)
+      )
+        stop("缺少本次停写备份确认或完整回退条件");
+    }
+  }
+}
+if (!impact.matched.length && !scripts.length) stop("无运行版本变更，无需切换");
 console.log(`verified-base=${base}`);

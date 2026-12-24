@@ -191,6 +191,48 @@ for pid, (name, command) in enumerate({SERVICES!r}.items(), 100):
         self.assertIn('回滚失败', self.render(False, RECEIPT='failure'))
         self.assertEqual((self.root / 'state/recovery/hold').read_text().strip(), receipt['request_id'])
 
+    def test_invocation_window(self):
+        import time
+        self.call('git', 'init', '-q')
+        rules = self.root / 'deploy/restart-target-rules.yaml'
+        rules.parent.mkdir()
+        source = (ROOT / 'deploy/restart-target-rules.yaml').read_text()
+        rules.write_text(source.replace('comfort_ledger_version: 2', ''))
+        worker = self.root / 'workflows/comfort-reminder/comfort_settings.py'
+        worker.parent.mkdir(parents=True)
+        manifest = worker.with_name('workflow.yaml')
+        manifest.write_text('description: before\nsource: settings')
+        def commit(text):
+            worker.write_text(text)
+            self.call('git', 'add', '.', ':!summary')
+            self.call('git', '-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '-qm', 'test')
+            sha = self.call('git', 'rev-parse', 'HEAD').strip()
+            self.call('git', 'update-ref', 'refs/remotes/origin/master', sha)
+            self.call('git', 'tag', '-f', 'v1.0.1', sha)
+            return sha
+        base = commit('old')
+        rules.write_text(source)
+        manifest.write_text('description: after\nsource: settings')
+        sha = commit('new')
+        def check(ok, **env):
+            self.call('node', ROOT / 'tools/deploy/preflight-release.mjs', *([sha]*4),
+                      SCOPE, SYSTEM, 'v1.0.1', VERIFIED_RELEASE_BASE=base, ok=ok, **env)
+        check(True, FORMAL_DEPLOYMENT='false')
+        check(False)
+        check(False, GITHUB_EVENT_NAME='workflow_dispatch')
+        now = int(time.time())
+        note = f'held:{base}:{sha}:{now}:' + 'a'*64
+        for value in (note.replace(base, sha), note.replace(str(now), str(now-2000)), note + ':other', note):
+            check(value == note, GITHUB_EVENT_NAME='workflow_dispatch', ROLLBACK_ENABLED='true', INPUT_NOTES=value)
+        check(False, INPUT_NOTES=note, ROLLBACK_ENABLED='true')
+        check(False, GITHUB_EVENT_NAME='workflow_dispatch', INPUT_NOTES=note, ROLLBACK_ENABLED='false')
+        base = sha
+        sha = commit('compatible')
+        check(True)
+        manifest.write_text('description: after\nsource: plugin')
+        sha = commit('replaced')
+        check(False)
+
     def test_preflight_with_override(self):
         self.call('git', 'init', '-q')
         def commit(file):

@@ -204,7 +204,7 @@ jobs:
         run: |
           set -euo pipefail
           base="$(node tools/deploy/verified-release-base.mjs)"
-          VERIFIED_RELEASE_BASE="$base" node tools/deploy/preflight-release.mjs "$GITHUB_SHA" "$GITHUB_SHA" "$GITHUB_SHA" "$GITHUB_SHA" "$SCOPE" "$TARGETS" "$TAG" >> "$GITHUB_OUTPUT"
+          ADMISSION_PHASE=build VERIFIED_RELEASE_BASE="$base" node tools/deploy/preflight-release.mjs "$GITHUB_SHA" "$GITHUB_SHA" "$GITHUB_SHA" "$GITHUB_SHA" "$SCOPE" "$TARGETS" "$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Validate deploy runner contracts
         id: contracts
@@ -689,7 +689,7 @@ jobs:
               echo '正式基线已改变，停止下发。' >> "$GITHUB_STEP_SUMMARY"
               exit 2
             fi
-            VERIFIED_RELEASE_BASE="$base" node tools/deploy/preflight-release.mjs "$commit_sha" "$runtime_sha" "$deploy_bundle_sha" \
+            ROLLBACK_ENABLED="$rollback_on_smoke_failure" VERIFIED_RELEASE_BASE="$base" node tools/deploy/preflight-release.mjs "$commit_sha" "$runtime_sha" "$deploy_bundle_sha" \
               "$release_sha" "$release_scope" "$restart_targets" "${RELEASE_TAG_NAME:-}" >> "$GITHUB_OUTPUT"
           fi
           notes_delimiter="deploy_notes_$(uuidgen | tr '[:upper:]' '[:lower:]')"

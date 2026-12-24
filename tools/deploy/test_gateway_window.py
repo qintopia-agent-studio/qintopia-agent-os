@@ -155,3 +155,80 @@ class Window(unittest.TestCase):
             with self.assertRaisesRegex(Deferred, 'old_start_failed'):
                 self.switch()
         self.assertTrue(self.h.fenced())
+
+
+class LedgerWindow(unittest.TestCase):
+    def setUp(self):
+        import sqlite3
+        from comfort_window import window
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.base, self.target = 'a'*40, 'b'*40
+        self.run_window = lambda action: window(action, self.base, self.target, self.home)
+        self.root = self.home / 'qintopia-agent-os-releases'
+        for ref in (self.base, self.target):
+            (self.root / ref).mkdir(parents=True)
+        self.current = self.root / 'current'
+        self.current.symlink_to(self.base)
+        self.path = self.home / '.local/state/qintopia-agentos/erhua-comfort/ledger.sqlite3'
+        self.path.parent.mkdir(parents=True)
+        db = sqlite3.connect(self.path)
+        db.executescript("CREATE TABLE resident_attempts(status TEXT); INSERT INTO resident_attempts VALUES('accepted');")
+        db.close()
+        self.path.chmod(0o600)
+
+    def test_fence_and_resume(self):
+        import sqlite3
+        self.assertTrue(self.run_window('hold').startswith('held:'))
+        self.assertEqual(0o400, self.path.stat().st_mode & 0o777)
+        if os.getuid():
+            db = sqlite3.connect(self.path)
+            try:
+                with self.assertRaises(sqlite3.OperationalError):
+                    db.execute("INSERT INTO resident_attempts VALUES('unconfirmed')")
+            finally:
+                db.close()
+        with self.assertRaises(RuntimeError):
+            self.run_window('resume')
+        self.current.unlink()
+        self.current.symlink_to(self.target)
+        self.run_window('resume')
+        self.assertEqual(0o600, self.path.stat().st_mode & 0o777)
+
+    def test_uncertain_send(self):
+        import sqlite3
+        db = sqlite3.connect(self.path)
+        db.executescript("INSERT INTO resident_attempts VALUES('unconfirmed')")
+        db.close()
+        with self.assertRaisesRegex(RuntimeError, 'unconfirmed'):
+            self.run_window('hold')
+        self.assertEqual(0o400, self.path.stat().st_mode & 0o777)
+
+    def test_drift(self):
+        self.run_window('hold')
+        self.current.unlink()
+        self.current.symlink_to(self.target)
+        self.path.chmod(0o600)
+        self.path.write_bytes(b'changed')
+        self.path.chmod(0o400)
+        with self.assertRaisesRegex(RuntimeError, 'ledger changed'):
+            self.run_window('resume')
+
+    def test_sidecar(self):
+        Path(str(self.path)+'-wal').touch()
+        with self.assertRaisesRegex(RuntimeError, 'journal'):
+            self.run_window('hold')
+
+    def test_existing_descriptor(self):
+        from comfort_window import idle
+        with self.path.open('r+b') as writer:
+            if sys.platform == 'linux':
+                with self.assertRaisesRegex(RuntimeError, 'open ledger'):
+                    idle(self.path)
+            else:
+                with patch('comfort_window.Path.glob', return_value=[self.home]):
+                    (self.home / 'fd').mkdir()
+                    (self.home / 'fd' / str(writer.fileno())).symlink_to(self.path)
+                    with self.assertRaisesRegex(RuntimeError, 'open ledger'):
+                        idle(self.path)

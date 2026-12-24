@@ -14,7 +14,18 @@ allowed_targets:
 independent_targets:
   hermes-core: hermes-core-release
 
+# Advance on incompatible storage semantics. The first transition needs a window.
+comfort_ledger_version: 2
+
 per_invocation_paths:
+  - "workflows/comfort-reminder/comfort_settings.py"
+  - "workflows/comfort-reminder/judge.py"
+  - "workflows/comfort-reminder/ledger.py"
+  - "workflows/comfort-reminder/manual_invitation.py"
+  - "workflows/comfort-reminder/resident_delivery.py"
+  - "workflows/comfort-reminder/rules.py"
+  - "workflows/comfort-reminder/shadow.py"
+  - "workflows/comfort-reminder/workflow.yaml"
   # Imported only by the release-local worker process, never by the Gateway.
   - "workflows/erhua-morning-brief/morning_brief_renderer.py"
 
