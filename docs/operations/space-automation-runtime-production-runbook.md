@@ -130,10 +130,10 @@ Before approval, verify all of the following:
 
 ## Activate
 
-Run `Activate Production Timers` against the exact current Release SHA with a target
-list containing `space-automation-runtime`. The workflow default deliberately omits this
-target, so an operator must add it explicitly after production-environment owner
-approval.
+Run `Operations` (operation `activate`) against the exact current Release SHA with a
+target list containing `space-automation-runtime`. The workflow default deliberately
+omits this target, so an operator must add it explicitly after production-environment
+owner approval.
 
 The signed request causes the root runner to call only the release-local activation
 script with this fixed approval:
@@ -166,7 +166,7 @@ mapping, or automation. Those remain governed by the conversation confirmation p
 
 ## Observe
 
-Run `Observe Production Runtime` against the exact current Release SHA with:
+Run `Operations` (operation `observe`) against the exact current Release SHA with:
 
 ```text
 observation_targets=space-automation-runtime
@@ -197,7 +197,7 @@ First use the reviewed production configuration channel to set exactly:
 QINTOPIA_SPACE_AUTOMATION_EXECUTION_ENABLED=0
 ```
 
-Then run `Run Production Runtime One-Shot` against the exact current Release SHA:
+Then run `Operations` (operation `once`) against the exact current Release SHA:
 
 ```text
 runtime_one_shot_target=space-automation-runtime-rollback

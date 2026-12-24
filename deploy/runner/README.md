@@ -909,7 +909,7 @@ Paths below are repository-relative; Sidecar subsections use `runtime/sidecar/`.
 - External adapter modules must use `bounded_http`; do not add another raw socket HTTP
   implementation. Test-only loopback HTTP is allowed, while production clients require
   HTTPS and the reviewed endpoint/host allowlists.
-- Production timer activation should use the `Activate Production Timers` GitHub
+- Production timer activation should use the `Operations` (operation `activate`) GitHub
   workflow after the reviewed release containing the runner support is deployed. It
   creates a signed `production-activation` deploy-runner request and accepts only these
   fixed targets: `erhua-morning-brief`, `space-automation-runtime`,
@@ -929,10 +929,10 @@ Paths below are repository-relative; Sidecar subsections use `runtime/sidecar/`.
   companion artifact, authenticated ingress, and exact-unit observation checks pass. A
   release installation disables and stops both units; every new release therefore
   requires a fresh explicit activation.
-- Production runtime observation should use the `Observe Production Runtime` GitHub
-  workflow after the reviewed release containing the runner support is deployed. It
-  creates a signed `production-observation` deploy-runner request and accepts only these
-  fixed targets: `qiwe-image-send`, `space-automation-runtime`,
+- Production runtime observation should use the `Operations` (operation `observe`)
+  GitHub workflow after the reviewed release containing the runner support is deployed.
+  It creates a signed `production-observation` deploy-runner request and accepts only
+  these fixed targets: `qiwe-image-send`, `space-automation-runtime`,
   `xiaoman-daily-case-report-auto-publish`, `hermes-cron-snapshot`,
   `hermes-cron-live-parity`, and the worker-run evidence targets
   `erhua-morning-brief-worker-run`, `xiaoman-daily-case-report-worker-run`,
@@ -965,14 +965,14 @@ Paths below are repository-relative; Sidecar subsections use `runtime/sidecar/`.
   enabled/active state, scheduled timer value, and that the live worker PID resolves to
   the current immutable Qiwe companion binary; it never reports process arguments or
   environment values.
-- Production immediate worker/backfill runs should use the
-  `Run Production Runtime One-Shot` GitHub workflow after the reviewed release
-  containing the runner support is deployed. Erhua one-shots still require the
-  corresponding release-managed timer to be enabled; Xiaoman daily case-report backfill
-  is the reviewed Hermes-cutover exception and must not require the retired systemd
-  timer to be enabled. Control targets enforce their fixed target-specific
-  preconditions. It creates a signed `production-runtime-one-shot` deploy-runner request
-  and accepts exactly one fixed target per request: `erhua-morning-brief` with
+- Production immediate worker/backfill runs should use the `Operations` (operation
+  `once`) GitHub workflow after the reviewed release containing the runner support is
+  deployed. Erhua one-shots still require the corresponding release-managed timer to be
+  enabled; Xiaoman daily case-report backfill is the reviewed Hermes-cutover exception
+  and must not require the retired systemd timer to be enabled. Control targets enforce
+  their fixed target-specific preconditions. It creates a signed
+  `production-runtime-one-shot` deploy-runner request and accepts exactly one fixed
+  target per request: `erhua-morning-brief` with
   `approved-production-erhua-morning-brief-one-shot`, or
   `xiaoman-daily-case-report-auto-publish-backfill` with
   `approved-production-xiaoman-daily-case-report-auto-publish-backfill` and `YYYY-MM-DD`

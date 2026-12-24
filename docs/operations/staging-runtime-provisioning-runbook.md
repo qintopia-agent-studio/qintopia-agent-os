@@ -179,7 +179,7 @@ QINTOPIA_STAGING_SIDECAR_PROVISION_APPROVAL=approved-staging-sidecar-provision \
 ```
 
 The helper downloads only the fixed COS object path (or, with `--source github`, the
-successful `artifacts.yml` GitHub Actions artifact) named
+successful `deploy-production.yml` GitHub Actions artifact) named
 `qintopia-message-sidecar-staging-linux-x86_64-gnu`, verifies `SHA256SUMS`, verifies the
 manifest staging feature boundary, and rejects production-eligible manifests. It
 installs the binary and evidence files under

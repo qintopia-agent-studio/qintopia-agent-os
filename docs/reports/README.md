@@ -2,6 +2,8 @@
 
 - [2026-12-19 二花舒适提醒漏报与早间退出](2026-12-19-erhua-comfort.md)
 
+- [2026-12-24 CI/CD 入口迁移与回归](2026-12-24-workflow-migration.md)
+
 - [2026-12-13 v0.3.25 发布预演与首次 Runner 升级预检](2026-12-13-v0325-runner-preflight.md)
 
 - [2026-12-12 发布与生产生效核验](2026-12-12-release-verification.md)

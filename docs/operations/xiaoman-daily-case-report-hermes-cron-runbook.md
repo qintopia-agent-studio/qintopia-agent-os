@@ -68,7 +68,7 @@ release identity. The wrapper also pins `PATH=/usr/bin:/bin` so the system Pillo
 renderer (`/usr/bin/python3`) and the fixed `/usr/bin/psql` fallback stay available
 exactly as under systemd.
 
-The `Run Production Runtime One-Shot` GitHub workflow target
+The `Operations` (operation `once`) GitHub workflow target
 `xiaoman-daily-case-report-auto-publish-backfill` stays valid after this migration: it
 calls the worker boundary directly with its own one-day `--date` override, temporarily
 exports `QINTOPIA_XIAOMAN_DAILY_CASE_REPORT_AUTO_PUBLISH_ENABLED=1` for that process,

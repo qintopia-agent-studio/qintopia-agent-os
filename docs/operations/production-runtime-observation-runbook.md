@@ -9,7 +9,7 @@ worker-run evidence after a reviewed Hermes cron job should have fired.
 
 ## Workflow
 
-Use the `Observe Production Runtime` workflow from `master`.
+Use the `Operations` (operation `observe`) workflow from `master`.
 
 Required inputs:
 

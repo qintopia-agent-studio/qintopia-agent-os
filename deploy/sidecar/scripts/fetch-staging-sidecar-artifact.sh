@@ -108,7 +108,7 @@ if [[ "$test_mode" != "1" && -n "$artifact_zip" ]]; then
 fi
 
 repo="qintopia-agent-studio/qintopia-agent-os"
-workflow="artifacts.yml"
+workflow="deploy-production.yml"
 artifact_name="qintopia-message-sidecar-staging-linux-x86_64-gnu"
 artifact_target="linux-x86_64-gnu"
 github_api_max_time="${GITHUB_API_MAX_TIME:-240}"

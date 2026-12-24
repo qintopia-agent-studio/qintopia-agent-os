@@ -1,0 +1,309 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import YAML from "yaml";
+const read = (name) =>
+  YAML.parse(fs.readFileSync(".github/workflows/" + name + ".yml", "utf8"));
+assert.deepEqual(fs.readdirSync(".github/workflows").sort(), [
+  "ci.yml",
+  "deploy-production.yml",
+  "operations.yml",
+  "pr-agent.yml",
+  "release-please.yml",
+  "rollback-production.yml",
+]);
+const { plan } = await import("./impact.mjs");
+assert.throws(() => plan([]));
+assert.equal(plan(["README.md"]).tier, "docs");
+assert.equal(plan(["workflows/fireplace-alarm/tests/test_alarm.py"]).tier, "python");
+for (const file of [
+  "runtime/sidecar/x.rs",
+  "runtime/postgres/m.sql",
+  "pnpm-lock.yaml",
+  "mystery",
+  "deploy/runner/x.sh",
+]) {
+  const impact = plan(["workflows/fireplace-alarm/alarm.py", file]);
+  assert.equal(impact.tier, "full");
+  assert.equal(impact.business, "all");
+}
+assert.equal(
+  plan(["workflows/comfort-reminder/ledger.py"]).business,
+  "comfort-reminder"
+);
+assert.equal(
+  plan([
+    "workflows/comfort-reminder/ledger.py",
+    "workflows/erhua-morning-brief/weather.py",
+  ]).business,
+  "all"
+);
+assert.equal(plan(["README.md"], true).business, "all");
+const ci = read("ci");
+assert.equal(ci.jobs.business.permissions.contents, "read");
+assert.equal(ci.jobs.business.steps.at(-1).if, "always()");
+assert.ok(!ci.jobs.check.needs.includes("business"));
+assert.equal(ci.jobs["build-and-probe"].permissions.contents, "read");
+
+import { spawnSync, execFileSync } from "node:child_process";
+import os from "node:os";
+import path from "node:path";
+import { validate } from "./dispatch.mjs";
+const sha = "a".repeat(40);
+const ops = read("operations");
+assert.deepEqual(Object.keys(ops.on), ["workflow_dispatch"]);
+assert.equal(ops.concurrency.group, "production-deploy");
+assert.equal(ops.concurrency["cancel-in-progress"], false);
+const temp = fs.mkdtempSync(path.join(os.tmpdir(), "ci-delivery-"));
+try {
+  for (const [operation, field, target, more] of [
+    ["activate", "activation_targets", "erhua-morning-brief", {}],
+    [
+      "apply",
+      "hermes_cron_apply_targets",
+      "erhua-morning-brief",
+      { apply_mode: "install" },
+    ],
+    ["retire", "legacy_cron_retirement_targets", "erhua-legacy-cron", {}],
+    ["observe", "observation_targets", "qiwe-image-send", {}],
+    [
+      "once",
+      "runtime_one_shot_target",
+      "erhua-morning-brief",
+      { approval: "approved-production-erhua-morning-brief-one-shot" },
+    ],
+  ]) {
+    const input = { operation, release_sha: sha, [field]: target, ...more };
+    validate(input);
+    assert.throws(() => validate({ ...input, [field]: "" }));
+    assert.throws(() =>
+      validate({
+        ...input,
+        [operation === "observe" ? "activation_targets" : "observation_targets"]:
+          "unrelated",
+      })
+    );
+    const jobs = Object.values(ops.jobs).filter((j) =>
+      j.if?.includes("inputs.operation == '" + operation + "'")
+    );
+    assert.equal(jobs.length, 1);
+    const [job] = jobs;
+    assert.equal(job.needs, "validate");
+    assert.equal(job.environment, "production");
+    const wait = job.steps.find((s) => s.run?.includes("wait-deploy-result.sh"));
+    assert.equal(wait.if, undefined);
+    assert.equal(wait.env.DEPLOY_REQUEST_SIGNING_KEY_ID, "production");
+    assert.equal(
+      wait.env.DEPLOY_REQUEST_SIGNING_KEY,
+      "${{ secrets.DEPLOY_REQUEST_SIGNING_KEY }}"
+    );
+    const resolve = job.steps.find((s) => s.id === "resolve");
+    // Execute the real allowlist; only remote ancestry and UUID sources are simulated.
+    function resolveInputs(fields) {
+      const env = { PATH: process.env.PATH, GITHUB_OUTPUT: path.join(temp, "output") };
+      for (const [key, expression] of Object.entries(resolve.env)) {
+        const name = expression.match(/github.event.inputs\.(\w+)/)[1];
+        env[key] = fields[name] ?? "";
+      }
+      return spawnSync(
+        "bash",
+        ["-c", "git(){ return 0; }\nuuidgen(){ echo abcd; }\n" + resolve.run],
+        { env, encoding: "utf8" }
+      );
+    }
+    const valid = resolveInputs(input);
+    assert.equal(valid.status, 0, valid.stderr);
+    assert.notEqual(resolveInputs({ ...input, [field]: "invalid" }).status, 0);
+    if (operation === "once")
+      assert.notEqual(resolveInputs({ ...input, approval: "" }).status, 0);
+  }
+  assert.throws(() => validate({ operation: "unsupported" }));
+  const deploy = read("deploy-production");
+  for (const workflow of [ci, deploy]) {
+    const probe = workflow.jobs["build-and-probe"];
+    assert.deepEqual(probe.permissions, { contents: "read" });
+    assert.equal(probe.steps.at(-1).uses, "./.github/actions/probe-hermes-recovery");
+  }
+  for (const [id, job] of Object.entries(deploy.jobs)) {
+    if (["request-deploy", "build-release-artifacts"].includes(id)) continue;
+    assert.equal(job.environment, undefined);
+    assert.doesNotMatch(
+      JSON.stringify(job),
+      /DEPLOY_REQUEST_SIGNING_KEY|deployments":\s*"write/
+    );
+    for (const step of job.steps) {
+      if (JSON.stringify(step).includes("secrets.TENCENT_COS_SECRET"))
+        assert.match(step.if, /upload-cos == 'true'/);
+    }
+  }
+  const request = deploy.jobs["request-deploy"];
+  assert.ok(
+    request.if.includes("!cancelled()") &&
+      request.if.includes("needs.build-release-artifacts.result == 'success'")
+  );
+  assert.ok(request.if.includes("inputs.mode == 'deploy'"));
+  const build = {
+    mode: "artifacts",
+    dry_run: "true",
+    rollback_on_smoke_failure: "true",
+    release_scope: "deploy-bundle,hermes-plugins",
+    restart_targets: "qintopia-system-services",
+  };
+  for (const name of [
+    "build_sidecar",
+    "build_qiwe_sidecar",
+    "build_staging_sidecar",
+    "build_deploy_bundle",
+  ]) {
+    validate({ ...build, [name]: "true" });
+    assert.throws(() =>
+      validate({ ...build, [name]: "true", mode: "deploy", commit_sha: sha })
+    );
+  }
+  validate({ ...build, mode: "recovery" });
+  assert.throws(() => validate({ ...build, mode: "recovery", upload_cos: "true" }));
+  assert.throws(() => validate(build));
+  for (const [name, job] of Object.entries(deploy.jobs)) {
+    if (name !== "request-deploy") {
+      assert.equal(job.environment, undefined);
+      assert.doesNotMatch(
+        JSON.stringify(job),
+        /upload-deploy-request|DEPLOY_REQUEST_SIGNING_KEY/
+      );
+    }
+  }
+  const script = request.steps.find(
+    (s) => s.name === "Validate deploy runner contracts"
+  ).run;
+  const identity = [
+    execFileSync("git", ["rev-parse", "HEAD"]),
+    process.version,
+    "10.29.2",
+    execFileSync("git", ["hash-object", "pnpm-lock.yaml"]),
+  ]
+    .map((x) => String(x).trim())
+    .join("-");
+  for (const [event, checked, expect] of [
+    ["release", identity, ""],
+    ["release", "", "check"],
+    ["release", "other", "check"],
+    ["workflow_dispatch", identity, "check"],
+  ]) {
+    const output = execFileSync(
+      "bash",
+      [
+        "-ec",
+        'pnpm(){ if [[ "$1" == -v ]]; then echo 10.29.2; else echo check; fi; }\n' +
+          script,
+      ],
+      {
+        env: { ...process.env, GITHUB_EVENT_NAME: event, CHECKED: checked },
+        encoding: "utf8",
+      }
+    );
+    assert.equal(output.trim(), expect);
+  }
+} finally {
+  fs.rmSync(temp, { recursive: true, force: true });
+}
+console.log("Delivery routing, operation allowlists and release checks passed.");
+
+const summary = ci.jobs.check.steps[0].run;
+for (const [tier, full, runtime, exit] of [
+  ["docs", "false", "skipped", 0],
+  ["python", "false", "skipped", 0],
+  ["full", "true", "success", 0],
+  ["full", "true", "cancelled", 1],
+  ["full", "true", "failure", 1],
+  ["full", "true", "skipped", 1],
+  ["full", "false", "skipped", 1],
+]) {
+  const r = spawnSync("bash", ["-c", summary], {
+    env: {
+      TIER: tier,
+      CHANGES_RESULT: "success",
+      LIGHT_RESULT: "success",
+      FULL_CHECK: full,
+      RUNTIME_RESULT: runtime,
+      RUST_QUALITY_CHECK: "false",
+      RUST_QUALITY_RESULT: "skipped",
+      POSTGRES_INTEGRATION_CHECK: "false",
+      POSTGRES_RESULT: "skipped",
+    },
+  });
+  assert.equal(r.status, exit);
+}
+const light = ci.jobs["check-light"].steps.find((s) => s.name === "Light check").run;
+for (const [tier, packages, commands] of [
+  [
+    "docs",
+    "",
+    [
+      "format:check",
+      "lint:md",
+      "commitlint:check",
+      "collaboration:check",
+      "policy:check",
+      "secrets:check",
+    ],
+  ],
+  [
+    "python",
+    "fireplace-alarm",
+    [
+      "workflows:check",
+      "test:qiwe",
+      "-B -m unittest discover -s workflows/fireplace-alarm/tests -v",
+    ],
+  ],
+  ["full", "", ["check:light"]],
+]) {
+  const script = light
+    .replaceAll("${{ github.event_name }}", "push")
+    .replaceAll("${{ needs.changes.outputs.release-please-pr }}", "false");
+  const ran = execFileSync(
+    "bash",
+    ["-ec", 'pnpm(){ echo "$*"; }\npython3(){ echo "$*"; }\n' + script],
+    { env: { TIER: tier, PACKAGES: packages }, encoding: "utf8" }
+  )
+    .trim()
+    .split("\n");
+  assert.deepEqual(ran.slice(-commands.length), commands);
+  if (tier !== "full")
+    assert.ok(!ran.includes("check:runtime") && !ran.includes("check:light"));
+}
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "change-selection-"));
+try {
+  const git = (...args) =>
+    execFileSync("git", args, { cwd: scratch, encoding: "utf8" }).trim();
+  git("init", "-q");
+  const commit = () => {
+    git("add", "-A");
+    git(
+      "-c",
+      "user.name=CI",
+      "-c",
+      "user.email=ci@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "-qm",
+      "fixture"
+    );
+    return git("rev-parse", "HEAD");
+  };
+  const detect = (a, b) =>
+    spawnSync(process.execPath, [path.resolve("tools/ci/impact.mjs"), a, b, "diff"], {
+      cwd: scratch,
+      encoding: "utf8",
+    });
+  fs.mkdirSync(path.join(scratch, "runtime/postgres"), { recursive: true });
+  fs.writeFileSync(path.join(scratch, "runtime/postgres/x.sql"), "x");
+  const a = commit();
+  git("mv", "runtime/postgres/x.sql", "notes.md");
+  const b = commit();
+  assert.match(detect(a, b).stdout, /heavy=true/);
+  assert.notEqual(detect(a, a).status, 0);
+  assert.notEqual(detect(a, "0".repeat(40)).status, 0);
+} finally {
+  fs.rmSync(scratch, { recursive: true, force: true });
+}

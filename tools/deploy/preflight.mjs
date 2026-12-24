@@ -303,7 +303,7 @@ if (exists("deploy/sidecar/scripts/fetch-staging-sidecar-artifact.sh")) {
     "fetch-cos-artifact.sh",
     "approved-staging-sidecar-provision",
     'repo="qintopia-agent-studio/qintopia-agent-os"',
-    'workflow="artifacts.yml"',
+    'workflow="deploy-production.yml"',
     "GITHUB_REPOSITORY override is not allowed",
     "GITHUB_WORKFLOW override is not allowed",
     "validate_timeout_seconds",
@@ -1027,8 +1027,8 @@ for (const phrase of [
   }
 }
 
-const artifactsWorkflow = exists(".github/workflows/artifacts.yml")
-  ? readText(".github/workflows/artifacts.yml")
+const artifactsWorkflow = exists(".github/workflows/deploy-production.yml")
+  ? readText(".github/workflows/deploy-production.yml")
   : "";
 for (const phrase of [
   "workflow_dispatch:",
@@ -1057,7 +1057,7 @@ for (const phrase of [
   "dtolnay/rust-toolchain@1.96.0",
 ]) {
   if (!artifactsWorkflow.includes(phrase)) {
-    addError(`.github/workflows/artifacts.yml: must include ${phrase}`);
+    addError(`.github/workflows/deploy-production.yml: must include ${phrase}`);
   }
 }
 
@@ -1075,12 +1075,12 @@ if (ciWorkflow) {
 }
 
 if (artifactsWorkflow) {
-  const artifactsWorkflowYaml = readYaml(".github/workflows/artifacts.yml");
+  const artifactsWorkflowYaml = readYaml(".github/workflows/deploy-production.yml");
   for (const [jobName, job] of Object.entries(artifactsWorkflowYaml.jobs ?? {})) {
     for (const [stepIndex, step] of (job?.steps ?? []).entries()) {
       if (String(step?.if ?? "").includes("secrets.")) {
         addError(
-          `.github/workflows/artifacts.yml: jobs.${jobName}.steps[${stepIndex}].if must use env instead of secrets`
+          `.github/workflows/deploy-production.yml: jobs.${jobName}.steps[${stepIndex}].if must use env instead of secrets`
         );
       }
     }

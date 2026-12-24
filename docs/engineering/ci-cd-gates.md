@@ -65,12 +65,14 @@ belongs to a reviewed runbook using an approved commit SHA.
 ## GitHub Actions CI
 
 The GitHub Actions CI workflow runs on pull requests, pull-request body edits, and
-pushes to `master`. It uses Node.js 24 actions and always runs `pnpm check:light`.
+pushes to `master`. It uses Node.js 24 actions and selects validation using
+`tools/ci/impact.mjs`.
 
-The CI workflow starts with a `changes` job. Markdown and docs-only changes skip
-Python/Rust runtime checks while still completing the required `check` job. Runtime,
-deployment script, package, workflow, or configuration changes run `pnpm check:runtime`
-after the light gate.
+The `changes` job reads both sides of renames. Markdown changes keep formatting, policy,
+secrets, commit and PR checks. Reviewed Python workflow paths run native tests and QiWe
+tests. Registered database-backed scenarios retain their prerequisites. Other code runs
+the full light and runtime checks in parallel. The required `check` status validates
+expected results. Business and recovery jobs remain visible separately.
 
 Heavy checks are risk-tiered separately. Sidecar, Postgres, deploy sidecar script, or CI
 workflow changes run `rust-quality-baseline` with Rust 1.96 and the
@@ -232,3 +234,32 @@ Required production-adjacent PR evidence:
   nginx impact
 - smoke plan
 - rollback plan
+
+## 2026-12-24 入口精简计划
+
+负责人批准将 13 个入口合为六个，保留 check 和 PR-Agent review assistant、Release
+Please 验证、审计和独立回滚。禁止改变生产变量、合并或触发生产。
+
+| 旧入口                                                                                    | 承接位置     | 约束                              |
+| ----------------------------------------------------------------------------------------- | ------------ | --------------------------------- |
+| business-tests                                                                            | CI           | PR 按影响，手动全量，保留业务报告 |
+| build-hermes-recovery-artifact                                                            | CI 与 Deploy | PR 只读探测，手动构建不下发       |
+| artifacts                                                                                 | Deploy       | 手动选择制品，显式 COS 上传       |
+| activate-production-timers、apply-production-hermes-crons、retire-production-legacy-crons | Operations   | 串行、单选、批准字段与目标校验    |
+| observe-production-runtime、run-production-runtime-one-shot                               | Operations   | 观察与执行分离，核验签名回执      |
+
+保留 CI、PR
+Agent、Release、Deploy、Rollback 原文件及各自的权限边界。未知路径、共享依赖和手动全量扩大检查。
+
+发布只在同次成功构建、相同提交和锁定工具链下复用契约检查。保留全量编译，不从 PR 恢复生产二进制。回退通过独立撤销 PR 恢复原入口和调用方。
+
+### 手动操作
+
+在 Deploy Production 选择 `mode`。默认 `deploy` 要求填写提交，预演默认开启。 `artifacts`
+必须选择至少一种制品，上传 COS 需显式选择 `upload_cos`。 `recovery`
+仅构建和探测恢复包。两种构建模式均保留部署字段默认值，提交留空。仅构建任务有自己的权限，不使用 production 环境。独立手动部署仍执行完整契约检查。
+
+Operations 只从 master 手动运行。填写当前版本、一个动作及对应目标。 `activate`
+激活定时器，`apply` 安装或启用 Hermes Cron，`retire` 退役旧任务， `observe`
+仅观察，`once`
+需对应批准短语。无默认目标，非本次动作的字段留空。任何操作都必须等待签名回执。回执不明时按原请求查询，禁止重放。
