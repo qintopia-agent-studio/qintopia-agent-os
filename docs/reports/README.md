@@ -1,5 +1,7 @@
 # Reports
 
+- [2026-12-24 普通发布准入与二花切换演练](2026-12-24-release-admission.md)
+
 - [2026-12-19 二花舒适提醒漏报与早间退出](2026-12-19-erhua-comfort.md)
 
 - [2026-12-13 v0.3.25 发布预演与首次 Runner 升级预检](2026-12-13-v0325-runner-preflight.md)

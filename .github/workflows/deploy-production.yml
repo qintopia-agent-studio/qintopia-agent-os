@@ -93,8 +93,10 @@ jobs:
 
     permissions:
       contents: read
+      actions: read
 
     outputs:
+      verified-base: ${{ steps.admission.outputs.verified-base }}
       commit-sha: ${{ steps.release.outputs.commit-sha }}
       release-tag: ${{ steps.release.outputs.release-tag }}
 
@@ -102,7 +104,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          ref: master
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - name: Resolve release tag
@@ -145,6 +147,22 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Check release before building
+        id: admission
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.release-tag }}
+          SCOPE:
+            ${{ vars.RELEASE_DEPLOY_SCOPE ||
+            'sidecar-runtime,deploy-bundle,hermes-plugins' }}
+          TARGETS:
+            ${{ vars.RELEASE_DEPLOY_RESTART_TARGETS_OVERRIDE ||
+            'qintopia-system-services' }}
+        run: |
+          set -euo pipefail
+          base="$(node tools/deploy/verified-release-base.mjs)"
+          VERIFIED_RELEASE_BASE="$base" node tools/deploy/preflight-release.mjs "$GITHUB_SHA" "$GITHUB_SHA" "$GITHUB_SHA" "$GITHUB_SHA" "$SCOPE" "$TARGETS" "$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Validate deploy runner contracts
         run: pnpm deploy:runner:check
@@ -207,7 +225,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          ref: master
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - name: Setup pnpm
@@ -228,6 +246,7 @@ jobs:
         id: resolve
         shell: bash
         env:
+          BUILT_BASE: ${{ needs.build-release-artifacts.outputs.verified-base }}
           WAIT_FOR_SERVER_DEPLOY_RESULT:
             ${{ vars.WAIT_FOR_SERVER_DEPLOY_RESULT || 'false' }}
           BUILT_COMMIT: ${{ needs.build-release-artifacts.outputs.commit-sha }}
@@ -614,9 +633,14 @@ jobs:
             echo '策略不一致或未启用等待回执，未下发请求。' >> "$GITHUB_STEP_SUMMARY"
             exit 2
           fi
-          if [[ "$dry_run" == false ]]; then
-            node tools/deploy/preflight-release.mjs "$commit_sha" "$runtime_sha" "$deploy_bundle_sha" \
-              "$release_sha" "$release_scope" "$restart_targets" "${previous_release_tag:-}" >> "$GITHUB_OUTPUT"
+          if [[ "$release_scope" != "hermes-profile-erhua" || "$dry_run" != true ]]; then
+            base="$(node tools/deploy/verified-release-base.mjs)"
+            if [[ "$GITHUB_EVENT_NAME" == release && "$base" != "$BUILT_BASE" ]]; then
+              echo '正式基线已改变，停止下发。' >> "$GITHUB_STEP_SUMMARY"
+              exit 2
+            fi
+            VERIFIED_RELEASE_BASE="$base" node tools/deploy/preflight-release.mjs "$commit_sha" "$runtime_sha" "$deploy_bundle_sha" \
+              "$release_sha" "$release_scope" "$restart_targets" "${RELEASE_TAG_NAME:-}" >> "$GITHUB_OUTPUT"
           fi
           notes_delimiter="deploy_notes_$(uuidgen | tr '[:upper:]' '[:lower:]')"
           {

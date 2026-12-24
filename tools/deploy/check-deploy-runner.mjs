@@ -1276,7 +1276,7 @@ if (exists(".github/workflows/deploy-production.yml")) {
   }
   for (const fragment of [
     "Resolve release or manual deploy inputs",
-    "ref: master",
+    "ref: ${{ github.sha }}",
     "release:\n    types:\n      - published",
     "require_single_line()",
     "normalize_boolean()",
@@ -1312,6 +1312,7 @@ if (exists(".github/workflows/deploy-production.yml")) {
     "runtime_artifact_profile must be huabaosi-production; QiWe is installed as a companion runtime.",
     "Wait for server deploy result",
     "previous_release_tag",
+    "verified-release-base.mjs",
     "releases?per_page=",
     "releases_fetched",
     "releases API returned empty/invalid body",

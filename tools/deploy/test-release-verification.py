@@ -196,20 +196,42 @@ for pid, (name, command) in enumerate({SERVICES!r}.items(), 100):
         def commit(file):
             path = self.root / file
             path.parent.mkdir(exist_ok=True, parents=True)
-            path.touch()
-            self.call('git', 'add', '.')
+            path.write_text('changed')
+            self.call('git', 'add', '.', ':!summary')
             self.call('git', '-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '-qm', 'test')
             return self.call('git', 'rev-parse', 'HEAD').strip()
         (self.root / 'deploy').mkdir()
         shutil.copy(ROOT / 'deploy/restart-target-rules.yaml', self.root / 'deploy')
+        worker = self.root / 'workflows/erhua-morning-brief/morning_brief_renderer.py'
+        worker.parent.mkdir(parents=True)
+        worker.write_text('original')
         base = commit('README.md')
         self.call('git', 'tag', 'v1.0.0')
         def preflight(file, ok):
             sha = commit(file)
+            self.call('git', 'update-ref', 'refs/remotes/origin/master', sha)
+            self.call('git', 'tag', '-f', 'v1.0.1', sha)
             return self.call('node', ROOT / 'tools/deploy/preflight-release.mjs', *([sha] * 4),
-                             SCOPE, SYSTEM, 'v1.0.0', ok=ok)
+                             SCOPE, SYSTEM, 'v1.0.1', VERIFIED_RELEASE_BASE=base, ok=ok)
+        preflight('skills/qiwe/tests/test_isolated.py', False)
+
+        self.assertIn('verified-base=' + base, preflight('workflows/erhua-morning-brief/morning_brief_renderer.py', True))
         self.assertIn('verified-base=' + base, preflight('deploy/runner/example.sh', True))
+        self.call('git', 'tag', 'v1.0.2')
         preflight('runtime/postgres/migration.sql', False)
+        self.call('git', 'tag', 'v1.0.3')
+        # A published but undeployed migration remains in scope.
+        preflight('deploy/runner/after_migration.sh', False)
+        sha = self.call('git', 'rev-parse', 'HEAD').strip()
+        for event in ('release', 'workflow_dispatch'):
+            self.call('git', 'update-ref', 'refs/remotes/origin/master', base)
+            self.call('node', ROOT / 'tools/deploy/preflight-release.mjs', *([sha] * 4),
+                      SCOPE, SYSTEM, 'v1.0.1', VERIFIED_RELEASE_BASE=base,
+                      GITHUB_EVENT_NAME=event, ok=False)
+            self.assertIn('master、检出', (self.root / 'summary').read_text())
+        preflight('unknown/new.bin', False)
+        self.assertIn('未登记路径', (self.root / 'summary').read_text())
+        self.call('git', 'rm', 'unknown/new.bin')
         preflight('skills/qiwe/plugin.py', False)
         self.assertIn('二花 Gateway', (self.root / 'summary').read_text())
 
