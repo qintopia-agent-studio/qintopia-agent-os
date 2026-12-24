@@ -1,5 +1,7 @@
 # Reports
 
+- [2026-12-24 普通发布准入与二花切换演练](2026-12-24-release-admission.md)
+
 - [2026-12-19 二花舒适提醒漏报与早间退出](2026-12-19-erhua-comfort.md)
 
 - [2026-12-24 CI/CD 入口迁移与回归](2026-12-24-workflow-migration.md)
