@@ -14,6 +14,10 @@ allowed_targets:
 independent_targets:
   hermes-core: hermes-core-release
 
+per_invocation_paths:
+  # Imported only by the release-local worker process, never by the Gateway.
+  - "workflows/erhua-morning-brief/morning_brief_renderer.py"
+
 no_restart_paths:
   - "*.md"
   - "**/*.md"
@@ -52,6 +56,9 @@ no_restart_paths:
   - "skills/resident-arrival/manifest.yaml"
   - "skills/resident-arrival/profile.template.json"
   - "skills/resident-arrival/tests/**"
+  - "skills/qiwe/tests/**"
+  - "workflows/comfort-reminder/tests/**"
+  - "workflows/erhua-morning-brief/tests/**"
   - "agents/xiaoman/agent.yaml"
   - "agents/xiaoman/profile.template.yaml"
   - "agents/xiaoman/profile-bundle/**"

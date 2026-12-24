@@ -160,7 +160,10 @@ const resolveTargets = ({ changedFiles, rules, overrideTargets = [] }) => {
   const targets = new Set();
 
   for (const file of changedFiles) {
-    if (matchesAny(file, rules.no_restart_paths ?? [])) {
+    if (
+      matchesAny(file, rules.no_restart_paths ?? []) ||
+      matchesAny(file, rules.per_invocation_paths ?? [])
+    ) {
       ignored.push(file);
       continue;
     }

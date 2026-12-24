@@ -66,7 +66,7 @@
     "deploy:cos:check": "bash -n deploy/sidecar/scripts/install-coscli.sh && bash -n deploy/sidecar/scripts/upload-cos-artifact.sh && bash -n deploy/sidecar/scripts/fetch-cos-artifact.sh && bash -n deploy/sidecar/scripts/prune-cos-artifacts.sh && bash deploy/sidecar/scripts/install-coscli.sh --help >/dev/null && bash deploy/sidecar/scripts/upload-cos-artifact.sh --help >/dev/null && bash deploy/sidecar/scripts/fetch-cos-artifact.sh --help >/dev/null && bash deploy/sidecar/scripts/prune-cos-artifacts.sh --help >/dev/null",
     "deploy:postgres:schema:preflight": "deploy/sidecar/scripts/postgres-schema-preflight.sh",
     "deploy:systemd:check": "deploy/sidecar/scripts/render-systemd-units.sh --check",
-    "deploy:release-model:check": "node tools/deploy/check-release-model.mjs",
+    "deploy:release-model:check": "node tools/deploy/check-release-model.mjs && node tools/deploy/test-verified-base.mjs && python3 -B -m unittest discover -s tools/deploy -p 'test_gateway_window.py'",
     "deploy:restart-targets:test": "node tools/deploy/test-resolve-restart-targets.mjs",
     "artifact:sidecar": "node tools/deploy/build-sidecar-artifact.mjs",
     "artifact:sidecar:qiwe-production": "node tools/deploy/build-qiwe-production-sidecar-artifact.mjs",
