@@ -259,6 +259,8 @@ Agent、Release、Deploy、Rollback 原文件及各自的权限边界。未知�
 必须选择至少一种制品，上传 COS 需显式选择 `upload_cos`。 `recovery`
 仅构建和探测恢复包。两种构建模式均保留部署字段默认值，提交留空。仅构建任务有自己的权限，不使用 production 环境。独立手动部署仍执行完整契约检查。
 
+仅构建模式与生产发布分开排队。同一分支的制品构建仍可互相取消，恢复包按运行编号隔离。正式发布、预演与运维共用原生产队列，不取消在途操作。
+
 Operations 只从 master 手动运行。填写当前版本、一个动作及对应目标。 `activate`
 激活定时器，`apply` 安装或启用 Hermes Cron，`retire` 退役旧任务， `observe`
 仅观察，`once`

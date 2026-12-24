@@ -135,6 +135,23 @@ try {
         assert.match(step.if, /upload-cos == 'true'/);
     }
   }
+  // A build-only dispatch must never evict a pending production request.
+  const group = deploy.concurrency.group.replace(/\s+/g, " ");
+  assert.ok(
+    group.includes(
+      "github.event_name == 'workflow_dispatch' && inputs.mode == 'artifacts' && format('artifacts-{0}', github.ref)"
+    )
+  );
+  assert.ok(
+    group.includes(
+      "github.event_name == 'workflow_dispatch' && inputs.mode == 'recovery' && github.run_id"
+    )
+  );
+  assert.ok(group.endsWith("|| 'production-deploy' }}"));
+  assert.equal(
+    deploy.concurrency["cancel-in-progress"],
+    "${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'artifacts' }}"
+  );
   const request = deploy.jobs["request-deploy"];
   assert.ok(
     request.if.includes("!cancelled()") &&
