@@ -209,6 +209,7 @@ const sourceFiles = [
   "deploy/runner/qintopia-agent-os-deploy-runner.service.d/10-recovery-hold.conf",
   "deploy/runner/qintopia-agent-os-deploy-runner.timer",
   "tools/deploy/collect-release-deploy-results.mjs",
+  "tools/deploy/comfort_window.py",
   "tools/deploy/hermes-profile-registry.mjs",
   "tools/deploy/check-hermes-wecom-readiness.mjs",
   "tools/deploy/check-hermes-wecom-parity.mjs",

@@ -155,3 +155,137 @@ class Window(unittest.TestCase):
             with self.assertRaisesRegex(Deferred, 'old_start_failed'):
                 self.switch()
         self.assertTrue(self.h.fenced())
+
+
+class LedgerWindow(unittest.TestCase):
+    def setUp(self):
+        import sqlite3
+        from comfort_window import window
+        # A shared CI host may have unrelated, non-inspectable same-UID processes.
+        self.inventory = patch("comfort_window.processes", return_value=[])
+        self.processes = self.inventory.start()
+        self.addCleanup(self.inventory.stop)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.base, self.target = 'a'*40, 'b'*40
+        self.run_window = lambda action, confirm=None: window(action, self.base, self.target, self.home, confirm)
+        self.root = self.home / 'qintopia-agent-os-releases'
+        for ref in (self.base, self.target):
+            (self.root / ref).mkdir(parents=True)
+        self.current = self.root / 'current'
+        self.current.symlink_to(self.base)
+        self.path = self.home / '.local/state/qintopia-agentos/erhua-comfort/ledger.sqlite3'
+        self.path.parent.mkdir(parents=True)
+        db = sqlite3.connect(self.path)
+        db.executescript("CREATE TABLE resident_attempts(status TEXT); INSERT INTO resident_attempts VALUES('accepted');")
+        db.close()
+        self.path.chmod(0o600)
+
+    def switch(self, version):
+        self.current.unlink()
+        self.current.symlink_to(version)
+
+    def test_fence_and_resume(self):
+        def confirm(note):
+            self.assertTrue(note.startswith('held:'))
+            self.assertEqual(0o400, self.path.stat().st_mode & 0o777)
+            # Even an owner reopening with restored permissions cannot reserve.
+            subprocess.run([sys.executable, "-c", """
+import sqlite3, sys, os
+path = sys.argv[1]
+os.chmod(path, 0o600)
+try:
+    db = sqlite3.connect(path, timeout=0)
+    try:
+        db.execute("INSERT INTO resident_attempts VALUES('unconfirmed')")
+    except sqlite3.OperationalError as e:
+        assert 'locked' in str(e), e
+    else:
+        raise AssertionError('writer admitted')
+finally:
+    os.chmod(path, 0o400)
+""", str(self.path)], check=True, timeout=10)
+            self.switch(self.target)
+            return 'resume ' + self.target
+        self.run_window('hold', confirm)
+        self.assertEqual(0o600, self.path.stat().st_mode & 0o777)
+
+    def test_rollback_after_new_writes(self):
+        import sqlite3
+        def promote(note):
+            self.switch(self.target)
+            return 'resume ' + self.target
+        self.run_window('hold', promote)
+        db = sqlite3.connect(self.path)
+        db.executescript("INSERT INTO resident_attempts VALUES('accepted')")
+        db.close()
+        latest = self.path.read_bytes()
+        def restore(note):
+            self.assertTrue(note.startswith('rollback-held:'))
+            self.switch(self.base)
+            return 'rollback ' + self.base
+        self.run_window('hold-rollback', restore)
+        self.assertEqual(self.path.read_bytes(), latest)
+        self.assertEqual(next(self.path.parent.glob('backup-hold-rollback-*')).read_bytes(), latest)
+        self.assertEqual(len(list(self.path.parent.glob('backup-*'))), 2)
+
+    def test_automatic_rollback(self):
+        self.run_window('hold', lambda _: 'rollback ' + self.base)
+        self.assertEqual(0o600, self.path.stat().st_mode & 0o777)
+
+    def test_interrupt(self):
+        with self.assertRaises(EOFError):
+            self.run_window('hold', lambda _: self.fail_input())
+        self.assertEqual(0o400, self.path.stat().st_mode & 0o777)
+
+    def fail_input(self):
+        raise EOFError
+
+    def test_wrong_pointer(self):
+        with self.assertRaisesRegex(RuntimeError, 'unexpected current'):
+            self.run_window('hold', lambda _: 'resume ' + self.target)
+        self.assertEqual(0o400, self.path.stat().st_mode & 0o777)
+
+    def test_uncertain_send(self):
+        import sqlite3
+        db = sqlite3.connect(self.path)
+        db.executescript("INSERT INTO resident_attempts VALUES('unconfirmed')")
+        db.close()
+        with self.assertRaisesRegex(RuntimeError, 'unconfirmed'):
+            self.run_window('hold')
+        self.assertEqual(0o400, self.path.stat().st_mode & 0o777)
+
+    def test_drift(self):
+        def change(note):
+            self.switch(self.target)
+            self.path.chmod(0o600)
+            self.path.write_bytes(b'changed')
+            self.path.chmod(0o400)
+            return 'resume ' + self.target
+        with self.assertRaisesRegex(RuntimeError, 'ledger changed'):
+            self.run_window('hold', change)
+
+    def test_sidecar(self):
+        Path(str(self.path)+'-wal').touch()
+        with self.assertRaisesRegex(RuntimeError, 'journal'):
+            self.run_window('hold')
+
+    def test_existing_descriptor(self):
+        from comfort_window import idle
+        with self.path.open('r+b') as writer:
+            if sys.platform == "linux":
+                self.processes.return_value = [Path("/proc/self")]
+            else:
+                (self.home / "fd").mkdir()
+                (self.home / "fd" / str(writer.fileno())).symlink_to(self.path)
+                self.processes.return_value = [self.home]
+            with self.assertRaisesRegex(RuntimeError, "open ledger"):
+                idle(self.path)
+
+    def test_inaccessible_descriptor_inventory_keeps_hold(self):
+        self.processes.return_value = [self.home]
+        with patch.object(Path, "iterdir", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                self.run_window("hold")
+        self.assertEqual(0o400, self.path.stat().st_mode & 0o777)

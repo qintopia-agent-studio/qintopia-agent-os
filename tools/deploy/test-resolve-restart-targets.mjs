@@ -222,4 +222,27 @@ assertSuccess(
 assertFailure("unknown-agent", ["agents/newagent/agent.yaml"]);
 assertFailure("unknown-skill", ["skills/new-skill/manifest.yaml"]);
 
+assertSuccess(
+  "comfort invocation scripts",
+  [
+    "comfort_settings",
+    "judge",
+    "ledger",
+    "manual_invitation",
+    "resident_delivery",
+    "rules",
+    "shadow",
+  ].map((worker) => "workflows/comfort-reminder/" + worker + ".py"),
+  []
+);
+assertSuccess(
+  "new comfort consumer",
+  ["workflows/comfort-reminder/new.py"],
+  ["hermes-erhua"]
+);
+assertSuccess(
+  "mixed comfort and plugin",
+  ["workflows/comfort-reminder/shadow.py", "skills/qiwe/adapter.py"],
+  ["hermes-erhua", "qintopia-system-services"]
+);
 console.log("Restart target resolver tests passed.");
