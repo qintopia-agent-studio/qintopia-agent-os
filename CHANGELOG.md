@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 repository uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) when packages
 become versioned.
 
+## [0.3.28](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.27...v0.3.28) (2026-12-25)
+
+
+### Bug Fixes
+
+* **deploy:** guard Erhua ledger cutover for per-invocation workers ([#808](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/808)) ([141273c](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/141273c345805d52c70a76254cfd41c80ab5ad13))
+* **deploy:** preflight ledger permissions and verify the first cutover tool ([#810](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/810)) ([9dfd974](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/9dfd9748f0bad4a67b46c913dca40eb81fa3042c))
+* **deploy:** verify release impact before build and rehearse gateway recovery ([#805](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/805)) ([a6d7b66](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/a6d7b662d5c3c7bcf680acbd1c171c40175b43a2))
+
+
+### CI / Deployment
+
+* automatically request checks on verified release PRs ([#809](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/809)) ([d4be2b1](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/d4be2b115734f40b2177a2814cb23cafc1629308))
+* consolidate delivery workflows and route checks by impact ([#806](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/806)) ([4567245](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/4567245f5c5ed133cd4e04b48c01fd0f10eac116))
+
 ## [0.3.27](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.26...v0.3.27) (2026-12-19)
 
 
