@@ -169,7 +169,7 @@ class LedgerWindow(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name).resolve()
         self.base, self.target = 'a'*40, 'b'*40
-        self.run_window = lambda action: window(action, self.base, self.target, self.home)
+        self.run_window = lambda action, confirm=None: window(action, self.base, self.target, self.home, confirm)
         self.root = self.home / 'qintopia-agent-os-releases'
         for ref in (self.base, self.target):
             (self.root / ref).mkdir(parents=True)
@@ -182,23 +182,70 @@ class LedgerWindow(unittest.TestCase):
         db.close()
         self.path.chmod(0o600)
 
-    def test_fence_and_resume(self):
-        import sqlite3
-        self.assertTrue(self.run_window('hold').startswith('held:'))
-        self.assertEqual(0o400, self.path.stat().st_mode & 0o777)
-        if os.getuid():
-            db = sqlite3.connect(self.path)
-            try:
-                with self.assertRaises(sqlite3.OperationalError):
-                    db.execute("INSERT INTO resident_attempts VALUES('unconfirmed')")
-            finally:
-                db.close()
-        with self.assertRaises(RuntimeError):
-            self.run_window('resume')
+    def switch(self, version):
         self.current.unlink()
-        self.current.symlink_to(self.target)
-        self.run_window('resume')
+        self.current.symlink_to(version)
+
+    def test_fence_and_resume(self):
+        def confirm(note):
+            self.assertTrue(note.startswith('held:'))
+            self.assertEqual(0o400, self.path.stat().st_mode & 0o777)
+            # Even an owner reopening with restored permissions cannot reserve.
+            subprocess.run([sys.executable, "-c", """
+import sqlite3, sys, os
+path = sys.argv[1]
+os.chmod(path, 0o600)
+try:
+    db = sqlite3.connect(path, timeout=0)
+    try:
+        db.execute("INSERT INTO resident_attempts VALUES('unconfirmed')")
+    except sqlite3.OperationalError as e:
+        assert 'locked' in str(e), e
+    else:
+        raise AssertionError('writer admitted')
+finally:
+    os.chmod(path, 0o400)
+""", str(self.path)], check=True, timeout=10)
+            self.switch(self.target)
+            return 'resume ' + self.target
+        self.run_window('hold', confirm)
         self.assertEqual(0o600, self.path.stat().st_mode & 0o777)
+
+    def test_rollback_after_new_writes(self):
+        import sqlite3
+        def promote(note):
+            self.switch(self.target)
+            return 'resume ' + self.target
+        self.run_window('hold', promote)
+        db = sqlite3.connect(self.path)
+        db.executescript("INSERT INTO resident_attempts VALUES('accepted')")
+        db.close()
+        latest = self.path.read_bytes()
+        def restore(note):
+            self.assertTrue(note.startswith('rollback-held:'))
+            self.switch(self.base)
+            return 'rollback ' + self.base
+        self.run_window('hold-rollback', restore)
+        self.assertEqual(self.path.read_bytes(), latest)
+        self.assertEqual(next(self.path.parent.glob('backup-hold-rollback-*')).read_bytes(), latest)
+        self.assertEqual(len(list(self.path.parent.glob('backup-*'))), 2)
+
+    def test_automatic_rollback(self):
+        self.run_window('hold', lambda _: 'rollback ' + self.base)
+        self.assertEqual(0o600, self.path.stat().st_mode & 0o777)
+
+    def test_interrupt(self):
+        with self.assertRaises(EOFError):
+            self.run_window('hold', lambda _: self.fail_input())
+        self.assertEqual(0o400, self.path.stat().st_mode & 0o777)
+
+    def fail_input(self):
+        raise EOFError
+
+    def test_wrong_pointer(self):
+        with self.assertRaisesRegex(RuntimeError, 'unexpected current'):
+            self.run_window('hold', lambda _: 'resume ' + self.target)
+        self.assertEqual(0o400, self.path.stat().st_mode & 0o777)
 
     def test_uncertain_send(self):
         import sqlite3
@@ -210,14 +257,14 @@ class LedgerWindow(unittest.TestCase):
         self.assertEqual(0o400, self.path.stat().st_mode & 0o777)
 
     def test_drift(self):
-        self.run_window('hold')
-        self.current.unlink()
-        self.current.symlink_to(self.target)
-        self.path.chmod(0o600)
-        self.path.write_bytes(b'changed')
-        self.path.chmod(0o400)
+        def change(note):
+            self.switch(self.target)
+            self.path.chmod(0o600)
+            self.path.write_bytes(b'changed')
+            self.path.chmod(0o400)
+            return 'resume ' + self.target
         with self.assertRaisesRegex(RuntimeError, 'ledger changed'):
-            self.run_window('resume')
+            self.run_window('hold', change)
 
     def test_sidecar(self):
         Path(str(self.path)+'-wal').touch()
