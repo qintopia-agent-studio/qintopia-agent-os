@@ -161,6 +161,10 @@ class LedgerWindow(unittest.TestCase):
     def setUp(self):
         import sqlite3
         from comfort_window import window
+        # A shared CI host may have unrelated, non-inspectable same-UID processes.
+        self.inventory = patch("comfort_window.processes", return_value=[])
+        self.processes = self.inventory.start()
+        self.addCleanup(self.inventory.stop)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name).resolve()
@@ -223,12 +227,18 @@ class LedgerWindow(unittest.TestCase):
     def test_existing_descriptor(self):
         from comfort_window import idle
         with self.path.open('r+b') as writer:
-            if sys.platform == 'linux':
-                with self.assertRaisesRegex(RuntimeError, 'open ledger'):
-                    idle(self.path)
+            if sys.platform == "linux":
+                self.processes.return_value = [Path("/proc/self")]
             else:
-                with patch('comfort_window.Path.glob', return_value=[self.home]):
-                    (self.home / 'fd').mkdir()
-                    (self.home / 'fd' / str(writer.fileno())).symlink_to(self.path)
-                    with self.assertRaisesRegex(RuntimeError, 'open ledger'):
-                        idle(self.path)
+                (self.home / "fd").mkdir()
+                (self.home / "fd" / str(writer.fileno())).symlink_to(self.path)
+                self.processes.return_value = [self.home]
+            with self.assertRaisesRegex(RuntimeError, "open ledger"):
+                idle(self.path)
+
+    def test_inaccessible_descriptor_inventory_keeps_hold(self):
+        self.processes.return_value = [self.home]
+        with patch.object(Path, "iterdir", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                self.run_window("hold")
+        self.assertEqual(0o400, self.path.stat().st_mode & 0o777)

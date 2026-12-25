@@ -40,3 +40,8 @@ v2 签名请求的 restart_targets 仅接受 qintopia-system-services。现有 R
 
 首次账本变更由负责人在[维护窗口](../../workflows/comfort-reminder/cron-runbook.md#按次加载与首次账本切换)
 停写。模拟验证覆盖旧进程、账本漂移、拒绝未确认发送、过期声明和兼容更新。首发仍待现场验证原任务状态、私有备份、同版本回执、脚本路径与双区业务结果。未授权改生产。撤销本次修正将重新阻断该类发布，已产生的尝试与回执必须保留。
+
+### 共享 Runner 验证
+
+[首次检查](https://github.com/qintopia-agent-studio/qintopia-agent-os/actions/runs/51716307468/job/159872189705)
+中，模拟账本测试扫描到同用户的受限进程，出现 PermissionError。测试改用隔离进程清单，Linux 核对自身真实描述符，另测拒绝访问后保持停写。现场仍须完整核查，无法读取时停止并由管理员排查。

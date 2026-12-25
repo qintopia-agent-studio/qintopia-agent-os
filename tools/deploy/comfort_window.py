@@ -16,11 +16,15 @@ def require(condition, reason):
         raise RuntimeError(reason)
 
 
+def processes():
+    return Path("/proc").glob("[0-9]*")
+
+
 def idle(path):
     # An existing writable descriptor survives chmod. Check the worker account
     # after the fence, before reading SQLite without its journal.
     identity = path.stat()
-    for process in Path('/proc').glob('[0-9]*'):
+    for process in processes():
         try:
             if process.stat().st_uid != os.getuid():
                 continue
