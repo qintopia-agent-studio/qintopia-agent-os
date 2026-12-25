@@ -324,3 +324,69 @@ try {
 } finally {
   fs.rmSync(scratch, { recursive: true, force: true });
 }
+
+import { dispatchChecks } from "./dispatch-release-checks.mjs";
+const repo = "org/project";
+const generated = {
+  state: "open",
+  base: { ref: "master", sha },
+  head: {
+    repo: { full_name: repo },
+    sha: "b".repeat(40),
+    ref: "release-please--branches--master--components--qintopia-agent-os",
+  },
+  body: "This PR was generated with [Release Please]",
+  user: { login: "github-actions[bot]" },
+};
+function simulate({
+  pr = generated,
+  file = ".release-please-manifest.json",
+  moved = false,
+  existing = false,
+  mode = "100644",
+} = {}) {
+  const sent = [];
+  let reads = 0;
+  dispatchChecks(
+    (route, body) => {
+      if (route === "pulls/807")
+        return moved && reads++
+          ? { ...pr, head: { ...pr.head, sha: "c".repeat(40) } }
+          : pr;
+      if (route.startsWith("git/trees/"))
+        return { tree: [{ path: file, mode, sha: route }] };
+      if (route.includes("/runs?"))
+        return { total_count: Number(existing && route.includes("ci.yml")) };
+      assert.deepEqual(body, {
+        ref: generated.head.ref,
+        inputs: { release_please_pr_number: "807" },
+      });
+      sent.push(route);
+    },
+    repo,
+    sha,
+    "807"
+  );
+  return sent;
+}
+assert.deepEqual(simulate(), [
+  "actions/workflows/ci.yml/dispatches",
+  "actions/workflows/pr-agent.yml/dispatches",
+]);
+assert.deepEqual(simulate({ existing: true }), [
+  "actions/workflows/pr-agent.yml/dispatches",
+]);
+for (const opts of [
+  { file: ".github" },
+  { mode: "120000" },
+  { moved: true },
+  ...[
+    { state: "closed" },
+    { body: "" },
+    { user: { login: "other" } },
+    { base: { ref: "master", sha: "old" } },
+    { head: { ...generated.head, repo: { full_name: "fork" } } },
+    { head: { ...generated.head, ref: "other" } },
+  ].map((p) => ({ pr: { ...generated, ...p } })),
+])
+  assert.throws(() => simulate(opts), /release/);

@@ -103,11 +103,10 @@ boundary.
 
 ### Release Please PR Validation
 
-GitHub does not recursively trigger PR workflows when a workflow using `GITHUB_TOKEN`
-creates or updates the Release Please PR. A release PR can therefore show no checks even
-though the repository CI contract is valid. No checks is not a passing state.
+用 GITHUB_TOKEN 创建或更新的 PR 可能停在 action_required（如 #807 两次运行均无作业）。负责人已批准复用现有两个检查入口。Release
+Please 在 master 生成 PR 后，由一个独立任务读取同仓机器人 PR，比较 master 和候选根目录树，仅允许更新日志和版本清单的普通文件变化。只在此任务授予 actions:write，不读取发布密钥。按工作流和提交跳过已有的派发，部分失败可重跑派发任务。检查失败请处理原因，缺失或取消时按下文补跑对应一项。分支派发与读取并非原子操作，保持发布分支写入受控，接收端再次核对实际提交。检查通过仍需负责人决定合并和发布。回退时撤销派发任务，恢复手动入口。
 
-Run CI manually on the release PR's exact head branch:
+Manual CI fallback on the release PR's exact head branch:
 
 ```bash
 gh workflow run ci.yml \
@@ -122,7 +121,7 @@ manifest/changelog validator and force the complete light, runtime, Rust quality
 disposable PostgreSQL tiers. Workflow-dispatch check suites are not listed automatically
 in the PR rollup, so the final aggregation job publishes fixed `check` and
 `Release Please validation` commit statuses on the verified head SHA after their
-corresponding jobs finish. The manual PR-Agent dispatch similarly publishes the existing
+corresponding jobs finish. The PR-Agent dispatch similarly publishes the existing
 `PR-Agent review assistant` status after its authenticated no-review job succeeds. These
 statuses repair the workflow-dispatch-to-PR visibility gap; they do not add checks or
 weaken the ruleset. They must pass and be visible on the PR before merge. This
