@@ -20,10 +20,34 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
+    outputs:
+      number:
+        ${{ steps.prepare.outputs.prs_created == 'true' &&
+        fromJSON(steps.prepare.outputs.pr).number || '' }}
     steps:
       - name: Release Please
+        id: prepare
         uses: googleapis/release-please-action@8b8fd2cc23b2e18957157a9d923d75aa0c6f6ad5
         with:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
           config-file: .release-please-config.json
           manifest-file: .release-please-manifest.json
+
+  validate-release-pr:
+    needs: release-please
+    if: github.ref == 'refs/heads/master' && needs.release-please.outputs.number != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Request checks on the generated release commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.release-please.outputs.number }}
+        run: node tools/ci/dispatch-release-checks.mjs

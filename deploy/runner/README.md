@@ -735,9 +735,9 @@ Paths below are repository-relative; Sidecar subsections use `runtime/sidecar/`.
   `RUNNER_DIR`. The root runner may be older than the release it is promoting, so using
   stale runner-local install or smoke logic can block self-bootstrap fixes before they
   reach production.
-- Release Please PR manual CI validation:
+- Release Please PR fallback CI validation:
   `gh workflow run ci.yml --ref <release-please-head-branch> -f release_please_pr_number=<pr-number>`
-- Release Please PR required PR-Agent check validation:
+- Release Please PR fallback PR-Agent check validation:
   `gh workflow run pr-agent.yml --ref <release-please-head-branch> -f release_please_pr_number=<pr-number>`
 - Staging runtime values metadata observation smoke:
   `QINTOPIA_STAGING_RUNTIME_VALUES_OBSERVATION_ENABLE=1 deploy/sidecar/scripts/staging-runtime-values-observation-smoke.sh`
@@ -785,12 +785,12 @@ Paths below are repository-relative; Sidecar subsections use `runtime/sidecar/`.
   intentionally deleted in the same release decision. The repository release manifest
   must track the latest published Release tag; deleted draft-only releases must not
   remain as the Release Please baseline.
-- A Release Please PR created or updated with `GITHUB_TOKEN` may have no automatic PR
-  checks because GitHub suppresses recursive workflow triggers. Before merging such a
-  PR, run the manual CI validation command on its exact head branch and require the
-  workflow `changes`, `check`, `Rust quality baseline`, and `PostgreSQL integration`
-  jobs plus the PR-attached `Release Please validation` commit status to pass. Run the
-  manual PR-Agent validation on that same exact head when the ruleset-required
+- Release Please requests CI and PR-Agent automatically on the generated branch. Native
+  bot PR events may still require approval. Use the manual commands above only for
+  missing dispatches on the exact head. Before merging require the workflow `changes`,
+  `check`, `Rust quality baseline`, and `PostgreSQL integration` jobs plus the
+  PR-attached `Release Please validation` commit status to pass. Run the manual PR-Agent
+  validation on that same exact head when the ruleset-required
   `PR-Agent review assistant` check was suppressed. Both dispatches must fail if the PR
   is not open, does not target `master`, is not bot-authored, or the checked-out SHA
   differs from the PR head. The authenticated PR-Agent dispatch must skip external AI
