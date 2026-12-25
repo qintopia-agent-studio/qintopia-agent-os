@@ -283,9 +283,94 @@ finally:
             with self.assertRaisesRegex(RuntimeError, "open ledger"):
                 idle(self.path)
 
-    def test_inaccessible_descriptor_inventory_keeps_hold(self):
-        self.processes.return_value = [self.home]
-        with patch.object(Path, "iterdir", side_effect=PermissionError):
-            with self.assertRaises(PermissionError):
-                self.run_window("hold")
+    def test_denial_before_confirmation_preserves_access(self):
+        for scan in range(4):
+            with self.subTest(scan=scan), patch('comfort_window.idle',
+                    side_effect=[None]*scan+[PermissionError()]):
+                with self.assertRaises(PermissionError):
+                    self.run_window('hold')
+                self.assertEqual(0o600, self.path.stat().st_mode & 0o777)
+
+    def test_denial_after_confirmation_keeps_hold(self):
+        def confirm(note):
+            self.switch(self.target)
+            self.processes.side_effect = PermissionError()
+            return 'resume ' + self.target
+        with self.assertRaises(PermissionError):
+            self.run_window('hold', confirm)
         self.assertEqual(0o400, self.path.stat().st_mode & 0o777)
+
+    def test_restricted_inventory(self):
+        original = self.path.stat()
+        self.processes.return_value = [Path('/proc/1234')]
+        with patch.object(Path, 'stat', return_value=original), \
+                patch.object(Path, 'iterdir', side_effect=PermissionError), \
+                patch('subprocess.check_output') as read:
+            # Exercise the actual fallback without invoking sudo on CI.
+            from comfort_window import idle
+            read.side_effect = ['2\n', f'{original.st_dev}:{original.st_ino}\n']
+            with self.assertRaisesRegex(RuntimeError, 'open ledger'):
+                idle(self.path)
+            self.assertEqual(read.call_args.args[0], ['/usr/bin/sudo', '-n', '--',
+                '/usr/bin/stat', '-Lc', '%d:%i', '--', '/proc/1234/fd/2'])
+            read.side_effect = ['2\n', '0:0\n']
+            idle(self.path)
+            read.side_effect = ['2\n', '']
+            with self.assertRaisesRegex(RuntimeError, 'incomplete'):
+                idle(self.path)
+            read.side_effect = subprocess.CalledProcessError(1, 'sudo')
+            with self.assertRaises(subprocess.CalledProcessError):
+                idle(self.path)
+
+    def test_preflight_is_read_only(self):
+        before = self.path.stat()
+        self.assertIn('no hold', self.run_window('preflight'))
+        self.assertEqual(before, self.path.stat())
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+
+class Bootstrap(unittest.TestCase):
+    def test_bundle_identity_and_contents(self):
+        import hashlib
+        import io
+        import tarfile
+        import zipfile
+        from prepare_comfort_window import BUNDLE, ENTRY, REPO, prepare
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / 'window.pyz'
+            source = Path(__file__).with_name('comfort_window.py').read_bytes()
+            sha = 'c'*40
+            def build(payload):
+                name = BUNDLE + '.tar.gz'
+                member = 'payload/' + ENTRY
+                with tarfile.open(root/name, 'w:gz') as tar:
+                    item = tarfile.TarInfo(member)
+                    item.size = len(payload)
+                    tar.addfile(item, io.BytesIO(payload))
+                archive = (root/name).read_bytes()
+                files = [dict(path=path, size_bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+                         for path, data in ((name, archive), (member, payload))]
+                (root/'artifact-manifest.json').write_text(json.dumps(dict(schema_version=1,
+                    artifact_name=BUNDLE, commit_sha=sha, repository=REPO, run_id='17', files=files)))
+                (root/'SHA256SUMS').write_text(files[0]['sha256']+'  '+name+'\n')
+            build(source)
+            for ref, run in [('a'*40, '17'), (sha, '18')]:
+                with self.assertRaises(ValueError):
+                    prepare(root, ref, run, target)
+            with patch('subprocess.check_output', return_value=source):
+                (root/'SHA256SUMS').write_text('wrong')
+                with self.assertRaisesRegex(ValueError, 'checksum'):
+                    prepare(root, sha, '17', target)
+                build(b'#'+source[1:])
+                with self.assertRaisesRegex(ValueError, 'approved commit'):
+                    prepare(root, sha, '17', target)
+                self.assertFalse(target.exists())
+                build(source)
+                self.assertEqual(prepare(root, sha, '17', target),
+                                 hashlib.sha256(target.read_bytes()).hexdigest())
+                with zipfile.ZipFile(target) as app:
+                    self.assertEqual(app.namelist(), ['__main__.py'])
+                    self.assertEqual(app.read('__main__.py'), source)
+                with self.assertRaises(FileExistsError):
+                    prepare(root, sha, '17', target)

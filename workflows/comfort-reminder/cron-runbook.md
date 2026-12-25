@@ -141,12 +141,35 @@ systemctl --user stop qintopia-erhua-comfort-delivery.service
 
 不兼容的账本变更必须同时更新重启规则中的 comfort_ledger_version 并重新评审恢复步骤。旧版没有此标识，首次双区切换须单独批准。保持发布预演，先看相同提交的成功预演回执。
 
+### 首次取得维护工具
+
+预演退出时 Runner 清理临时目录。不要依赖该目录，不替换 current 下的文件。在可信本地仓库中核对发布标签、审批提交 TARGET_SHA 和成功的 Deploy
+Production 发布预演 RUN_ID。确认成功回执对应同一版本，制品仍在 14 天保留期内。仅在另行授权后执行。
+
+```bash
+umask 077
+work=$(mktemp -d)
+gh run download "$RUN_ID" -R qintopia-agent-studio/qintopia-agent-os \
+  -n qintopia-agent-os-release-build -D "$work/build"
+python3 -I -B tools/deploy/prepare_comfort_window.py \
+  "$work/build/deploy-bundles/qintopia-agent-os-deploy-bundle" \
+  "$TARGET_SHA" "$RUN_ID" "$work/window.pyz"
+```
+
+脚本核验仓库、提交、运行编号、清单和归档摘要，只打包与获批 Git 对象一致的入口。仅将生成的只读工具包通过获批通道传入账本所有者新建的 0700 私有目录，禁止覆盖已有文件。在该目录执行
+`sha256sum window.pyz`，与本地打印的摘要逐字核对。制品过期、身份或摘要不符立即停止。先执行
+`python3 -I -B window.pyz preflight BASE_SHA TARGET_SHA`，仅检查当前基线、账本及描述符访问。
+
+普通账号无法读取时仅通过非交互 sudo 调用固定的 ls 和 stat 读取进程文件编号及设备信息。若授权不足，停止并联系管理员。不要用 root 执行整个工具或放宽系统权限。
+
+### 执行切换
+
 1. 记录 current、previous、Gateway
    PID、Cron 与用户 timer 原状态，通知管理员暂停私聊写入和邀约。仅暂停原启用的试判任务和投递 timer，等待服务与子进程自然结束，不杀进程。
-2. 账本所有者在已审核的不可变候选目录运行
-   `python3 -B tools/deploy/comfort_window.py hold BASE_SHA TARGET_SHA`。
+2. 账本所有者在已核验的私有目录运行
+   `python3 -I -B window.pyz hold BASE_SHA TARGET_SHA`。
 
-   保持此终端在线。工具收紧账本为只读，持续持有 SQLite 排他事务，核对描述符、日志和未确认尝试，生成独立私有备份。仅支持本地 SQLite
+   保持此终端在线。工具先核对描述符和日志，在 SQLite 排他事务内生成私有备份，复查访问权限后再收紧账本为只读。若有未确认尝试，保持停写并人工对账。仅支持本地 SQLite
    DELETE 日志模式。窗口内私聊设置和手动邀约可能失败。
 
 3. 在另一终端核对锁进程仍在等待。由负责人在 master 手动 Deploy 填同一提交、完整三项范围、系统服务、自动回退和正式模式。
@@ -162,7 +185,7 @@ systemctl --user stop qintopia-erhua-comfort-delivery.service
 - 未恢复写入就自动回退时，保留原窗口。核实旧版服务与各区回执，另行批准后在原终端输入
   `rollback BASE_SHA`。工具要求账本仍与本窗口的备份一致。
 - 已恢复写入后需要回退时，重新执行第 1 步，在仍指向新版时运行
-  `python3 -B tools/deploy/comfort_window.py hold-rollback BASE_SHA TARGET_SHA`，两个参数仍按旧版、新版顺序。保持窗口，单独保存并核对最新备份摘要。
+  `python3 -I -B window.pyz hold-rollback BASE_SHA TARGET_SHA`，两个参数仍按旧版、新版顺序。保持窗口，单独保存并核对最新备份摘要。
 
   使用既有回退流程切回旧版，逐区人工核对防重时段、绑定、共享回执和在途状态，经批准后输入
   `rollback BASE_SHA`。只解锁与这份新备份完全相同的现场账本，不导入历史备份，不自动补发。
