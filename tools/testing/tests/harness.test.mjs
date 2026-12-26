@@ -197,7 +197,7 @@ case "$1" in
         printf '%s\\n' "$BIND" ;;
   exec) [ "$2" = "$EXPECTED_ID" ] || exit 94
         echo query >> "$TRACE"
-        echo 1 ;;
+        echo "9:5" ;;
   *) exit 95 ;;
 esac
 `,
@@ -310,6 +310,35 @@ test("database metadata that cannot be cloned requires migration, unknown metada
       assert.equal(database.remigrate, true);
     }
   }
+});
+
+test("a change in shared catalog versions prevents cloning a migrated database", async () => {
+  const makeDatabase = (versions) => ({
+    runId: "owner",
+    initialVersions: "9:5\n12:5",
+    composeEnv: safeEnvironment(),
+    psql: [
+      process.execPath,
+      "-e",
+      `
+       const sql=process.argv.at(-1);
+       if (sql === "SELECT run_id FROM public.harness_run") process.stdout.write("owner");
+       else if (sql.includes("pg_catalog.pg_authid")) process.stdout.write(${JSON.stringify(versions)});
+       else if (sql.startsWith("SELECT")) process.stdout.write("t");
+       else if (!sql.startsWith("CREATE DATABASE qintopia_seed") || ${JSON.stringify(versions)} !== "9:5\\n12:5") process.exit(91);
+      `,
+      "--",
+    ],
+  });
+  for (const changed of ["9:5\n12:6", "9:5", "9:5\n12:5\n12:5"]) {
+    const db = makeDatabase(changed);
+    await prepareTemplate(db);
+    assert.equal(db.remigrate, true);
+  }
+  const unchanged = makeDatabase("9:5\n12:5");
+  await prepareTemplate(unchanged);
+  assert.equal(unchanged.remigrate, false);
+  await assert.rejects(prepareTemplate(makeDatabase("")), /shared database metadata/);
 });
 
 test("template reset checks both the old and the new ownership marker", async () => {

@@ -568,6 +568,34 @@ async function databaseContainer({ base, composeEnv, runId }) {
   return id;
 }
 
+// A template copies one database. Detect instance-wide changes, including
+// grants and ALTER ROLE, without fetching any account or configuration data.
+// Compare all row versions (including duplicates) only within this fresh PG16
+// instance, immediately before and after its first migration.
+const sharedVersionsQuery =
+  [
+    "pg_auth_members",
+    "pg_authid",
+    "pg_database",
+    "pg_db_role_setting",
+    "pg_parameter_acl",
+    "pg_replication_origin",
+    "pg_shdepend",
+    "pg_shdescription",
+    "pg_shseclabel",
+    "pg_subscription",
+    "pg_tablespace",
+  ]
+    .map((name) => `SELECT tableoid::text || ':' || xmin::text FROM pg_catalog.${name}`)
+    .join(" UNION ALL ") + " ORDER BY 1";
+
+async function sharedVersions(database) {
+  const rows = await databaseSql(database, "qintopia_test", sharedVersionsQuery);
+  if (!/^\d+:\d+(?:\n\d+:\d+)*$/.test(rows))
+    throw new HarnessError("Could not verify shared database metadata");
+  return rows;
+}
+
 export async function startDatabase(database) {
   const { base, composeEnv, runId, runDir } = database;
   const up = await runProcess([...base, "up", "--detach", "--wait", "postgres"], {
@@ -607,8 +635,7 @@ export async function startDatabase(database) {
   };
   writeJson(path.join(runDir, "context.json"), context);
   Object.assign(database, { databaseUrl, port, context });
-  if ((await databaseSql(database, "qintopia_test", "SELECT 1")) !== "1")
-    throw new HarnessError("Disposable business database is not ready");
+  database.initialVersions = await sharedVersions(database);
   return database;
 }
 
@@ -683,7 +710,8 @@ export async function prepareTemplate(database) {
   );
   if (copyable !== "t" && copyable !== "f")
     throw new HarnessError("Could not verify database template compatibility");
-  database.remigrate = copyable === "f";
+  database.remigrate =
+    copyable === "f" || database.initialVersions !== (await sharedVersions(database));
   if (database.remigrate) return;
   await databaseSql(
     database,
