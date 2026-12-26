@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import logging
 import os
 import re
 import time
@@ -45,7 +46,8 @@ def observe_wecom(event, **_):
     observed = int(event.timestamp.timestamp())
     if (not all(isinstance(x, str) and x for x in (sender, chat, mid, text)) or sender != source.user_id
             or chat != source.chat_id or mid != event.message_id or kind != ("direct" if source.chat_type == "dm" else source.chat_type)
-            or text.strip() != event.text.strip() or not any(access.manual_request(text, r) for r in ("operations", "requested_media"))):
+            or text.strip() != event.text.strip() or not 0 < len(text) <= 1000
+            or ("卡" not in text and "照片" not in text)):
         return
     key = (source.profile or None, kind, chat, sender, mid)
     with _inbound_lock:
@@ -125,6 +127,10 @@ def handle(arguments, **_):
 
 
 def register(ctx):
+    binding = os.environ.get("QINTOPIA_WELCOME_GATEWAY_CONFIG")
+    if binding:
+        gateway = GatewayDelivery(access.unique_json(access.private_file(binding)))
+        ctx.register_platform_handler("wecom", gateway.attach)
     if not enabled():
         return
     if hasattr(ctx, "register_hook"):
@@ -133,7 +139,7 @@ def register(ctx):
     description = "从受权的入住申请制作欢迎卡并保存到申请附件。"
     fields = {"application_ref": {"type": "string", "description": "固定入住申请表中的记录 ID"}}
     if not card_only:
-        description += "默认只制卡，要求按条件发送时填写获准业务目标。"
+        description += "默认只制卡，要求按条件发送时填写获准业务目标。四老师当次企微明确点名制卡时可用 name:花名 或 name:姓名，按原话提取，不推断。"
         fields.update(mode={"type": "string", "enum": ["card_only", "send_if_allowed"], "default": "card_only"},
                       target={"type": "string", "description": "发送时使用已登记的业务目标"})
     ctx.register_tool(
@@ -144,3 +150,84 @@ def register(ctx):
             "properties": fields,
         }},
     )
+
+
+class GatewayDelivery:
+    """Single destination, existing WeCom subscription, one attempt per connection."""
+
+    def __init__(self, config):
+        self.path = Path(config["socket"])
+        self.uid = config["service_uid"]
+        self.chat = config["conversation_ref"]
+        self.server = None
+        self.adapter = None
+        if (not self.path.is_absolute() or not access.identifier(self.chat)
+                or type(self.uid) is not int or self.uid == os.geteuid()):
+            raise ValueError("invalid_gateway_binding")
+
+    def attach(self, native, adapter):
+        import asyncio
+        if self.server is None or self.server.done():
+            parent = self.path.parent.stat()
+            if parent.st_uid != os.geteuid() or parent.st_mode & 0o027:
+                raise PermissionError("unsafe_gateway_directory")
+            self.server = asyncio.create_task(self.listen())
+            self.server.add_done_callback(self.listener_stopped)
+        self.adapter = adapter
+
+    @staticmethod
+    def listener_stopped(task):
+        if not task.cancelled() and task.exception():
+            logging.error("四老师欢迎卡投递入口启动失败，请检查本地连接配置。")
+
+    async def listen(self):
+        import asyncio
+        import socket
+        # Bind explicitly. asyncio's path= can unlink another live listener.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(self.path))
+            os.chmod(self.path, 0o660)
+            identity = self.path.lstat()
+            try:
+                async with await asyncio.start_unix_server(self.receive, sock=listener) as server:
+                    await server.serve_forever()
+            finally:
+                if self.path.exists() and os.path.samestat(identity, self.path.lstat()):
+                    self.path.unlink()
+
+    async def receive(self, reader, writer):
+        import asyncio
+        try:
+            if access.peer_uid(writer.get_extra_info("socket")) != self.uid:
+                return
+            receipt = await asyncio.wait_for(self.dispatch(reader), 90)
+            writer.write(json.dumps({"receipt": receipt}).encode() + b"\n")
+            await writer.drain()
+        except Exception:
+            logging.warning("四老师企微投递未确认，请核对连接、订阅及群回执。")
+            return
+        finally:
+            writer.close()
+
+    async def dispatch(self, reader):
+        header = access.unique_json(await reader.readline())
+        size = header["size"]
+        part = header["part"]
+        if (header["chat"] != self.chat or type(size) is not int or part not in ("text", "image", "photo")
+                or not 0 < size <= (32768 if part == "text" else 10 * 1024 * 1024)):
+            raise ValueError("invalid_delivery")
+        data = await reader.readexactly(size)
+        adapter = self.adapter
+        if not adapter or not adapter.is_connected:
+            raise ValueError("gateway_unavailable")
+        if part == "text":
+            # A cached passive reply id may belong to a different operator turn.
+            reply = await adapter._send_proactive_markdown(self.chat, data.decode())
+        else:
+            media = await adapter._upload_media_bytes(data, "image", "welcome.png" if part == "image" else "photo.jpg")
+            reply = await adapter._send_media_message(self.chat, "image", media["media_id"])
+        if reply.get("errcode") == 846609:
+            logging.error("四老师企微订阅失效，请检查重复连接。")
+        if reply.get("errcode") != 0 or not access.identifier(adapter._payload_req_id(reply)):
+            raise ValueError("unconfirmed")
+        return adapter._payload_req_id(reply)

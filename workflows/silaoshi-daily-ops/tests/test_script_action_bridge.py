@@ -296,6 +296,30 @@ class ScriptActionBridgeTest(unittest.TestCase):
                     self.assertEqual(self.conn.execute("SELECT requested_version,completed_version FROM application_wakes").fetchone(), (2, 2))
                     self.assertEqual(self.conn.execute("SELECT status,attempts FROM jobs").fetchone(), ("queued", 0))
 
+    def test_cutover_config_cannot_fall_back_to_old_command(self):
+        path = Path(self.tmp.name) / "bridge.json"
+        with self.application_mode():
+            self.cfg["action"] = {"name": "silaoshi-base-notify"}
+            path.write_text(json.dumps(self.cfg))
+            self.assertEqual(self.bridge.load_config(path), self.cfg)
+        del self.cfg["application_intake"]
+        path.write_text(json.dumps(self.cfg))
+        with self.assertRaises(self.bridge.BridgeError):
+            self.bridge.load_config(path)
+
+    def test_internal_application_without_stay_and_attachment_echo(self):
+        wake = {"status":"accepted", "welcome":{"status":"awaiting_reliable_stay_link"}}
+        response = {"ok":True, "result":{"card_status":"stored","delivery_status":"sent"}}
+        with self.application_mode(), patch.dict(os.environ, {"QINTOPIA_WELCOME_WORKFLOW_CONFIG":"/etc/qintopia/test.json",
+                "QINTOPIA_INTERNAL_CARD_ENABLE":"1"}), patch.object(self.bridge,"application_readback",return_value=wake) as read, \
+                patch.object(self.bridge,"submit_shared_welcome",return_value=response) as send:
+            for now in (1000, 1001):
+                self.bridge.enqueue(self.conn,self.envelope(),cfg=self.cfg,now=now)
+                self.assertTrue(self.bridge.run_one(self.conn,self.cfg,now=now))
+            self.assertEqual(read.call_count,2)
+            send.assert_called_once()
+            self.assertEqual(self.conn.execute("SELECT completed_version FROM application_wakes").fetchone(),(2,))
+
     def test_shared_card_has_one_sender_and_rechecks_pending_approval(self):
         wake = {"status": "accepted", "welcome": {"status": "awaiting_operations_confirmation"}}
         def response(delivery):

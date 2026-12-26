@@ -16,6 +16,7 @@ use sqlx::{
 use std::io::{self, Read as _};
 use uuid::Uuid;
 
+mod internal;
 mod manual;
 
 #[derive(Deserialize)]
@@ -49,6 +50,8 @@ struct Request {
     evidence_hash: Option<String>,
     content_hash: Option<String>,
     delivery_work: Option<Uuid>,
+    #[serde(default)]
+    internal_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -201,6 +204,26 @@ async fn authorized_application(
     })
 }
 
+async fn known_attachments(
+    tx: &mut Transaction<'_, Postgres>,
+    scope: &Scope,
+    application: Uuid,
+    resource: &str,
+) -> Result<Vec<String>> {
+    sqlx::query_scalar("SELECT DISTINCT right(u.storage_ref,64)
+            FROM qintopia_agent_os.welcome_artifact_bindings prior
+            JOIN qintopia_agent_os.artifacts ar ON ar.id=prior.artifact_id AND ar.artifact_type='welcome_card'
+            JOIN qintopia_agent_os.welcome_upload_intents u ON u.artifact_id=ar.id AND u.status='registered' AND u.content_hash=ar.content_hash AND u.storage_ref=ar.artifact_uri
+            WHERE prior.application_id=$1 AND ar.metadata->>'shared_archive_resource'=$2
+              AND right(u.storage_ref,64) ~ '^[a-f0-9]{64}$'
+              AND u.storage_ref=concat('feishu-base://resident-welcome/',prior.application_id,'/',ar.id,'/',right(u.storage_ref,64))
+            UNION SELECT metadata->'internal_card'->>'token_hash' FROM qintopia_agent_os.work_items
+            WHERE work_item_type='welcome_card' AND status='completed' AND metadata->'internal_card' @> $3")
+            .bind(application).bind(resource)
+            .bind(json!({"binding":scope.binding,"application":application,"resource":resource,"status":"registered"}))
+            .fetch_all(&mut **tx).await.map_err(Into::into)
+}
+
 async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
     ensure!(
         req.record.starts_with("rec")
@@ -254,6 +277,14 @@ async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
         // The caller lost authorization before calling the provider. Only the same
         // host attempt can release its own untouched intent, even after revocation.
         let attempt = req.attempt.ok_or_else(|| anyhow!("invalid_request"))?;
+        if req.internal_only {
+            internal::check(req)?;
+            let cleared=sqlx::query("UPDATE qintopia_agent_os.work_items SET metadata=jsonb_set(metadata,'{internal_card,status}',to_jsonb('prepared'::text)) WHERE id=$1 AND metadata->'internal_card' @> $2")
+                .bind(req.work).bind(json!({"binding":scope.binding,"attempt":attempt,"profile":req.profile,"status":"uploading"})).execute(&mut *tx).await?;
+            ensure!(cleared.rows_affected() == 1, "artifact_conflict");
+            tx.commit().await?;
+            return Ok(json!({"released":true}));
+        }
         let claim = json!({"attempt":attempt,"profile":req.profile,"tenant":scope.tenant,"binding":scope.binding});
         let cleared = sqlx::query("UPDATE qintopia_agent_os.work_items SET metadata=metadata-'shared_upload_claim' WHERE id=$1 AND metadata->'shared_upload_claim'=$2")
             .bind(req.work).bind(claim).execute(&mut *tx).await?;
@@ -278,6 +309,11 @@ async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
         authorized_application(&mut tx, scope, req, true).await?,
         "permission_denied"
     );
+    if req.internal_only {
+        let output = internal::archive(&mut tx, scope, req).await?;
+        tx.commit().await?;
+        return Ok(output);
+    }
     let rows=sqlx::query("SELECT c.id AS case_id,c.version,a.id AS application_id,a.revision,a.consent_version,s.execution_epoch,c.source_instance,c.property_id,b.scope_id
         FROM qintopia_agent_os.business_property_bindings b
         JOIN qintopia_agent_os.collaboration_scopes sc ON sc.tenant_key=b.tenant_key AND sc.id=b.scope_id AND sc.status='active'
@@ -339,14 +375,7 @@ async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
     // An older accepted revision in this exact cell may coexist with a new card.
     // Its token hash only identifies known content; it grants no access or send.
     let known: Vec<String> = if req.operation == "open" && item.is_none() {
-        sqlx::query_scalar("SELECT DISTINCT right(u.storage_ref,64)
-            FROM qintopia_agent_os.welcome_artifact_bindings prior
-            JOIN qintopia_agent_os.artifacts ar ON ar.id=prior.artifact_id AND ar.artifact_type='welcome_card'
-            JOIN qintopia_agent_os.welcome_upload_intents u ON u.artifact_id=ar.id AND u.status='registered' AND u.content_hash=ar.content_hash AND u.storage_ref=ar.artifact_uri
-            WHERE prior.application_id=$1 AND ar.metadata->>'shared_archive_resource'=$2
-              AND right(u.storage_ref,64) ~ '^[a-f0-9]{64}$'
-              AND u.storage_ref=concat('feishu-base://resident-welcome/',prior.application_id,'/',ar.id,'/',right(u.storage_ref,64))")
-            .bind(basis.get::<Uuid,_>("application_id")).bind(&req.resource).fetch_all(&mut *tx).await?
+        known_attachments(&mut tx, scope, basis.get("application_id"), &req.resource).await?
     } else {
         Vec::new()
     };

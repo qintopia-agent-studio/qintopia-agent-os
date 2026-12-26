@@ -329,6 +329,59 @@ class ProfileAccessTests(unittest.TestCase):
         return {"source": "application_intake", "runner": "runner", "identity": "intake",
                 "socket": str(self.socket), "server_uid": os.geteuid(), "credential_file": self.credentials["intake"]}
 
+    def test_automatic_internal_cutover_notice_only_and_reuse(self):
+        config = self.intake_config("assigned_work", "silaoshi")
+        config.update(mode="send_if_allowed", target="internal-auto")
+        self.grants["intake"]["delivery"] = "conditional"
+        self.grants["intake"]["operators"][0].update(automatic=True, send_targets=["internal-auto"])
+        self.write_grants()
+        self.provider.internal_routes = {"internal-auto": 1800000000000}
+        self.provider.manual_route = lambda target: "automatic"
+        self.provider.created_after = Mock(return_value=False)
+        event = "intake:" + "1"*64
+        with patch.dict(os.environ, {"QINTOPIA_INTERNAL_CARD_ENABLE":"0"}):
+            self.assertEqual(submit(config, self.ref, event)["error"], "not_authorized")
+        active = patch.dict(os.environ, {"QINTOPIA_INTERNAL_CARD_ENABLE":"1"})
+        active.start()
+        self.addCleanup(active.stop)
+        self.assertEqual(submit(config, self.ref, event)["error"], "before_cutover")
+        self.assertFalse(self.provider.sends)
+        self.provider.created_after.return_value = True
+        self.assertEqual(submit(config, self.ref, "wrong")["error"], "not_authorized")
+        for _ in range(2):
+            self.assertEqual(submit(config, self.ref, event)["result"]["delivery_status"], "sent")
+        self.assertEqual(self.provider.sent_items, ["模拟申请通知", PNG, "模拟原欢迎语"])
+        self.assertEqual(self.provider.uploads, 1)
+        self.ledger.deliveries.clear()
+        self.provider.consent = False
+        self.assertEqual(submit(config, self.ref, event)["result"], {"delivery_status":"sent","card_status":"not_requested"})
+        self.assertEqual(self.provider.sent_items[3:], ["模拟申请通知"])
+        self.assertEqual(self.provider.uploads, 1)
+
+    def test_native_group_named_request_is_bound_to_actual_subject(self):
+        send = self.manual_operators("requested_media")
+        group = {"CHAT_TYPE":"group", "CHAT_ID":"approved-group"}
+        send["application_ref"] = "name:模拟小林"
+        self.provider.internal_routes = {self.target: None}
+        self.provider.resolve_subject = Mock(return_value=self.ref)
+        self.provider.matches_subject = lambda name, ref: name == "模拟小林" and ref == self.ref
+        source = types.SimpleNamespace(platform="wecom", chat_type="group", chat_id="approved-group",
+                                       user_id="operator", is_bot=False, profile="silaoshi")
+        def request(text):
+            body = {"msgtype":"text", "chattype":"group", "from":{"userid":"operator"},
+                    "text":{"content":"@德艺双馨四老师 " + text}, "msgid":"incoming-message","chatid":"approved-group"}
+            self.plugin.observe_wecom(types.SimpleNamespace(source=source, text=text, raw_message={"body":body},
+                message_id="incoming-message", timestamp=datetime.now(timezone.utc), internal=False, allow_gateway_control=True))
+            return self.call("silaoshi", data=send, turn=group)
+        self.assertFalse(request("帮我做一下啊 模拟小王的小卡片")["ok"])
+        self.provider.resolve_subject.assert_not_called()
+        self.assertFalse(request("先不要做模拟小林的小卡片")["ok"])
+        self.provider.resolve_subject.return_value = None
+        self.assertEqual(request("帮我做一下啊 模拟小林的小卡片")["error"], "unique_application_required")
+        self.provider.resolve_subject.return_value = self.ref
+        self.assertEqual(request("帮我做一下啊 模拟小林的小卡片")["result"]["delivery_status"], "sent")
+        self.assertEqual(self.provider.sent_items, [PNG])
+
     def test_delegated_intake_keeps_its_identity_and_uses_the_current_assignment(self):
         config = self.intake_config("assigned_work", "silaoshi")
         self.ledger.step = Mock(wraps=self.ledger.step)

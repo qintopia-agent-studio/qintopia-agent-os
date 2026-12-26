@@ -78,7 +78,8 @@ def arguments(value):
         raise ValueError("invalid_arguments")
     ref = value.get("application_ref")
     mode = value.get("mode", "card_only")
-    if not isinstance(ref, str) or not APPLICATION.fullmatch(ref) or mode not in ("card_only", "send_if_allowed"):
+    named = isinstance(ref, str) and ref.startswith("name:") and identifier(ref[5:]) and len(ref) <= 85
+    if not isinstance(ref, str) or not (APPLICATION.fullmatch(ref) or named) or mode not in ("card_only", "send_if_allowed"):
         raise ValueError("invalid_arguments")
     target = value.get("target")
     if (mode == "card_only" and "target" in value) or (
@@ -147,7 +148,20 @@ class ProfileGrant:
         self.manual_delivery = None
         self.manual_target = None
 
+    def resolve_name(self, subject, target, provider):
+        # No directory searches on behalf of a model without a bound native request.
+        origin = self.context.get("native_message", {})
+        text = origin.get("text", "")
+        if (self.profile != "silaoshi" or not subject.strip() or text.count(subject) != 1
+                or self.context["platform"] != "wecom"):
+            raise PermissionError
+        self._check(None, target, lookup=True)
+        return provider.resolve_subject(subject)
+
     def __call__(self, application_ref, target=None):
+        return self._check(application_ref, target)
+
+    def _check(self, application_ref, target, lookup=False):
         try:
             config = unique_json(private_file(self.path))
             bindings = config["profiles"]
@@ -175,19 +189,29 @@ class ProfileGrant:
                 refs, targets = rule["applications"], rule["send_targets"]
                 if not isinstance(refs, list) or not isinstance(targets, list):
                     raise ValueError
-                if application_ref not in refs and (scope != "assigned_work" or "*" not in refs):
+                if not lookup and application_ref not in refs and (scope != "assigned_work" or "*" not in refs):
                     continue
                 if target is not None and (delivery != "conditional" or target not in targets):
                     continue
                 manual = rule.get("manual_delivery")
-                if manual is not None and (manual not in ("operations", "requested_media")
+                if rule.get("automatic") is True:
+                    if (manual or scope != "assigned_work" or owner != "silaoshi" or self.profile != "intake"
+                            or self.context["platform"] != "workflow" or len(targets) != 1
+                            or not re.fullmatch(r"intake:[a-f0-9]{64}", self.context["message_id"])):
+                        raise PermissionError
+                    manual = "automatic"
+                if manual not in (None, "automatic") and (manual not in ("operations", "requested_media")
                         or len(targets) != 1 or not identifier(targets[0]) or len(targets[0]) > 80
                         or self.context["platform"] not in ("wecom", "qiwe")
                         or (manual == "requested_media" and self.context["chat_type"] != "group")):
                     raise PermissionError("invalid_manual_rule")
                 manual_target = targets[0] if manual else None
+                if lookup:
+                    if manual not in ("operations", "requested_media") or not refs or (not target and manual != "operations"):
+                        raise PermissionError
+                    return
                 if scope == "assigned_work":
-                    assigned = (self.assignment(owner, application_ref, notice=True) if manual == "operations"
+                    assigned = (self.assignment(owner, application_ref, notice=True) if manual in ("operations", "automatic")
                                 else self.assignment(owner, application_ref))
                     if assigned is not True:
                         raise PermissionError("application_not_assigned")

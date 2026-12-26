@@ -37,6 +37,13 @@ class AdapterTests(unittest.TestCase):
         self.downloads = {"tokenCard": PNG, "tokenOther": b"x" * len(PNG)}
         self.calls = []
 
+    def test_explicit_hermes_context_and_bot_identity(self):
+        self.store.hermes_home = str(self.directory)
+        with patch("adapters.subprocess.run", return_value=subprocess.CompletedProcess([], 0, b'{"ok":true}')) as run:
+            self.store._lark(["api", "GET", "/example"])
+        self.assertEqual(run.call_args.kwargs["env"]["HERMES_HOME"], str(self.directory))
+        self.assertEqual(run.call_args.args[0][-4:], ["--as", "bot", "--format", "json"])
+
     def invoke(self, args, cwd=None):
         self.calls.append(list(args))
         if args[:3] == ["api", "POST", "/open-apis/drive/v1/medias/upload_all"]:

@@ -49,6 +49,9 @@ def load_config(path: Path) -> dict[str, Any]:
     action = cfg["action"]
     if not isinstance(action, dict) or action.get("name") != "silaoshi-base-notify":
         raise BridgeError("only the silaoshi-base-notify action is supported")
+    if application_config(cfg) is not None and set(action) == {"name"}:
+        # A cut-over installation has no legacy executable to fall back to.
+        return cfg
     command = action.get("command")
     if not isinstance(command, list) or not command or not all(isinstance(x, str) and x for x in command):
         raise BridgeError("action command must be a non-empty string list")
@@ -66,6 +69,8 @@ def load_config(path: Path) -> dict[str, Any]:
 
 def application_config(cfg: dict[str, Any]) -> dict[str, Any] | None:
     intake = cfg.get("application_intake")
+    if os.environ.get("QINTOPIA_INTERNAL_CARD_ENABLE") == "1" and not os.environ.get("QINTOPIA_WELCOME_WORKFLOW_CONFIG"):
+        raise BridgeError("internal delivery requires the shared workflow")
     if intake is None:
         if os.environ.get("QINTOPIA_WELCOME_WORKFLOW_CONFIG"):
             raise BridgeError("shared welcome requires application intake")
@@ -424,21 +429,32 @@ def welcome_wake_result(resource, record, version, projection, welcome):
     config = os.environ.get("QINTOPIA_WELCOME_WORKFLOW_CONFIG")
     if not config:
         return False, None
-    if isinstance(projection, dict) and projection.get("status") == "not_eligible":
+    internal = os.environ.get("QINTOPIA_INTERNAL_CARD_ENABLE") == "1"
+    if not internal and isinstance(projection, dict) and projection.get("status") == "not_eligible":
         return False, "welcome_not_eligible"
     status = welcome.get("status") if isinstance(welcome, dict) else None
     if status == "source_withdrawn":
         return False, "welcome_source_withdrawn"
-    if status != "awaiting_operations_confirmation":
+    if internal:
+        if status not in ("awaiting_operations_confirmation", "awaiting_reliable_stay_link",
+                          "awaiting_operations_configuration"):
+            return True, "welcome_case_pending"
+    elif status != "awaiting_operations_confirmation":
         return True, "welcome_case_pending"
     receipt = submit_shared_welcome(config, resource, record, version)
     if not receipt.get("ok"):
+        if receipt.get("error") == "before_cutover":
+            return False, "welcome_before_cutover"
         if receipt.get("error") in ("not_authorized", "permission_denied", "consent_required"):
             return False, "welcome_not_authorized"
         if receipt.get("error") in ("attachment_needs_review", "artifact_conflict"):
             return False, "welcome_archive_review"
         return True, "welcome_followup_pending"
     result = receipt.get("result")
+    if internal and isinstance(result, dict) and result.get("card_status") == "not_requested":
+        if result.get("delivery_status") == "sent":
+            return False, "welcome_notice_only"
+        return False, "welcome_delivery_review"
     if not isinstance(result, dict) or result.get("card_status") != "stored":
         raise BridgeError("shared welcome card unconfirmed")
     delivery = result.get("delivery_status")
@@ -456,12 +472,12 @@ def welcome_wake_result(resource, record, version, projection, welcome):
 
 
 def run_application_one(conn: sqlite3.Connection, intake: dict[str, Any], current: int) -> bool:
-    row = conn.execute("""SELECT record_ref,requested_version,attempts FROM application_wakes
+    row = conn.execute("""SELECT record_ref,requested_version,attempts,completed_version FROM application_wakes
         WHERE resource_alias=? AND requested_version>completed_version AND next_attempt_at<=?
         ORDER BY next_attempt_at,record_ref LIMIT 1""", (intake["resource_alias"], current)).fetchone()
     if row is None:
         return False
-    record, version, attempts = row
+    record, version, attempts, completed = row
     # Persist a retry delay before crossing the readback/broker boundary. Unknown
     # completion is safe to re-read; shared-service content/version dedupe is authoritative.
     conn.execute("""UPDATE application_wakes SET attempts=attempts+1,next_attempt_at=?
@@ -480,7 +496,13 @@ def run_application_one(conn: sqlite3.Connection, intake: dict[str, Any], curren
                 WHERE resource_alias=? AND record_ref=?""", (intake["resource_alias"], record))
             conn.commit()
             return True
-        pending, disposition = welcome_wake_result(intake["resource_alias"], record, version, projection, welcome)
+        if os.environ.get("QINTOPIA_INTERNAL_CARD_ENABLE") == "1" and completed:
+            # Continue authoritative readback for edits, but never regenerate an automatic event.
+            pending = False
+            disposition = conn.execute("SELECT last_error_code FROM application_wakes WHERE resource_alias=? AND record_ref=?",
+                                       (intake["resource_alias"], record)).fetchone()[0]
+        else:
+            pending, disposition = welcome_wake_result(intake["resource_alias"], record, version, projection, welcome)
         if pending:
             conn.execute("""UPDATE application_wakes SET last_error_code=?
                 WHERE resource_alias=? AND record_ref=?""", (disposition, intake["resource_alias"], record))
@@ -492,6 +514,13 @@ def run_application_one(conn: sqlite3.Connection, intake: dict[str, Any], curren
         conn.execute("""UPDATE application_wakes SET last_error_code='readback_pending'
             WHERE resource_alias=? AND record_ref=?""", (intake["resource_alias"], record))
     conn.commit()
+    if os.environ.get("QINTOPIA_INTERNAL_CARD_ENABLE") == "1":
+        status = conn.execute("SELECT last_error_code FROM application_wakes WHERE resource_alias=? AND record_ref=?",
+                              (intake["resource_alias"], record)).fetchone()[0]
+        if status and status not in ("welcome_before_cutover", "welcome_notice_only", "welcome_source_withdrawn"):
+            print(json.dumps({"status": status, "attempt": attempts + 1,
+                              "message": "入住申请办理待核对，请检查申请接入、制卡和群投递回执。"},
+                             ensure_ascii=False), flush=True)
     return True
 
 

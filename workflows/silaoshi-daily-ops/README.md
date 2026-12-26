@@ -105,3 +105,13 @@ pnpm workflows:check
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
   -s workflows/silaoshi-daily-ops/tests -v
 ```
+
+## 四老师制卡切换
+
+使用 application_intake 取代原命令执行路径，禁用独立连接的通知脚本。切换后由受管服务读取申请、登记和投递。参阅[故障与验证](../../docs/reports/2026-12-26-silaoshi-card.md)和[切换说明](../../skills/resident-welcome-card/cutover.md)。
+
+切换时保留签名订阅，申请桥配置的 action 仅保留 name 为 silaoshi-base-notify，同时设置 application_intake。移除 command 和 notification_command，缺少接入配置时拒绝启动。
+
+QINTOPIA_INTERNAL_CARD_ENABLE 仅在正式开放内部办理后设为 1。接入方与运行方使用同一资源别名。未关联住宿时仍可按四老师的内部指派处理，正式欢迎继续按原条件运行。
+
+后台日志中的 welcome_delivery_review 表示投递需核对，welcome_archive_review 表示附件需核对。使用原群和原申请核实，不能按失败重新群发。已完成申请再次更新时只做权威回读。

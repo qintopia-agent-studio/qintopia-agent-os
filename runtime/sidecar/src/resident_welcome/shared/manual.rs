@@ -85,19 +85,35 @@ pub(super) async fn start(
         .manual
         .as_ref()
         .ok_or_else(|| anyhow!("permission_denied"))?;
-    let staff = turn.rule == "operations";
-    ensure!(
-        matches!(turn.platform.as_str(), "qiwe" | "wecom")
-            && matches!(turn.chat_type.as_str(), "direct" | "group")
-            && (staff
-                || (turn.rule == "requested_media"
-                    && turn.chat_type == "group"
-                    && Some(&turn.chat_id) == r.conversation.as_ref()))
-            && [&turn.chat_id, &turn.sender_id, &turn.message_id]
-                .iter()
-                .all(|s| !s.is_empty() && s.len() <= 240),
-        "permission_denied"
-    );
+    let automatic = turn.rule == "automatic";
+    let staff = turn.rule == "operations" || automatic;
+    if r.internal_only {
+        internal::check(r)?;
+        ensure!((r.profile == "intake") == automatic, "permission_denied");
+    }
+    if automatic {
+        ensure!(
+            r.internal_only
+                && turn.platform == "workflow"
+                && turn.chat_type == "task"
+                && turn.native_message.is_none()
+                && turn.message_id.strip_prefix("intake:").is_some_and(sha),
+            "permission_denied"
+        );
+    } else {
+        ensure!(
+            matches!(turn.platform.as_str(), "qiwe" | "wecom")
+                && matches!(turn.chat_type.as_str(), "direct" | "group")
+                && (staff
+                    || (turn.rule == "requested_media"
+                        && turn.chat_type == "group"
+                        && Some(&turn.chat_id) == r.conversation.as_ref()))
+                && [&turn.chat_id, &turn.sender_id, &turn.message_id]
+                    .iter()
+                    .all(|s| !s.is_empty() && s.len() <= 240),
+            "permission_denied"
+        );
+    }
     ensure!(
         authorized_application(tx, scope, r, !staff).await?,
         "permission_denied"
@@ -123,7 +139,7 @@ pub(super) async fn start(
         .bind(&r.namespace).bind(&r.conversation).bind(&r.field_hash)
         .fetch_optional(&mut **tx).await?.ok_or_else(||anyhow!("permission_denied"))?;
     ensure!(
-        !staff || row.get::<&str, _>("kind") == "internal",
+        !(staff || r.internal_only) || row.get::<&str, _>("kind") == "internal",
         "permission_denied"
     );
     ensure!(
@@ -137,9 +153,19 @@ pub(super) async fn start(
         .is_some(),
         "case_not_ready"
     );
-    let (message, text) = incoming(tx, &scope.tenant, turn, row.get("admission_after")).await?;
+    let (message, text) = if automatic {
+        (row.get("application"), turn.message_id.clone())
+    } else {
+        incoming(tx, &scope.tenant, turn, row.get("admission_after")).await?
+    };
     let evidence_hash = digest(text.as_bytes());
-    let governed: bool = row.get("governed");
+    if r.internal_only {
+        // The internal intake destination cannot double as a formal publication route.
+        let formal:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_foundation_targets WHERE target_id=$1 UNION ALL SELECT 1 FROM qintopia_agent_os.welcome_grants WHERE target_id=$1)")
+            .bind(row.get::<Uuid,_>("target")).fetch_one(&mut **tx).await?;
+        ensure!(!formal, "permission_denied");
+    }
+    let governed: bool = !r.internal_only && row.get("governed");
     if r.operation == "manual_context" {
         return Ok(
             json!({"text":text,"evidence":message,"evidence_hash":evidence_hash,"governed":governed}),
@@ -162,13 +188,30 @@ pub(super) async fn start(
     );
     let target: Uuid = row.get("target");
     let application: Uuid = row.get("application");
+    let part_key = |part: &str| -> Result<String> {
+        if !r.internal_only {
+            return Ok(key(scope.binding, application, target, part));
+        }
+        let event = if automatic {
+            "automatic".to_owned()
+        } else {
+            digest(&serde_json::to_vec(&(
+                &turn.platform,
+                &turn.chat_id,
+                &turn.sender_id,
+                &turn.message_id,
+            ))?)
+        };
+        Ok(format!(
+            "internal/{}/{application}/{target}/{event}/{part}",
+            scope.binding
+        ))
+    };
     if staff && matches!(part, "image" | "text") && !governed {
         let previous = if part == "image" { "notice" } else { "image" };
-        if existing(tx, scope.binding, application, target, previous)
-            .await?
-            .as_deref()
-            != Some("sent")
-        {
+        let prior:Option<String>=sqlx::query_scalar("SELECT metadata->'manual_welcome'->>'status' FROM qintopia_agent_os.work_items WHERE idempotency_key=$1")
+            .bind(part_key(previous)?).fetch_optional(&mut **tx).await?;
+        if prior.as_deref() != Some("sent") {
             return Ok(json!({"status":"needs_review"}));
         }
     }
@@ -177,44 +220,51 @@ pub(super) async fn start(
         if governed {
             return Ok(json!({"status":"awaiting_approval"}));
         }
-        let cases: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM qintopia_agent_os.welcome_cases WHERE application_id=$1 AND source_instance=$2 AND property_id=$3 ORDER BY id LIMIT 2 FOR UPDATE")
+        if r.internal_only {
+            if part != "photo" {
+                internal::verify(tx, scope, application, r, part).await?;
+            }
+        } else {
+            let cases: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM qintopia_agent_os.welcome_cases WHERE application_id=$1 AND source_instance=$2 AND property_id=$3 ORDER BY id LIMIT 2 FOR UPDATE")
             .bind(application).bind(row.get::<&str,_>("source_instance")).bind(row.get::<&str,_>("property_id")).fetch_all(&mut **tx).await?;
-        ensure!(
-            cases.len() == 1 && evaluate_tx(tx, cases[0]).await?.card_ready,
-            "case_not_ready"
-        );
-        if matches!(part, "image" | "text") {
-            let card = sqlx::query("SELECT a.content_hash FROM qintopia_agent_os.artifacts a
+            ensure!(
+                cases.len() == 1 && evaluate_tx(tx, cases[0]).await?.card_ready,
+                "case_not_ready"
+            );
+            if matches!(part, "image" | "text") {
+                let card = sqlx::query("SELECT a.content_hash FROM qintopia_agent_os.artifacts a
                 JOIN qintopia_agent_os.welcome_artifact_bindings ab ON ab.artifact_id=a.id AND ab.revoked_at IS NULL
                 JOIN qintopia_agent_os.welcome_cases c ON c.id=ab.case_id AND c.version=ab.case_version
                 JOIN qintopia_agent_os.welcome_applications ap ON ap.id=ab.application_id AND ap.revision=ab.application_revision AND ap.consent_version=ab.consent_version
                 JOIN qintopia_agent_os.welcome_upload_intents u ON u.artifact_id=a.id AND u.status='registered' AND u.storage_ref=a.artifact_uri AND u.content_hash=a.content_hash
                 WHERE a.id=$1 AND a.work_item_id=$2 AND ab.case_id=$3 AND ab.application_id=$4 AND a.artifact_type='welcome_card' AND a.metadata->>'shared_archive_resource'=$5 FOR SHARE OF a,ab,c,ap,u")
                 .bind(r.artifact).bind(r.work).bind(cases[0]).bind(application).bind(&r.resource).fetch_optional(&mut **tx).await?.ok_or_else(||anyhow!("artifact_conflict"))?;
-            ensure!(
-                part != "image"
-                    || r.content_hash.as_deref() == Some(card.get::<&str, _>("content_hash")),
-                "artifact_conflict"
-            );
-            let previous = sqlx::query("SELECT x.status,a.content_hash FROM qintopia_agent_os.welcome_actions x LEFT JOIN qintopia_agent_os.welcome_approvals ap ON ap.id=x.approval_id LEFT JOIN qintopia_agent_os.artifacts a ON a.id=COALESCE(x.artifact_id,ap.artifact_id) WHERE x.case_id=$1 AND x.target_id=$2 AND x.part=$3 AND x.phase=$4 FOR UPDATE OF x")
+                ensure!(
+                    part != "image"
+                        || r.content_hash.as_deref() == Some(card.get::<&str, _>("content_hash")),
+                    "artifact_conflict"
+                );
+                let previous = sqlx::query("SELECT x.status,a.content_hash FROM qintopia_agent_os.welcome_actions x LEFT JOIN qintopia_agent_os.welcome_approvals ap ON ap.id=x.approval_id LEFT JOIN qintopia_agent_os.artifacts a ON a.id=COALESCE(x.artifact_id,ap.artifact_id) WHERE x.case_id=$1 AND x.target_id=$2 AND x.part=$3 AND x.phase=$4 FOR UPDATE OF x")
                 .bind(cases[0]).bind(target).bind(part).bind(if row.get::<&str,_>("kind")=="internal" {"internal"} else {"formal"}).fetch_optional(&mut **tx).await?;
-            if let Some(prior) = previous {
-                let status = match prior.get::<&str, _>("status") {
-                    "succeeded"
-                        if prior.get::<Option<String>, _>("content_hash") == r.content_hash =>
-                    {
-                        "sent"
-                    }
-                    "sending" | "unknown" | "claimed" => "unknown",
-                    _ => "needs_review",
-                };
-                return Ok(json!({"status":status}));
+                if let Some(prior) = previous {
+                    let status = match prior.get::<&str, _>("status") {
+                        "succeeded"
+                            if prior.get::<Option<String>, _>("content_hash") == r.content_hash =>
+                        {
+                            "sent"
+                        }
+                        "sending" | "unknown" | "claimed" => "unknown",
+                        _ => "needs_review",
+                    };
+                    return Ok(json!({"status":status}));
+                }
             }
         }
     }
+    let delivery_key = part_key(part)?;
     let work = create_profile_work(
         tx,
-        &key(scope.binding, application, target, part),
+        &delivery_key,
         "welcome_delivery",
         &r.profile,
         &r.profile,

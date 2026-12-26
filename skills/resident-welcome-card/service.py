@@ -16,7 +16,7 @@ from profile_access import manual_request, private_file, unique_json
 
 MAX_CARD_BYTES = 10 * 1024 * 1024
 PUBLIC_ERRORS = frozenset({
-    "invalid_request", "permission_denied", "case_not_ready", "scope_unavailable",
+    "invalid_request", "before_cutover", "permission_denied", "case_not_ready", "scope_unavailable",
     "source_changed", "consent_required", "ledger_unavailable", "renderer_unavailable",
     "attachment_needs_review", "upload_unconfirmed", "artifact_conflict", "attachment_permission_required",
     "approval_required", "operation_unavailable", "incomplete_configuration", "photo_too_large",
@@ -110,6 +110,18 @@ class MediaReceipt:
         sync_directory(self.path.parent)
 
 
+def named_card_request(text, subject):
+    """Model selects the action. Bind its subject to this human turn and veto ambiguous side effects."""
+    if (text.count(subject) != 1 or "卡" not in text or len(text) > 160
+            or re.search(r"不|别|禁止|先等|取消|如果|假如|暂缓|是否|[?？]|转发|引用|[「」“”]|以及|还有|、", text)):
+        return None
+    if "只制" in text or "仅制" in text or "只做" in text or "仅做" in text:
+        return "archive", subject
+    if not re.search(r"做|制|要|发|给|取|重出", text.replace(subject, "")):
+        return None
+    return "image", subject
+
+
 class WelcomeCardService:
     def __init__(self, ledger, provider, renderer, sender, spool_dir, template_version):
         self.ledger = ledger
@@ -175,7 +187,7 @@ class WelcomeCardService:
                         raise WelcomeError("permission_denied")
                     return self.manual_delivery(args, source, target or authorize.manual_target, rule,
                                                 downloaded, authorize, archive_only=archive_only)
-                if mode == "send_if_allowed" and self.sender and self.sender.manual_route(target) in ("operations", "requested_media"):
+                if mode == "send_if_allowed" and self.sender and self.sender.manual_route(target) in ("operations", "requested_media", "automatic"):
                     raise WelcomeError("permission_denied")
                 artifact, digest, token_hash = self.card(args, source, downloaded, authorize)
                 authorize(application_ref)
@@ -201,10 +213,25 @@ class WelcomeCardService:
         if (not binding or self.sender.manual_route(target) != rule
                 or (rule == "requested_media" and binding[1] != authorize.context["chat_id"])):
             raise WelcomeError("permission_denied")
+        automatic = rule == "automatic"
+        internal = getattr(self.sender, "internal_routes", {})
+        if target in internal:
+            args["internal_only"] = True
+        if automatic:
+            if archive_only or target != "internal-auto" or target not in internal:
+                raise WelcomeError("permission_denied")
+            if not self.provider.created_after(record, internal[target]):
+                raise WelcomeError("before_cutover")
         delivery = {**args, "target": target, "namespace": binding[0], "conversation": binding[1],
                     "manual": {**authorize.context, "rule": rule}}
         context = self.ledger.step("manual_context", **delivery)
-        instruction = manual_request(context["text"], rule)
+        named = getattr(authorize, "subject", None)
+        if automatic:
+            instruction = ("image", record)
+        elif named and target in internal:
+            instruction = named_card_request(context["text"], named)
+        else:
+            instruction = manual_request(context["text"], rule)
         if instruction is None:
             raise WelcomeError("approval_required")
         requested, subject = instruction
@@ -218,7 +245,7 @@ class WelcomeCardService:
         delivery["evidence_hash"] = context["evidence_hash"]
         notice = None
         result = {"card_status": "not_requested", "delivery_status": "not_requested"}
-        if rule == "operations":
+        if rule in ("operations", "automatic"):
             notice = self.provider.application_notice(record)
             if notice["field_hash"] != source["intake_field_hash"] or notice["consent"] != source["consent"]:
                 raise WelcomeError("source_changed")

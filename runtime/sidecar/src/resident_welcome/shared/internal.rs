@@ -1,0 +1,141 @@
+//! Application-only archive for the designated internal operations group.
+//! Never registers a formal stay artifact or grants authority to a community target.
+use super::*;
+
+pub(super) fn check(r: &Request) -> Result<()> {
+    ensure!(
+        matches!(r.profile.as_str(), "intake" | "silaoshi")
+            && matches!(&r.authorization,Some(ApplicationAuthorization::AssignedWork{owner}) if owner=="silaoshi"),
+        "permission_denied"
+    );
+    Ok(())
+}
+
+fn key(scope: &Scope, application: Uuid, r: &Request) -> String {
+    format!(
+        "internal-card/{}/{application}/{}/{}/{}",
+        scope.binding,
+        r.resource,
+        r.material,
+        digest(r.template.as_bytes())
+    )
+}
+
+pub(super) async fn verify(
+    tx: &mut Transaction<'_, Postgres>,
+    scope: &Scope,
+    application: Uuid,
+    r: &Request,
+    part: &str,
+) -> Result<()> {
+    let state:Value=sqlx::query_scalar("SELECT metadata->'internal_card' FROM qintopia_agent_os.work_items WHERE id=$1 AND idempotency_key=$2 AND status='completed' FOR SHARE")
+        .bind(r.work).bind(key(scope,application,r)).fetch_optional(&mut **tx).await?.ok_or_else(||anyhow!("artifact_conflict"))?;
+    ensure!(
+        state["status"] == "registered"
+            && r.artifact.is_some()
+            && state["artifact"] == json!(r.artifact)
+            && (part != "image" || state["digest"] == json!(r.content_hash)),
+        "artifact_conflict"
+    );
+    Ok(())
+}
+
+pub(super) async fn archive(
+    tx: &mut Transaction<'_, Postgres>,
+    scope: &Scope,
+    r: &Request,
+) -> Result<Value> {
+    check(r)?;
+    let app: Uuid = sqlx::query_scalar(
+        "SELECT a.id FROM qintopia_agent_os.application_intake_states i
+        JOIN qintopia_agent_os.welcome_applications a ON a.id=i.application_id
+        WHERE i.binding_id=$1 AND i.tenant_key=$2 AND i.resource_alias=$3 AND i.record_ref=$4
+        AND a.valid AND a.consent_active AND a.field_hash=$5 FOR SHARE OF i,a",
+    )
+    .bind(scope.binding)
+    .bind(&scope.tenant)
+    .bind(&scope.alias)
+    .bind(&r.record)
+    .bind(&r.field_hash)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| anyhow!("source_changed"))?;
+    let key = key(scope, app, r);
+    let work = if r.operation == "open" {
+        create_profile_work(
+            tx,
+            &key,
+            "welcome_card",
+            &r.profile,
+            "silaoshi",
+            "processing",
+        )
+        .await?
+    } else {
+        r.work.ok_or_else(|| anyhow!("invalid_request"))?
+    };
+    let row=sqlx::query("SELECT metadata->'internal_card' AS state FROM qintopia_agent_os.work_items
+        WHERE id=$1 AND idempotency_key=$2 AND work_item_type='welcome_card' AND status IN ('processing','completed') FOR UPDATE")
+        .bind(work).bind(key).fetch_optional(&mut **tx).await?.ok_or_else(||anyhow!("source_changed"))?;
+    let mut state = row.get::<Option<Value>, _>("state").unwrap_or(Value::Null);
+    if r.operation == "open" {
+        let known = known_attachments(tx, scope, app, &r.resource).await?;
+        return Ok(
+            json!({"work":work,"known_attachments":known,"digest":state["digest"],"upload_status":state["status"],"token_hash":state["token_hash"]}),
+        );
+    }
+    let hash = r
+        .digest
+        .as_deref()
+        .filter(|v| sha(v))
+        .ok_or_else(|| anyhow!("invalid_request"))?;
+    ensure!(
+        state.is_null() || state["digest"] == hash,
+        "artifact_conflict"
+    );
+    let result = match r.operation.as_str() {
+        "register" if state.is_null() => {
+            state = json!({"binding":scope.binding,"application":app,"resource":r.resource,"artifact":Uuid::new_v4(),"status":"prepared","digest":hash});
+            json!({"upload_status":"prepared"})
+        }
+        "begin_upload" if state["status"] == "prepared" => {
+            let attempt = Uuid::new_v4();
+            state["status"] = json!("uploading");
+            state["attempt"] = json!(attempt);
+            state["profile"] = json!(r.profile);
+            json!({"started":true,"attempt":attempt})
+        }
+        "finish_upload"
+            if matches!(
+                state["status"].as_str(),
+                Some("prepared" | "uploading" | "registered")
+            ) =>
+        {
+            let token = r
+                .attachment
+                .as_deref()
+                .filter(|v| !v.is_empty() && v.len() <= 200)
+                .ok_or_else(|| anyhow!("invalid_request"))?;
+            let token_hash = digest(token.as_bytes());
+            ensure!(
+                state["token_hash"].is_null() || state["token_hash"] == token_hash,
+                "artifact_conflict"
+            );
+            state["status"] = json!("registered");
+            state["token_hash"] = json!(token_hash);
+            json!({"artifact":state["artifact"]})
+        }
+        _ => return Err(anyhow!("artifact_conflict")),
+    };
+    sqlx::query("UPDATE qintopia_agent_os.work_items SET metadata=jsonb_set(metadata,'{internal_card}',$2),status=$3 WHERE id=$1")
+        .bind(work).bind(&state).bind(if state["status"]=="registered"{"completed"}else{"processing"}).execute(&mut **tx).await?;
+    audit(
+        tx,
+        Some(work),
+        "internal_card_step",
+        None,
+        json!({"profile":r.profile,"operation":r.operation}),
+    )
+    .await?;
+    Ok(result)
+}

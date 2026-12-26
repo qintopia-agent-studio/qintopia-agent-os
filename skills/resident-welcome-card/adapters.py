@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import struct
 import subprocess
 import tempfile
@@ -14,7 +15,7 @@ import warnings
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
 
-from profile_access import private_file, unique_json
+from profile_access import identifier, peer_uid, private_file, unique_json
 from service import MAX_CARD_BYTES, PhotoTooLarge, WelcomeError, png_hash
 
 
@@ -90,6 +91,10 @@ class FeishuWelcomeStore:
     def __init__(self, config):
         self.cli = checked_binary(config["lark_cli"])
         self.profile = config["lark_profile"]
+        self.hermes_home = config.get("hermes_home")
+        if self.hermes_home is not None:
+            require(isinstance(self.hermes_home, str) and Path(self.hermes_home).is_absolute()
+                    and Path(self.hermes_home).is_dir())
         self.base = config["base_token"]
         self.table = config["table_id"]
         self.card_field = config["card_field_id"]
@@ -113,6 +118,7 @@ class FeishuWelcomeStore:
                 [self.cli, "--profile", self.profile, *args, "--as", "bot", "--format", "json"],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 cwd=cwd or "/", timeout=120, check=False,
+                env={**os.environ, "HERMES_HOME": self.hermes_home} if self.hermes_home else None,
             )
             if reply.returncode and args[:3] == ["api", "POST", self._append_endpoint()]:
                 # Only Feishu's explicit denial proves the append never took effect.
@@ -170,6 +176,19 @@ class FeishuWelcomeStore:
         return {"consent": consent, "revision": revision, "material": material, "photo_token": photo,
                 "intake_field_hash": observed["field_hash"], "resource_sha256": self.resource_sha256}
 
+    def created_after(self, record, cutoff):
+        # Batch GET includes system fields. Never infer creation from callback or edit time.
+        path = f"/open-apis/bitable/v1/apps/{self.base}/tables/{self.table}/records/batch_get"
+        result = self._lark(["api", "POST", path, "--data", json.dumps({
+            "record_ids": [checked_record(record)], "automatic_fields": True})])
+        data = result["data"]
+        if data.get("code") == 0:
+            data = data["data"]
+        rows = data.get("records")
+        require(isinstance(rows, list) and len(rows) == 1 and rows[0].get("record_id") == record
+                and type(rows[0].get("created_time")) is int, "case_not_ready")
+        return rows[0]["created_time"] > cutoff
+
     def arrival_material(self, record):
         fields, observed = self._read_row(record)
         consent = observed["valid"] and observed["consent_active"]
@@ -223,6 +242,10 @@ class FeishuWelcomeStore:
                     and query.get("table") == [self.table] and query.get("record") == [record])
         if subject.startswith("rec") or not 0 < len(subject) <= 80:
             return False
+        return self.resolve_subject(subject) == record
+
+    def resolve_subject(self, subject):
+        require(identifier(subject) and len(subject) <= 80, "invalid_request")
         conditions = [{"field_name": field, "operator": "is", "value": [subject]} for field in ("姓名", "花名")]
         query = {"field_names": ["姓名", "花名"], "filter": {"conjunction": "or", "conditions": conditions}}
         path = f"/open-apis/bitable/v1/apps/{self.base}/tables/{self.table}/records/search"
@@ -231,9 +254,11 @@ class FeishuWelcomeStore:
         if data.get("code") == 0:
             data = data["data"]
         items = data.get("items", [])
-        return (data.get("has_more") is False and isinstance(items, list) and len(items) == 1
-                and items[0].get("record_id") == record and subject in
-                (material_text(items[0].get("fields", {}).get(key)) for key in ("姓名", "花名")))
+        if (data.get("has_more") is False and isinstance(items, list) and len(items) == 1
+                and subject in
+                (material_text(items[0].get("fields", {}).get(key)) for key in ("姓名", "花名"))):
+            return checked_record(items[0].get("record_id"))
+        return None
 
     def source_photo(self, record, source, directory):
         photos = self._field_files(record, self.photo_field_id)
@@ -392,9 +417,14 @@ class RegisteredWeComSender:
     def __init__(self, config):
         self.routes = {}
         self.manual_routes = {}
+        self.internal_routes = {}
         if not config:
             return
-        self.python = checked_binary(config["python"])
+        self.gateway = config.get("gateway")
+        if self.gateway is not None:
+            require(Path(self.gateway["socket"]).is_absolute() and type(self.gateway["uid"]) is int)
+        else:
+            self.python = checked_binary(config["python"])
         for logical_name, route in config["targets"].items():
             require(isinstance(logical_name, str) and 0 < len(logical_name) <= 80)
             namespace = route["namespace"]
@@ -406,7 +436,7 @@ class RegisteredWeComSender:
                     and all(valid_id(p, r"[a-z][a-z0-9_-]{0,63}") for p in profiles)
                     and len(set(profiles)) == len(profiles))
             programs = {}
-            for part in ("image", "text"):
+            for part in (() if self.gateway is not None else ("image", "text")):
                 spec = route[part]
                 script = Path(spec["script"])
                 require(script.is_absolute() and script.is_file() and not script.is_symlink()
@@ -414,7 +444,15 @@ class RegisteredWeComSender:
                 programs[part] = (script, spec["sha256"])
             self.routes[logical_name] = (namespace, chat_id, frozenset(profiles), programs)
             manual = route.get("manual_delivery")
-            require(manual in (None, "operations", "requested_media"))
+            require(manual in (None, "operations", "requested_media", "automatic"))
+            if route.get("internal_only") is True:
+                require(self.gateway and manual and profiles == (["intake"] if manual == "automatic" else ["silaoshi"]))
+                cutoff = route.get("created_after_ms")
+                if manual == "automatic":
+                    require(logical_name == "internal-auto" and type(cutoff) is int and cutoff >= 1_700_000_000_000)
+                self.internal_routes[logical_name] = cutoff
+            else:
+                require(manual != "automatic")
             if manual:
                 self.manual_routes[logical_name] = manual
         for target in self.manual_routes:
@@ -433,6 +471,8 @@ class RegisteredWeComSender:
     def __call__(self, target, part, content, attempt_id):
         require(target in self.routes and part in ("image", "text", "photo"), "permission_denied")
         _, chat_id, _, programs = self.routes[target]
+        if self.gateway is not None:
+            return self.send_gateway(chat_id, part, content)
         script, approved = programs["image" if part == "photo" else part]
         require(not script.is_symlink() and hashlib.sha256(script.read_bytes()).hexdigest() == approved,
                 "incomplete_configuration")
@@ -477,6 +517,27 @@ class RegisteredWeComSender:
                 "operation_unavailable")
         return str(message_id)
 
+    def send_gateway(self, chat, part, content):
+        if part == "text":
+            require(isinstance(content, str) and 0 < len(content) <= 8192 and "\x00" not in content)
+            data = content.encode()
+        else:
+            require(isinstance(content, Path) and content.is_absolute() and not content.is_symlink())
+            if part == "image":
+                png_hash(content)
+            check_wecom_photo_size(content.stat().st_size)
+            data = content.read_bytes()
+        header = {"chat": chat, "part": part, "size": len(data)}
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(95)
+            sock.connect(self.gateway["socket"])
+            require(peer_uid(sock) == self.gateway["uid"], "permission_denied")
+            sock.sendall(json.dumps(header).encode() + b"\n" + data)
+            with sock.makefile("rb") as stream:
+                receipt = unique_json(stream.readline(1024))["receipt"]
+        require(valid_id(receipt, r"[A-Za-z0-9_:.@+=/-]{1,256}"), "operation_unavailable")
+        return receipt
+
     @staticmethod
     def _execute(command, *, text_receipt=False):
         return subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -487,4 +548,7 @@ class RegisteredWeComSender:
 def build_adapters(config):
     store = FeishuWelcomeStore(config["feishu"])
     sender = RegisteredWeComSender(config.get("wecom"))
+    if sender.internal_routes:
+        require(store.hermes_home is not None)
+        require(len({route[:2] for name, route in sender.routes.items() if name in sender.internal_routes}) == 1)
     return store, store.render, sender

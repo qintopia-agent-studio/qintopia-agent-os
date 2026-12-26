@@ -2,12 +2,17 @@
 
 import argparse
 import json
+import os
 import sys
 
 from profile_access import request_host, private_file, unique_json, validate_turn
 
 
 def submit(config, application_ref, event_ref):
+    internal = os.environ.get("QINTOPIA_INTERNAL_CARD_ENABLE") == "1"
+    if internal != (config.get("target") == "internal-auto") or (
+            internal and (config.get("identity") != "intake" or config.get("mode") != "send_if_allowed")):
+        return {"ok": False, "error": "not_authorized"}
     args = {"application_ref": application_ref, "mode": config.get("mode", "card_only")}
     if "target" in config:
         args["target"] = config["target"]
