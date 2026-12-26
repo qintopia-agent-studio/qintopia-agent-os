@@ -16,6 +16,13 @@ import {
   stopDatabase,
 } from "../lib.mjs";
 
+const subscription = `DO $probe$ BEGIN
+       IF NOT EXISTS (SELECT FROM pg_subscription WHERE subname='harness_local') THEN
+         CREATE SUBSCRIPTION harness_local CONNECTION 'host=127.0.0.1 port=1 dbname=qintopia_test'
+           PUBLICATION unused WITH (connect=false,slot_name=NONE);
+       END IF;
+     END $probe$;`;
+
 const cases = [
   {
     name: "database-local objects use a clean template",
@@ -38,17 +45,26 @@ const cases = [
   },
   {
     name: "a disconnected subscription survives in-place reset",
-    migrations: [
-      `DO $$ BEGIN
-       IF NOT EXISTS (SELECT FROM pg_subscription WHERE subname='harness_local') THEN
-         CREATE SUBSCRIPTION harness_local CONNECTION 'host=127.0.0.1 port=1 dbname=qintopia_test'
-           PUBLICATION unused WITH (connect=false,slot_name=NONE);
-       END IF;
-     END $$;`,
-    ],
+    migrations: [subscription],
     query:
       "SELECT count(*) FROM pg_subscription WHERE subname='harness_local' AND NOT subenabled AND subslotname IS NULL",
     before: "1",
+    mode: "schema",
+  },
+  {
+    name: "an instance-wide physical slot removed by a scenario is restored",
+    migrations: [
+      `DO $probe$ BEGIN
+      IF NOT EXISTS (SELECT FROM pg_replication_slots WHERE slot_name='harness_local') THEN
+        PERFORM pg_create_physical_replication_slot('harness_local');
+      END IF;
+    END $probe$;`,
+    ],
+    query:
+      "SELECT count(*) FROM pg_replication_slots WHERE slot_name='harness_local' AND slot_type='physical' AND datoid IS NULL",
+    before: "1",
+    change: ["SELECT pg_drop_replication_slot('harness_local')"],
+    dirty: "0",
     mode: "schema",
   },
   {
@@ -116,5 +132,12 @@ for (const c of cases) {
       "t"
     );
     assert.equal(await query("SELECT run_id FROM public.harness_run"), runId);
+    // Both DROP DATABASE paths must stop before a test-created subscription
+    // can survive an unverified change of reset strategy.
+    if (c.mode !== "schema") {
+      await query(subscription);
+      await assert.rejects(resetDatabase(db), /Replication state changed/);
+      assert.equal(await query("SELECT run_id FROM public.harness_run"), runId);
+    }
   });
 }

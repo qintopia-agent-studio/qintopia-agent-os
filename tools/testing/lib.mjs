@@ -695,6 +695,39 @@ function verifyOwner(database, marker) {
     throw new HarnessError("Database run marker mismatch; refusing reset");
 }
 
+// Slot names are cluster-wide. Subscriptions are scoped to a database.
+// Keep only identity and activation metadata, never the connection strings.
+const replicationQuery = `SELECT coalesce(json_agg(item ORDER BY item COLLATE "C"), '[]')
+ FROM (
+    SELECT json_build_array('slot', slot_type, datoid, slot_name)::text AS item
+    FROM pg_catalog.pg_replication_slots
+    UNION ALL
+    SELECT json_build_array('sub', subdbid, subname, subenabled, subslotname)::text
+    FROM pg_catalog.pg_subscription
+ ) AS inventory`;
+
+// Read both values in the same psql invocation as the ownership check.
+// A second marker row is never part of the replication inventory.
+function verifiedInventory(database, output) {
+  const [inventory, ...marker] = output.split("\n");
+  verifyOwner(database, marker.join("\n"));
+  if (!Array.isArray(JSON.parse(inventory)))
+    throw new HarnessError("Invalid replication inventory");
+  return inventory;
+}
+
+async function currentInventory(database) {
+  return verifiedInventory(
+    database,
+    await databaseSql(database, "qintopia_test", replicationQuery, markerQuery)
+  );
+}
+
+function checkRestored(database, inventory) {
+  if (database.replication !== inventory)
+    throw new HarnessError("Replication state changed between scenarios");
+}
+
 // SQLx 0.8.6 opts out of a migration transaction by this exact prefix.
 // Such a migration may affect more than the database (e.g. ALTER SYSTEM).
 function needsInPlaceMigration(directory) {
@@ -711,27 +744,23 @@ function needsInPlaceMigration(directory) {
 }
 
 export async function prepareTemplate(database) {
-  verifyOwner(database, await databaseSql(database, "qintopia_test", markerQuery));
+  database.replication = await currentInventory(database);
   // CREATE DATABASE ... TEMPLATE copies objects but not database ACLs,
   // per-database defaults or ownership. Global role settings would also
   // survive a database reset, so replay migrations that establish them.
   const copyable = await databaseSql(
     database,
     "postgres",
-    `SELECT CASE WHEN EXISTS (SELECT FROM pg_subscription WHERE subdbid = d.oid)
-               OR EXISTS (SELECT FROM pg_replication_slots WHERE datoid = d.oid)
-             THEN 'schema'
-             WHEN d.datacl IS NULL AND d.datconnlimit = -1 AND NOT d.datistemplate
-              AND d.datdba = current_user::regrole
-              AND shobj_description(d.oid, 'pg_database') IS NULL
-              AND NOT EXISTS (SELECT FROM pg_db_role_setting WHERE setdatabase IN (0, d.oid))
-             THEN 't' ELSE 'f' END
+    `SELECT d.datacl IS NULL AND d.datconnlimit = -1 AND NOT d.datistemplate
+        AND d.datdba = current_user::regrole
+        AND shobj_description(d.oid, 'pg_database') IS NULL
+        AND NOT EXISTS (SELECT FROM pg_db_role_setting WHERE setdatabase IN (0, d.oid))
       FROM pg_database d WHERE d.datname = 'qintopia_test'`
   );
-  if (!["schema", "t", "f"].includes(copyable))
+  if (copyable !== "t" && copyable !== "f")
     throw new HarnessError("Could not verify database template compatibility");
   database.schemaReset =
-    copyable === "schema" || needsInPlaceMigration(database.migrationsDir);
+    database.replication !== "[]" || needsInPlaceMigration(database.migrationsDir);
   database.remigrate =
     database.schemaReset ||
     copyable === "f" ||
@@ -745,7 +774,11 @@ export async function prepareTemplate(database) {
 }
 
 export async function resetDatabase(database) {
-  verifyOwner(database, await databaseSql(database, "qintopia_test", markerQuery));
+  const current = await currentInventory(database);
+  // A scenario cannot authorize carrying new subscriptions into other tests.
+  // A migration may restore a missing pre-existing slot, then must match again.
+  if (database.replication === "[]" || !database.schemaReset)
+    checkRestored(database, current);
   // Separate -c arguments keep DROP/CREATE out of a transaction. Never
   // terminate other sessions to force a reset on a database still in use.
   if (database.schemaReset) {
@@ -773,18 +806,19 @@ export async function resetDatabase(database) {
   }
   if (database.remigrate) {
     await migrateDatabase(database, database);
-    verifyOwner(database, await databaseSql(database, "qintopia_test", markerQuery));
+    checkRestored(database, await currentInventory(database));
     return;
   }
-  const marker = await databaseSql(
+  const restored = await databaseSql(
     database,
     "postgres",
     "DROP DATABASE qintopia_test",
     "CREATE DATABASE qintopia_test TEMPLATE qintopia_seed",
     "\\connect qintopia_test",
+    replicationQuery,
     markerQuery
   );
-  verifyOwner(database, marker);
+  checkRestored(database, verifiedInventory(database, restored));
 }
 
 export async function stopDatabase(database) {

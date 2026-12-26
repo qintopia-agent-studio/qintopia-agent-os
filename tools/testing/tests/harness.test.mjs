@@ -246,7 +246,7 @@ test("a foreign database ownership marker prevents reset before any mutation", a
       `
       const sql = process.argv.at(-1);
       if (sql !== "SELECT run_id FROM public.harness_run") process.exit(91);
-      process.stdout.write("foreign-run");
+      process.stdout.write("[]\\nforeign-run");
     `,
       "--",
     ],
@@ -287,7 +287,7 @@ test("exact database scenarios retain the native Cargo command and environment",
 });
 
 test("database metadata that cannot be cloned requires migration, unknown metadata blocks reuse", async () => {
-  for (const answer of ["f", "schema", ""]) {
+  for (const answer of ["f", ""]) {
     const database = {
       runId: "owner",
       migrationsDir: import.meta.dirname,
@@ -297,7 +297,7 @@ test("database metadata that cannot be cloned requires migration, unknown metada
         "-e",
         `
           const sql = process.argv.at(-1);
-          if (sql === "SELECT run_id FROM public.harness_run") process.stdout.write("owner");
+          if (sql === "SELECT run_id FROM public.harness_run") process.stdout.write("[]\\nowner");
           else if (sql.startsWith("SELECT")) process.stdout.write(${JSON.stringify(answer)});
           else process.exit(91);
         `,
@@ -309,7 +309,7 @@ test("database metadata that cannot be cloned requires migration, unknown metada
     } else {
       await prepareTemplate(database);
       assert.equal(database.remigrate, true);
-      assert.equal(database.schemaReset, answer === "schema");
+      assert.equal(database.schemaReset, false);
     }
   }
 });
@@ -325,7 +325,7 @@ test("a change in shared catalog versions prevents cloning a migrated database",
       "-e",
       `
        const sql=process.argv.at(-1);
-       if (sql === "SELECT run_id FROM public.harness_run") process.stdout.write("owner");
+       if (sql === "SELECT run_id FROM public.harness_run") process.stdout.write("[]\\nowner");
        else if (sql.includes("pg_catalog.pg_authid")) process.stdout.write(${JSON.stringify(versions)});
        else if (sql.startsWith("SELECT")) process.stdout.write("t");
        else if (!sql.startsWith("CREATE DATABASE qintopia_seed") || ${JSON.stringify(versions)} !== "9:5\\n12:5") process.exit(91);
@@ -346,6 +346,7 @@ test("a change in shared catalog versions prevents cloning a migrated database",
 
 test("template reset checks both the old and the new ownership marker", async () => {
   const database = {
+    replication: "[]",
     runId: "owner",
     composeEnv: safeEnvironment(),
     psql: [
@@ -353,8 +354,8 @@ test("template reset checks both the old and the new ownership marker", async ()
       "-e",
       `
       const sql = process.argv.slice(1);
-      if(!sql.includes("DROP DATABASE qintopia_test")) process.stdout.write("owner");
-      else if(sql.includes("CREATE DATABASE qintopia_test TEMPLATE qintopia_seed") && sql.at(-1) === "SELECT run_id FROM public.harness_run") process.stdout.write("foreign");
+      if(!sql.includes("DROP DATABASE qintopia_test")) process.stdout.write("[]\\nowner");
+      else if(sql.includes("CREATE DATABASE qintopia_test TEMPLATE qintopia_seed") && sql.at(-1) === "SELECT run_id FROM public.harness_run") process.stdout.write("[]\\nforeign");
       else process.exit(91);
     `,
       "--",
