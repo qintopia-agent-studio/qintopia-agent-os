@@ -10,6 +10,18 @@ const native = new Set([
   "erhua-morning-brief",
 ]);
 const registered = new Set(["comfort-reminder", "erhua-morning-brief"]);
+// These are instructions only. New Markdown under tests or fixtures may be
+// an input even when named README.md, so it needs the owning tests by default.
+const fixtureDocs = new Set([
+  "fixtures/agents/anan/README.md",
+  "fixtures/operations/README.md",
+  "fixtures/qiwe/README.md",
+  "fixtures/qiwe/event-mappings/_primitives/README.md",
+  "fixtures/weather/README.md",
+  "fixtures/xiaoman/README.md",
+  "workflows/erhua-morning-brief/tests/business/README.md",
+]);
+
 export function plan(files, force = false) {
   if (!files.length && !force) throw Error("Unexpected empty diff");
   const packages = new Set();
@@ -27,7 +39,7 @@ export function plan(files, force = false) {
       recovery = true;
     // Fixtures may be compiled into a test or read by its business scenario.
     const sample = /(?:^|\/)(?:tests?|fixtures?)\/.+\.md$/.test(f);
-    if (f.endsWith(".md") && !sample) continue;
+    if (f.endsWith(".md") && (!sample || fixtureDocs.has(f))) continue;
     const match = /^workflows\/([^/]+)\/(.+)$/.exec(f);
     if (
       match &&

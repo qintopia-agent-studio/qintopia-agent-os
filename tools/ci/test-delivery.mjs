@@ -41,6 +41,9 @@ assert.equal(plan(["README.md"], true).business, "all");
 const morning = "workflows/erhua-morning-brief/tests/fixtures/qunmind-ai-report.md";
 const comfort = "workflows/comfort-reminder/tests/test_journal.py";
 const testUnion = "comfort-reminder erhua-morning-brief";
+const guide = "workflows/erhua-morning-brief/tests/business/README.md";
+assert.equal(plan([guide, "fixtures/qiwe/README.md"]).tier, "docs");
+assert.equal(plan([guide, morning]).business, "erhua-morning-brief");
 assert.equal(plan([morning]).business, "erhua-morning-brief");
 assert.equal(plan([morning, comfort, morning, "docs/README.md"]).business, testUnion);
 assert.equal(plan([comfort, morning]).business, testUnion);
@@ -51,6 +54,7 @@ assert.equal(
 for (const shared of [
   "tools/testing/lib.mjs",
   "runtime/sidecar/fixtures/sample.md",
+  "runtime/sidecar/fixtures/README.md",
   "runtime/postgres/next.sql",
   "workflows/mystery/tests/fixtures/input.md",
   ".github/workflows/ci.yml",
