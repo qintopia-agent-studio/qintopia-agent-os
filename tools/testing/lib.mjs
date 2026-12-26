@@ -624,14 +624,15 @@ function verifyOwner(database, marker) {
 export async function prepareTemplate(database) {
   verifyOwner(database, await databaseSql(database, "qintopia_test", markerQuery));
   // CREATE DATABASE ... TEMPLATE copies objects but not database ACLs,
-  // per-database defaults (including role overrides) or ownership.
+  // per-database defaults or ownership. Global role settings would also
+  // survive a database reset, so replay migrations that establish them.
   const copyable = await databaseSql(
     database,
     "postgres",
     `SELECT d.datacl IS NULL AND d.datconnlimit = -1 AND NOT d.datistemplate
         AND d.datdba = current_user::regrole
         AND shobj_description(d.oid, 'pg_database') IS NULL
-        AND NOT EXISTS (SELECT FROM pg_db_role_setting WHERE setdatabase = d.oid)
+        AND NOT EXISTS (SELECT FROM pg_db_role_setting WHERE setdatabase IN (0, d.oid))
       FROM pg_database d WHERE d.datname = 'qintopia_test'`
   );
   if (copyable !== "t" && copyable !== "f")
