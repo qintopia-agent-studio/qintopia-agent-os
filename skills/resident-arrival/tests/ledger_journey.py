@@ -118,7 +118,7 @@ def restarted_host(root, path, contexts, calls, ready):
             await provider.start(stack, root.resolve(), targets)
             actual = provider.adapter.send_resident_arrival
 
-            async def record(chat, part, raw, attempt, hosts, authorize):
+            async def record(chat, part, raw, attempt, hosts, check_route, authorize):
                 c = by_chat[chat]
                 if part == "text":
                     assert raw.decode() == f"欢迎 模拟{c['record']} 来到社区，一起从容生活。"
@@ -126,7 +126,7 @@ def restarted_host(root, path, contexts, calls, ready):
                 else:
                     assert raw == PNG
                 provider.receipt = {"isSendSuccess": 1, "msgUniqueIdentifier": "receipt-" + attempt, "toId": chat}
-                receipt = await actual(chat, part, raw, attempt, hosts, authorize)
+                receipt = await actual(chat, part, raw, attempt, hosts, check_route, authorize)
                 assert provider.calls[-1]["params"]["toId"] == chat
                 calls.append((c["target"], part, attempt))
                 return receipt
@@ -162,10 +162,10 @@ async def joint_delivery(path, current):
             send = gateway.adapter.send_resident_arrival
             parts = []
 
-            async def record(destination, part, data, attempt, hosts, authorize):
+            async def record(destination, part, data, attempt, hosts, check_route, authorize):
                 assert destination == chat
                 gateway.receipt = {"isSendSuccess": 1, "msgUniqueIdentifier": "receipt-" + attempt, "toId": chat}
-                receipt = await send(destination, part, data, attempt, hosts, authorize)
+                receipt = await send(destination, part, data, attempt, hosts, check_route, authorize)
                 assert gateway.calls[-1]["params"]["toId"] == chat
                 parts.append((part, data))
                 return receipt

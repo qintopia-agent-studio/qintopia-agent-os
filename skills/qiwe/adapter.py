@@ -2611,7 +2611,7 @@ class QiWeAdapter(BasePlatformAdapter):
             raise ValueError("arrival_text_changed")
         return body
 
-    async def send_resident_arrival(self, chat, part, data, attempt, hosts, authorize):
+    async def send_resident_arrival(self, chat, part, data, attempt, hosts, check_route, authorize):
         """Use the connected account and authenticated CDN callback, never a fallback reply."""
         q = self.qiwe
         url = media_transport.https(q.api_url)
@@ -2623,7 +2623,9 @@ class QiWeAdapter(BasePlatformAdapter):
                 # Preserve the archive bytes. The attempt, not a changed image,
                 # distinguishes the two uploads of the same resident card.
                 filename = attempt + ".png"
-                fields = await self._chart_replies.upload_for_delivery(http, q, data, filename, hosts, "image/png")
+                fields = await self._chart_replies.upload_for_delivery(
+                    http, q, data, filename, hosts, "image/png", check_route=check_route
+                )
                 body = self._build_rich_message_body(
                     "image", chat,
                     dict(fileAesKey=fields["fileaeskey"], fileId=fields["fileid"], fileMd5=fields["filemd5"],

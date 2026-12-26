@@ -434,10 +434,12 @@ class ChartReplies:
                 ):
                     waiting.set_result(fields)
 
-    async def upload_for_delivery(self, http, q, data, filename, hosts, media_type):
+    async def upload_for_delivery(self, http, q, data, filename, hosts, media_type, *, check_route=None):
         """Share transport and callback correlation only. Each caller checks its own grant."""
         from aiohttp import FormData
 
+        if check_route is not None:
+            check_route()
         md5 = hashlib.md5(data).hexdigest()
         upload = FormData()
         upload.add_field("method", "/cloud/cloudUpload")
@@ -452,10 +454,15 @@ class ChartReplies:
         url = temp["cloudUrl"]
         if https(url).hostname not in hosts:
             raise ValueError("unapproved_media_host")
+        if check_route is not None:
+            check_route()
         async with http.get(url, allow_redirects=False) as resp:
             if await response_bytes(resp, len(data)) != data:
                 raise ValueError("temporary_bytes_changed")
         async with self.registration:
+            # The route may be revoked during readback or while waiting for the lock.
+            if check_route is not None:
+                check_route()
             receipt = await post(
                 http,
                 q.api_url,

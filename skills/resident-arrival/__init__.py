@@ -192,6 +192,8 @@ class ArrivalGateway:
                 raise PermissionError("arrival_not_committed")
             check_route()
 
-        receipt = await self.adapter.send_resident_arrival(chat, part, data, attempt, self.hosts, authorize)
+        # Re-read the outlet policy after receiving a potentially slow body.
+        # The adapter must check it at each media transfer, before group commit.
+        receipt = await self.adapter.send_resident_arrival(chat, part, data, attempt, self.hosts, check_route, authorize)
         writer.write(json.dumps({"attempt": attempt, "receipt": access.confirmed_receipt(receipt)}).encode() + b"\n")
         await writer.drain()

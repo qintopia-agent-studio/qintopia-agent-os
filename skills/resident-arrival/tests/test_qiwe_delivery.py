@@ -82,6 +82,41 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(self.uploads[0][1]["filename"], self.uploads[1][1]["filename"])
         self.assertFalse(self.adapter._chart_replies.awaiting_callback())
 
+    async def test_revoke_route_while_receiving_image_prevents_upload(self):
+        header = {"target": self.target, "namespace": "simulated-qiwe", "chat": "building-1",
+                  "part": "image", "size": len(PNG), "attempt": str(uuid4()), "digest": service.sha(PNG)}
+        self.after_upload = Mock()
+        checked = asyncio.Event()
+        check = self.gateway.check
+
+        def observe():
+            routes = check()
+            checked.set()
+            return routes
+
+        # Force revocation between the header check and receipt of the last byte.
+        for changes in ({"enabled": False}, {"targets": {str(uuid4()): self.targets[self.target]}},
+                        {"targets": {self.target: {"namespace": "simulated-qiwe", "conversation_ref": "building-2"}}}):
+            with self.subTest(changes=changes), patch.object(self.gateway, "check", observe):
+                self.save()
+                self.uploads.clear()
+                self.after_upload.reset_mock()
+                checked.clear()
+                reader, writer = await asyncio.open_unix_connection(self.path)
+                try:
+                    writer.write(json.dumps(header).encode() + b"\n" + PNG[:-1])
+                    await writer.drain()
+                    await asyncio.wait_for(checked.wait(), 2)
+                    with patch.dict(self.config, changes):
+                        self.save()
+                    writer.write(PNG[-1:])
+                    await writer.drain()
+                    self.assertEqual(await asyncio.wait_for(reader.read(1), 2), b"")
+                    self.assertEqual((len(self.uploads), self.after_upload.call_count, len(self.calls)), (0, 0, 0))
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
     async def test_revocation_during_upload_and_precommit_abort_never_send(self):
         with self.assertRaises(service.BeforeCommit):
             await self.deliver(self.image, lambda: (_ for _ in ()).throw(PermissionError()))
@@ -93,6 +128,30 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
             await self.deliver(self.image)
         self.assertEqual(len(self.uploads), 2)
         self.assertEqual(self.calls, [])
+
+        # Revocation while the temporary file is being read back must stop CDN submission.
+        self.config["enabled"] = True
+        self.save()
+        self.after_stage = revoke
+        self.after_upload = Mock()
+        with self.assertRaises(service.BeforeCommit):
+            await self.deliver(self.image)
+        self.assertEqual((len(self.uploads), self.after_upload.call_count, len(self.calls)), (3, 0, 0))
+
+        # Also exercise a revocation after readback, as the CDN registration lock is released.
+        self.config["enabled"] = True
+        self.save()
+        lock = self.adapter._chart_replies.registration
+        await lock.acquire()
+        def release_revoked():
+            revoke()
+            lock.release()
+        self.after_stage = lambda: asyncio.get_running_loop().call_soon(release_revoked)
+        with self.assertRaises(service.BeforeCommit):
+            await self.deliver(self.image)
+        self.assertFalse(lock.locked())
+        self.assertEqual((len(self.uploads), self.after_upload.call_count, len(self.calls)), (4, 0, 0))
+        self.assertFalse(self.adapter._chart_replies.awaiting_callback())
 
     async def test_reconnect_after_abrupt_exit_preserves_live_or_non_socket_paths(self):
         path = Path(self.path)

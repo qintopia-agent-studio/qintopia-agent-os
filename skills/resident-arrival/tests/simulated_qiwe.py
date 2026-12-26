@@ -67,6 +67,7 @@ class SimulatedQiWe:
         self.image.write_bytes(PNG)
         self.calls, self.uploads = [], []
         self.receipt = {"isSendSuccess": 1, "msgUniqueIdentifier": "simulated-message"}
+        self.after_stage = lambda: None
         self.after_upload = lambda: None
         outer = self
 
@@ -91,6 +92,7 @@ class SimulatedQiWe:
         assert url == self.adapter.qiwe.api_url
         assert not kwargs["allow_redirects"]
         if "data" in kwargs:
+            self.after_stage()
             return Response({"code": 0, "data": {"cloudUrl": "https://media.example.test/card.png"}})
         body = kwargs["json"]
         if body["method"] == "/room/batchGetRoomDetail":
