@@ -31,10 +31,10 @@ proof of real LLM acceptance.
   to `Public` only.
 - `qintopia_gis_location_lookup`: resolves public Qintopia GIS locations from
   `gis-locations.md` and returns structured coordinates for channel adapters.
-- `qintopia_weather_lookup`: fixed-location Qintopia weather lookup through a narrow
-  QWeather MCP wrapper, with Open-Meteo as a limited fallback. It covers current
-  weather, 24-hour rain/umbrella windows, thunderstorm windows, warnings, and current
-  air quality.
+- `qintopia_weather_lookup`: fixed-location Qintopia weather lookup through the shared
+  QWeather adapter, with Open-Meteo as a limited fallback. It covers current weather,
+  24-hour rain/umbrella windows, thunderstorm windows, warnings, and current air
+  quality.
 - `qintopia_erhua_csv_list`: lists typed CSV datasets in the current QiWe group or
   describes one opaque dataset id.
 - `qintopia_erhua_csv_create`: creates a current-group custom or ledger dataset, or adds
@@ -144,12 +144,13 @@ Dify guardrails:
 Weather guardrails:
 
 - `qintopia_weather_lookup` is fixed to the `秦托邦·栗峪口` coordinates
-  `108.5666545,34.0261288` by default. It is not a general city-weather, POI, or
+  `108.5676333,34.0255444` by default. It is not a general city-weather, POI, or
   location search tool.
 - The weather result is QWeather coordinate/grid weather for the fixed point, not raw
   measured data from a 栗峪口 weather station.
-- City-based QWeather warning and air-quality APIs use `QINTOPIA_WEATHER_QWEATHER_CITY`,
-  defaulting to `鄠邑区`; the member-facing location name defaults to `秦托邦·栗峪口`.
+- Warnings use the approved coordinates. Air-quality queries use
+  `QINTOPIA_WEATHER_QWEATHER_CITY`, defaulting to `鄠邑区`; the member-facing location
+  name defaults to `秦托邦·栗峪口`.
 - The delegated weather capability may call only allowlisted QWeather surfaces: current
   weather, hourly weather, minutely precipitation, official weather alert evidence, and
   air quality.
@@ -265,26 +266,18 @@ export QINTOPIA_DAILY_DIGEST_PUBLISH_ENABLE=1
 export QINTOPIA_DAILY_DIGEST_PUBLISHER_BIN=/home/ubuntu/qintopia-msg-sidecar/target/release/qintopia-message-sidecar
 ```
 
-Configure QWeather lookup for 二花:
+### 二花天气工具
 
-```bash
-/home/ubuntu/.hermes/hermes-agent/venv/bin/python -m pip install hefeng-qweather-mcp==0.5.0
-mkdir -p /home/ubuntu/.hermes/profiles/erhua/secrets
-openssl genpkey -algorithm ED25519 \
-  -out /home/ubuntu/.hermes/profiles/erhua/secrets/qweather-ed25519-private.pem
-chmod 600 /home/ubuntu/.hermes/profiles/erhua/secrets/qweather-ed25519-private.pem
-openssl pkey -pubout \
-  -in /home/ubuntu/.hermes/profiles/erhua/secrets/qweather-ed25519-private.pem \
-  -out /home/ubuntu/.hermes/profiles/erhua/secrets/qweather-ed25519-public.pem
+使用[共享天气包](../../../qintopia-weather/README.md)和[发布依赖](../../../../mcp/weather-provider/README.md)。二花 Profile 维持原有工具登记。设置
+`QINTOPIA_ERHUA_WEATHER_MOUNT=0` 后重载插件卸载，恢复为 `1`
+后重新登记。登记不授予查询权限，缺少许可时工具检查与实际调用都拒绝。
+`QINTOPIA_ERHUA_WEATHER_ACCESS_FILE`
+指向本机受保护、独立于版本的许可文件。文件必须是绝对路径、仅属主可读写的普通文件，属主是运行用户或 root。只接受
+`enabled`、`paused`、`revoked`
+之一。每次执行和返回前重读，文件缺失、异常或变更均拒绝。卸载前先撤权，重挂不修改许可。重新授权后仅通过当前注册入口发起新查询。重载需替换旧注册表，不能让旧进程继续接单。其他 Profile 的配置不使用二花的许可。授权操作由受信运行配置管理者执行，原子替换，不借用知识库权限授予天气。空间策略启用时仍须通过原校验。仅在隔离环境模拟授权，禁止随代码部署自动写入
+`enabled`。聊天工具撤下不关闭独立后台。
 
-export HEFENG_API_HOST='...QWeather API host...'
-export HEFENG_PROJECT_ID='...QWeather project id...'
-export HEFENG_KEY_ID='...QWeather JWT credential id...'
-export HEFENG_PRIVATE_KEY_PATH=/home/ubuntu/.hermes/profiles/erhua/secrets/qweather-ed25519-private.pem
-export QINTOPIA_WEATHER_LOCATION=108.5666545,34.0261288
-export QINTOPIA_WEATHER_LOCATION_NAME=秦托邦·栗峪口
-export QINTOPIA_WEATHER_QWEATHER_CITY=鄠邑区
-```
+### Other tools
 
 Any profile can use the Dify read tools when this plugin is installed for that profile
 and its `config.yaml` includes `toolsets: [qintopia]`. For non-WenYuanGe profiles, leave

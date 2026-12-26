@@ -118,8 +118,11 @@ optional_env:
     prompt: "Daily digest publisher binary"
     password: false
   - name: HEFENG_API_HOST
-    description: "QWeather API host for hefeng-qweather-mcp"
+    description: "QWeather API host for the official HTTP adapter"
     prompt: "QWeather API host"
+    password: false
+  - name: HEFENG_DEVELOPER_ID
+    description: "QWeather JWT issuer (developer id)"
     password: false
   - name: HEFENG_PROJECT_ID
     description: "QWeather JWT project id"
@@ -133,8 +136,14 @@ optional_env:
     description: "Path to QWeather Ed25519 private key"
     prompt: "QWeather private key path"
     password: false
+  - name: QINTOPIA_ERHUA_WEATHER_MOUNT
+    description: "Retain the Erhua weather registration (1) or unload (0) on reload"
+    password: false
+  - name: QINTOPIA_ERHUA_WEATHER_ACCESS_FILE
+    description: "Protected Erhua weather grant file, outside the release"
+    password: false
   - name: QINTOPIA_WEATHER_LOCATION
-    description: "Fixed Liyukou weather lon,lat; defaults to 108.5666545,34.0261288"
+    description: "Fixed Liyukou weather lon,lat; defaults to 108.5676333,34.0255444"
     prompt: "Qintopia weather coordinates"
     password: false
   - name: QINTOPIA_WEATHER_LOCATION_NAME
@@ -142,12 +151,10 @@ optional_env:
     prompt: "Qintopia weather location name"
     password: false
   - name: QINTOPIA_WEATHER_QWEATHER_CITY
-    description:
-      "QWeather city name used only for city-based warning and air-quality APIs;
-      defaults to 鄠邑区"
-    prompt: "QWeather city for weather warnings and air quality"
+    description: "QWeather city name used only for air quality; defaults to 鄠邑区"
+    prompt: "QWeather city for air quality"
     password: false
   - name: QINTOPIA_WEATHER_MCP_TIMEOUT_SECONDS
-    description: "Timeout guard for QWeather MCP package calls"
+    description: "Timeout guard for QWeather HTTP calls"
     prompt: "QWeather timeout seconds"
     password: false

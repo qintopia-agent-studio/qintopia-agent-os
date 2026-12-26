@@ -89,6 +89,9 @@ For pure RSS fallback, the selected RSS titles are recorded. For QunMind + RSS t
 only the RSS additions are recorded, so the history file suppresses repeated fallback
 items without becoming an owner of QunMind's public report freshness.
 
+天气 V2 保留
+`success`、`current`、`daily_forecast.periods`。仅预警或 AQI 可用且无可展示天气时沿用已有缺测提示。预报只覆盖部分时段时不可将局部温度当成全天极值。任务、目标和发送授权不变。
+
 ## Running it
 
 ### Fixture preview

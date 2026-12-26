@@ -4,6 +4,58 @@ This package owns the Agent-facing `qintopia_weather_lookup` capability.
 `skills/qintopia-tools` keeps only the Hermes registration shell and delegates weather
 calls here.
 
+## 天气 V2 能力卡
+
+居民在原会话向二花询问秦托邦天气。资讯服务归 Agent OS，维护人见
+[清单](manifest.yaml)。仅提供固定地点查询，单次操作会消耗供应商额度，不写库、不选群、不投递。播报计划、群发现、社区早报调度、小满独立旧实现和传感器均不随查询授权变更。
+
+| 组件             | 真实入口与约束                                                                                                                                                                                                     |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Profile / Plugin | [二花](../../agents/erhua/agent.yaml) 通过 [qintopia-tools](../qintopia-tools/variants/erhua/__init__.py) 注册唯一工具 `qintopia_weather_lookup`，核对当前挂载、单工具许可和适用的 `erhua.knowledge.public` 上限。 |
+| Skill / Tool     | 模型决定查询目标、数据组合、时间和是否需要补查。工具校验范围，禁止指定地点、地址、身份和凭据。程序不按生活场景路由。                                                                                               |
+| 共享包 / MCP     | 本包校验数据时效、计算覆盖与风险窗口。[weather-provider](../../mcp/weather-provider/README.md) 按方案 C 提供嵌入式适配，无独立 MCP 进程。                                                                          |
+| Workflow         | [咨询](../../workflows/erhua-consultation/workflow.yaml) 约束回复范围。[社区早报](../../workflows/erhua-morning-brief/weather.py) 与无发送脚本直接调用本包，单独验收。                                             |
+
+```mermaid
+flowchart TD
+    A[原会话与模型选择] --> B{已挂载并获准}
+    B -->|否| C[停止]
+    B -->|是| D{固定地点与参数有效}
+    E[既有后台读取或无发送渲染] --> D
+    D -->|否| C
+    D -->|是| F[仅请求所需的和风分项]
+    F --> G{有可补的实时或小时缺口}
+    G -->|是| H[限一次备用查询 保留主源证据]
+    G -->|否| I[按来源与时效计算可用范围]
+    H --> I
+    I --> J{当前入口仍获准}
+    J -->|否| C
+    J -->|是| K[返回可核实内容 缺口或不可用原因]
+```
+
+### P0 数据可信度和控制
+
+- 所有入口使用批准坐标。旧覆盖、地点名称或 AQI 区域不一致时停止查询并报告配置偏差。
+- `check_fn`
+  只服务工具发现。主源健康、授权和本次答复分别核验。静态检查不访问供应商，真实无发送探测须另获授权。
+- 观测过期上限 60 分钟，AQI 发布超过 120 分钟剔除，未提供发布时间须标明。分钟预报按更新时间和实际覆盖取舍。小时行按上海时区校验、去重，缺测不当成零。
+- 官方明确无结果才可报告无预警。过期、取消、异常或缺字段不得当成无预警。只把已验证的气象字段交给模型。
+- `healthy` 表示所需主源有效，`partial` 表示仅有部分主源证据，`degraded`
+  表示采用了备用数据，`unavailable`
+  表示没有足够的相关数据。分项状态须与问题覆盖一起读。`success`
+  和日摘要完整性均不代表主源整体健康。
+- 用脱敏请求引用关联来源、分项、观测时间、预报有效区间、生成时间与原因类别。不保存原消息、凭据或原始异常。
+- 仅二花聊天入口按 Profile 控制挂载和执行。撤权或暂停时不接新请求，在途结果返回前复核。改变挂载需刷新插件注册，旧处理函数失效。管理与机器变更另行授权。
+
+### P1 查询窗口
+
+模型从上下文决定要查哪些资料和指标。原 `query`、`intent`、`hours`
+保持兼容。滚动窗口与自然日摘要分开。显式时段仅允许从今天到明天结束，进行中的时段从当前时间计算，过去部分不可补造。常规滚动查询 1 至 24 小时。逐项注明盲区，不能把早晨数据外推全天。播报文案保留为既有后台输出，不约束模型的自然对话。
+
+### 验收与回退
+
+在同一隔离 Profile 验证挂载、暂停、恢复、撤权、卸载、重挂和重新授权。检查 GIS、知识库、其他 Profile 和后台。检查完整、缺测、双源故障、跨日和同一目标不同说法；模拟计划和真实模型验收分开记录。按同一不可变制品身份恢复代码与依赖，保留已撤销的权限。旧版本缺包时仍需标为降级。详见[故障记录](../../docs/reports/2026-12-27-weather-v2.md)。
+
 ## Capability
 
 - fixed Qintopia location weather lookup only
@@ -16,8 +68,8 @@ calls here.
 
 - `skills/qintopia-weather` owns Qintopia policy: fixed Qintopia location, member-safe
   payload, forbidden capabilities, and fallback wording.
-- `mcp/weather-provider` owns the provider adapter contract: QWeather/Open-Meteo fetch,
-  timeout, normalization, error, and secret boundaries.
+- `mcp/weather-provider` owns the provider adapter contract: QWeather fetch, timeout,
+  normalization, error, and secret boundaries.
 - `skills/qintopia-tools/variants/erhua` owns only the current Hermes tool registration
   shell while production still loads that plugin.
 
@@ -27,18 +79,13 @@ calls here.
 - Do not expose typhoon, ocean, marine, tide, solar-radiation, POI, station-detail, or
   historical weather tools.
 - Do not put QWeather credentials or private keys in git.
-- Do not claim official warnings when fallback data is used.
+- Only the official alert response can confirm warning status. A fallback trend cannot
+  supply or erase official evidence.
 
 ## Fixed Location Policy
 
-Default lookups use QWeather coordinate/grid weather for the fixed `秦托邦·栗峪口` point
-`108.5666545,34.0261288`. This point is aligned to the public OpenStreetMap/Nominatim
-`栗峪口村` village node checked on 2026-07-06.
-
-This is not raw measured data from a 栗峪口 weather station. Until a stable public
-station id and API are confirmed, the primary source remains QWeather by fixed
-coordinates. QWeather city-based warning and air-quality calls still use `鄠邑区`
-through `QINTOPIA_WEATHER_QWEATHER_CITY`.
+批准点为秦托邦·栗峪口
+`108.5676333,34.0255444`（经度、纬度）。和风查询按接口要求将经纬度取两位小数。预警按固定点查，空气质量按鄠邑区查，不能将格点预报称为现场实测。
 
 ## Morning Broadcast Contract
 

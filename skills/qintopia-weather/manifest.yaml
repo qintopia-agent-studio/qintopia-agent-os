@@ -31,9 +31,9 @@ tags:
   - fixed-location
   - morning-broadcast
 next_actions:
-  - Move provider-specific QWeather and Open-Meteo calls behind mcp/weather-provider
-    when the provider adapter is implemented.
+  - Verify the embedded weather-provider adapter, release-local signer and approved
+    point in a clean candidate before any production activation.
   - Keep the qintopia-tools Hermes registration shell thin until profile bundles can
     load skill packages directly.
-  - Inventory the live Erhua 07:00 job and script hashes before a separate reviewed cron
-    cutover to the release-owned broadcast entrypoint.
+  - Keep the no-send rendering contract. Any future scheduled delivery requires a
+    separate shared group automation design and approval.

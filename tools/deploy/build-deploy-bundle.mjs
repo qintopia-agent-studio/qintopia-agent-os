@@ -253,6 +253,7 @@ const sourceFiles = [
   "skills/qintopia-weather/manifest.yaml",
   "skills/qintopia-weather/README.md",
   "skills/qintopia-weather/__init__.py",
+  "skills/qintopia-weather/scripts/health.py",
   "skills/qintopia-weather/plugin.yaml",
   "skills/qintopia-weather/scripts/qintopia-erhua-weather-broadcast.py",
   "skills/erhua-csv/manifest.yaml",
@@ -276,6 +277,8 @@ const sourceFiles = [
   "mcp/qintopia-sensors/subscription.py",
   "mcp/qintopia-sensors/sensors.py",
   "mcp/weather-provider/manifest.yaml",
+  "mcp/weather-provider/provider.py",
+  "mcp/weather-provider/requirements.lock",
   "mcp/weather-provider/README.md",
   "skills/qiwe/manifest.yaml",
   "skills/qiwe/README.md",
@@ -490,6 +493,60 @@ const copyDashboardArtifact = () => {
   return copied;
 };
 
+// The gateway and the brief can use different Python minors. Keep the signer
+// outside their import paths and include its files in the regular inventory.
+const copyWeatherDependencies = () => {
+  const root = "mcp/weather-provider";
+  const lock = path.join(repoRoot, root, "requirements.lock");
+  const staging = fs.mkdtempSync(path.join(os.tmpdir(), "weather-runtime-"));
+  const copied = [];
+  try {
+    for (const abi of ["311", "312", "313"]) {
+      const target = path.join(staging, abi);
+      run("python3", [
+        "-I",
+        "-m",
+        "pip",
+        "install",
+        "--disable-pip-version-check",
+        "--no-input",
+        "--no-compile",
+        "--only-binary=:all:",
+        "--require-hashes",
+        "--implementation",
+        "cp",
+        "--python-version",
+        abi,
+        "--platform",
+        "manylinux2014_x86_64",
+        "--target",
+        target,
+        "-r",
+        lock,
+      ]);
+      const walk = (directory, prefix = "") => {
+        for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+          const file = path.join(directory, entry.name);
+          const name = path.posix.join(prefix, entry.name);
+          if (entry.isDirectory()) walk(file, name);
+          else
+            copied.push(
+              copyPayloadFile(
+                file,
+                `${root}/vendor/cp${abi}/${name}`,
+                `dependency:weather/cp${abi}/${name}`
+              )
+            );
+        }
+      };
+      walk(target);
+    }
+    return copied;
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
+};
+
 const buildStartedAt = new Date().toISOString();
 const commitSha = process.env.GITHUB_SHA || gitOutput(["rev-parse", "HEAD"], "unknown");
 const branch =
@@ -506,6 +563,7 @@ const files = [
   ),
   ...collectVendoredYamlFiles().map(copyVendoredYamlFile),
   ...copyDashboardArtifact(),
+  ...copyWeatherDependencies(),
 ];
 
 run("tar", ["--no-xattrs", "-C", bundleDir, "-czf", archivePath, "payload"], {
