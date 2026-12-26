@@ -115,3 +115,6 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
 QINTOPIA_INTERNAL_CARD_ENABLE 仅在正式开放内部办理后设为 1。接入方与运行方使用同一资源别名。未关联住宿时仍可按四老师的内部指派处理，正式欢迎继续按原条件运行。
 
 后台日志中的 welcome_delivery_review 表示投递需核对，welcome_archive_review 表示附件需核对。使用原群和原申请核实，不能按失败重新群发。已完成申请再次更新时只做权威回读。
+
+本机验收使用 Python
+3.12，解释器路径不含空格，临时目录使用真实绝对路径。仓库级数据库冒烟检查使用[隔离测试指南](../../docs/testing/agent-guide.md)指定的独占测试实例。
