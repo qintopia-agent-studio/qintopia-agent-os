@@ -57,7 +57,8 @@ async fn applicable_stay(
     let rows = sqlx::query(&format!("SELECT c.*,events.preview,events.formal,a.revision AS application_revision,a.consent_version,a.field_hash,a.record_ref,
         EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_actions wa
             WHERE wa.case_id=c.id AND wa.phase='formal' AND wa.foundation_basis ? 'arrival_destination'
-              AND wa.status IN ('sending','unknown','succeeded','retryable')) AS formal_started,
+              AND (wa.status IN ('sending','unknown','succeeded','retryable')
+                OR (wa.status='cancelled' AND wa.attempt_id IS NOT NULL))) AS formal_started,
         v.projection,v.projection_hash,s.execution_epoch,t.id AS target,t.version AS target_version,t.building_code,t.namespace,t.conversation_ref,
         r.id AS route,r.version AS route_version,r.authority_person,r.authority_grant,r.resource_sha256,f.scope_id
         FROM qintopia_agent_os.welcome_cases c

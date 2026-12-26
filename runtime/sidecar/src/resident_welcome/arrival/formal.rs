@@ -138,14 +138,15 @@ pub(super) async fn check_history(
     let rows=sqlx::query("SELECT a.target_id,a.phase,a.part,a.status,a.foundation_basis,a.execution_epoch,a.receipt_hash,
             NOT EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_actions txt
                 WHERE txt.case_id=a.case_id AND txt.target_id=a.target_id AND txt.phase='formal' AND txt.part='text') AS text_unclaimed,
-            (a.status='retryable' AND a.receipt_hash IS NULL AND EXISTS(
+            (a.status IN ('retryable','cancelled') AND a.receipt_hash IS NULL AND EXISTS(
                 SELECT 1 FROM qintopia_agent_os.work_item_events e
                 WHERE e.work_item_id=a.work_item_id AND e.event_type='arrival_formal_result'
                 AND e.actor_type='system' AND e.data->>'status'='retryable'
                 AND e.data->>'attempt'=a.attempt_id::text AND e.data->>'part'=a.part)) AS not_sent
         FROM qintopia_agent_os.welcome_actions a JOIN qintopia_agent_os.welcome_targets t ON t.id=a.target_id
         WHERE a.case_id=$1 AND t.kind='building' AND (a.status IN ('claimed','sending','unknown','succeeded','failed')
-            OR (a.phase='formal' AND a.status='retryable' AND a.foundation_basis ? 'arrival_destination'))
+            OR (a.phase='formal' AND a.foundation_basis ? 'arrival_destination'
+                AND (a.status='retryable' OR (a.status='cancelled' AND a.attempt_id IS NOT NULL))))
         FOR SHARE OF a")
         .bind(case).fetch_all(&mut **tx).await?;
     // The host must claim before any external send. No text action means it
@@ -181,18 +182,17 @@ pub(super) async fn check_history(
             && basis["arrival_content"].is_object()
             && formal
             && (row.get::<bool, _>("text_unclaimed") || continuing_text);
+        // Compare the route separately from the attempt evidence below.
+        // A missing proof is a phase conflict, not a changed stay.
+        let stopped_attempt = matches!(state, "retryable" | "cancelled");
         ensure!(
             json!(row.get::<Uuid, _>("target_id")) == destination["target"]
                 && (prior.is_null()
                     || (prior["epoch"] == row.get::<i64, _>("execution_epoch")
-                        && same_destination(
-                            prior,
-                            destination,
-                            state == "retryable" || carry_image
-                        ))),
+                        && same_destination(prior, destination, stopped_attempt || carry_image))),
             "changed_stay_requires_review"
         );
-        if state == "retryable" {
+        if stopped_attempt {
             ensure!(
                 formal && !prior.is_null() && row.get::<bool, _>("not_sent"),
                 "arrival_phase_conflict"
@@ -431,6 +431,23 @@ pub(super) async fn begin(
         "awaiting_publish",
     )
     .await?;
+    // check_history locked the previous attempt and required its exact
+    // not_sent event. Cancellation alone never grants a fresh attempt.
+    let resume_cancelled: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_actions
+         WHERE case_id=$1 AND target_id=$2 AND phase='formal' AND part=$3 AND work_item_id=$4
+           AND status='cancelled' AND attempt_id IS NOT NULL AND receipt_hash IS NULL
+           AND foundation_basis ? 'arrival_destination' AND foundation_basis->>'tenant'=$5
+           AND foundation_basis->'arrival_content'=$6 FOR UPDATE)",
+    )
+    .bind(case)
+    .bind(target)
+    .bind(part)
+    .bind(work)
+    .bind(&scope.tenant)
+    .bind(&basis["arrival_content"])
+    .fetch_one(&mut **tx)
+    .await?;
     let attempt = Uuid::new_v4();
     // Only our own pre-channel not_sent result can cross an epoch. Require
     // the original attempt's audit and unchanged content, then replace the
@@ -442,22 +459,24 @@ pub(super) async fn begin(
             target_version=EXCLUDED.target_version,execution_epoch=EXCLUDED.execution_epoch,
             status='sending',fence=welcome_actions.fence+1,attempt_id=EXCLUDED.attempt_id,
             artifact_id=EXCLUDED.artifact_id,foundation_basis=EXCLUDED.foundation_basis,version=welcome_actions.version+1
-        WHERE welcome_actions.status IN ('prepared','cancelled','retryable') AND welcome_actions.work_item_id=EXCLUDED.work_item_id
+        WHERE (welcome_actions.status IN ('prepared','retryable') OR (welcome_actions.status='cancelled' AND $11))
+            AND welcome_actions.work_item_id=EXCLUDED.work_item_id
             AND (welcome_actions.execution_epoch=EXCLUDED.execution_epoch OR (
-                welcome_actions.status='retryable' AND welcome_actions.execution_epoch<EXCLUDED.execution_epoch
+                welcome_actions.status IN ('retryable','cancelled') AND welcome_actions.execution_epoch<EXCLUDED.execution_epoch
                 AND welcome_actions.receipt_hash IS NULL AND welcome_actions.foundation_basis ? 'arrival_destination'
                 AND welcome_actions.foundation_basis->'arrival_content'=EXCLUDED.foundation_basis->'arrival_content'))")
         .bind(case).bind(target).bind(part).bind(work).bind(basis["approval_ref"].as_str().map(Uuid::parse_str).transpose()?)
         .bind(current["destination"]["target_version"].as_i64()).bind(current["destination"]["epoch"].as_i64())
-        .bind(attempt).bind(artifact).bind(&basis).execute(&mut **tx).await?;
+        .bind(attempt).bind(artifact).bind(&basis).bind(resume_cancelled).execute(&mut **tx).await?;
     ensure!(updated.rows_affected() == 1, "arrival_phase_conflict");
     // A pre-existing task may share the legacy deduplication key. Never
     // take ownership of it or overwrite another executor's pending claim.
     let claimed = sqlx::query("UPDATE qintopia_agent_os.work_items SET status='processing',
         claimed_by=$2,locked_at=now(),claim_expires_at=now()+interval '5 minutes',attempts=attempts+1
         WHERE id=$1 AND requester_agent='erhua' AND target_agent='erhua'
-            AND status='awaiting_publish' AND claimed_by IS NULL")
-        .bind(work).bind(attempt.to_string()).execute(&mut **tx).await?;
+            AND (status='awaiting_publish' OR (status='cancelled' AND $3))
+            AND claimed_by IS NULL AND locked_at IS NULL AND claim_expires_at IS NULL")
+        .bind(work).bind(attempt.to_string()).bind(resume_cancelled).execute(&mut **tx).await?;
     ensure!(claimed.rows_affected() == 1, "arrival_phase_conflict");
     audit(
         tx,

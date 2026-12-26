@@ -337,7 +337,18 @@ pub(super) async fn checkin_only_archive() -> Result<()> {
             .fetch_one(&mut *hold)
             .await?;
             assert_eq!(cancelled, "cancelled");
-            hold.rollback().await?;
+            hold.commit().await?;
+            assert!(call(args.clone()).await.is_err());
+            // This fixture clears only the hold. Rebinding a person would
+            // advance the case version and is not equivalent to resuming.
+            sqlx::query("UPDATE qintopia_agent_os.welcome_cases SET manual_hold=false WHERE id=$1")
+                .bind(stay)
+                .execute(pool)
+                .await?;
+            assert_eq!(
+                call(json!({"operation":"context"})).await?["parts"],
+                json!({"image":"sent"})
+            );
             sent = call(args.clone()).await?;
             assert_eq!(sent["status"], "started");
             assert_ne!(sent["attempt"], verify["attempt"]);

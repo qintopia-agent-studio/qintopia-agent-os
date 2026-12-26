@@ -670,19 +670,35 @@ async fn confirmation_after_preview() -> Result<()> {
     assert_eq!(prepare(&f, 0).await?["status"], "awaiting_approval");
     let pair = artifacts(&f, 0).await?;
     assert_eq!(pair.len(), 2);
-    approve(&f, 0, &pair[0], reviewer).await?;
+    let card = pair
+        .iter()
+        .find(|item| item["kind"] == "welcome_card")
+        .unwrap();
+    let greeting = pair
+        .iter()
+        .find(|item| item["kind"] == "welcome_text")
+        .unwrap();
+    let approved = approve(&f, 0, card, reviewer).await?;
     assert_eq!(prepare(&f, 0).await?["status"], "awaiting_approval");
-    approve(&f, 0, &pair[1], reviewer).await?;
-    let mut args = image_request(&f, 0).await?;
-    let image = request(&f, 0, args.clone()).await?;
+    approve(&f, 0, greeting, reviewer).await?;
+    let original = image_request(&f, 0).await?;
+    let prior = request(&f, 0, original.clone()).await?;
     request(
         &f,
         0,
-        json!({"operation":"finish","phase":"formal","part":"image","attempt":image["attempt"],
-        "outcome":"sent","receipt":digest(b"confirmed")}),
+        json!({"operation":"finish","phase":"formal","part":"image",
+        "attempt":prior["attempt"],"outcome":"not_sent"}),
     )
     .await?;
-    // Restoring direct publication must not resurrect an older preview.
+    // Real revocation commits cancellation of the action and its work.
+    f.welcome
+        .foundation_revoke_approval(&f.tenant, reviewer, id(&approved["approval_ref"]), 1)
+        .await?;
+    assert_eq!(prepare(&f, 0).await?["status"], "awaiting_approval");
+    let states: (String, String) = sqlx::query_as("SELECT a.status,w.status
+        FROM qintopia_agent_os.welcome_actions a JOIN qintopia_agent_os.work_items w ON w.id=a.work_item_id
+        WHERE a.case_id=$1 AND a.phase='formal' AND a.part='image'").bind(case(&f,0)).fetch_one(pool).await?;
+    assert_eq!(states, ("cancelled".into(), "cancelled".into()));
     sqlx::query(update)
         .bind(&f.tenant)
         .bind(steward)
@@ -690,6 +706,41 @@ async fn confirmation_after_preview() -> Result<()> {
         .bind(None::<Uuid>)
         .execute(pool)
         .await?;
+    assert_eq!(context(&f, 0).await?["phase"], "formal");
+    assert!(
+        request(&f, 0, json!({"operation":"context","phase":"preview"}))
+            .await
+            .is_err()
+    );
+    assert!(request(&f, 0, original).await.is_err());
+    let mut args = image_request(&f, 0).await?;
+    // Neither a missing pre-channel proof nor different content can
+    // reactivate cancelled work, even with fresh publication rights.
+    for change in [
+        "UPDATE qintopia_agent_os.welcome_actions SET attempt_id=gen_random_uuid()",
+        "UPDATE qintopia_agent_os.welcome_actions SET foundation_basis=jsonb_set(foundation_basis,'{arrival_content}','{}')",
+    ] {
+        let mut tx = pool.begin().await?;
+        let changed=sqlx::query(&format!("{change} WHERE case_id=$1 AND phase='formal' AND part='image' AND status='cancelled'"))
+            .bind(case(&f,0)).execute(&mut *tx).await?;
+        assert_eq!(changed.rows_affected(),1);
+        let mut untrusted=args.clone();
+        untrusted["case_ref"]=json!(case(&f,0));
+        untrusted["profile"]=json!("erhua");
+        let denied=crate::resident_welcome::arrival::fixture_formal_begin(pool,&mut tx,&f.tenant,&untrusted)
+            .await.unwrap_err();
+        assert_eq!(denied.to_string(),"arrival_phase_conflict");
+        tx.rollback().await?;
+    }
+    let image = request(&f, 0, args.clone()).await?;
+    assert_ne!(image["attempt"], prior["attempt"]);
+    request(
+        &f,
+        0,
+        json!({"operation":"finish","phase":"formal","part":"image","attempt":image["attempt"],
+        "outcome":"sent","receipt":digest(b"confirmed")}),
+    )
+    .await?;
     let c = context(&f, 0).await?;
     assert_eq!(c["phase"], "formal");
     assert_eq!(c["parts"], json!({"image":"sent"}));
