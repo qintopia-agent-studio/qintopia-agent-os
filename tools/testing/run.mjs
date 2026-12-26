@@ -1,11 +1,8 @@
 #!/usr/bin/env node
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { batches, hasCargoConfig, runBatches } from "./cargo.mjs";
 import {
   HarnessError,
-  repoRoot,
   testingRoot,
   venvPython,
   venvPath,
@@ -16,7 +13,6 @@ import {
   makeRunId,
   writeJson,
   safeEnvironment,
-  pythonEnvironment,
   runProcess,
   runCount,
   commandForScenario,
@@ -96,7 +92,7 @@ async function business(selected) {
     errors: [],
     started_at: new Date().toISOString(),
   };
-  const workers = [context];
+  let database;
   let exitCode = 0;
   fs.writeFileSync(path.join(runDir, ".env"), "# Empty local test environment\n");
   writeJson(path.join(runDir, "context.json"), { run_id: runId, run_dir: runDir });
@@ -104,61 +100,33 @@ async function business(selected) {
   try {
     if (!fs.existsSync(venvPython)) throw new HarnessError("Run pnpm test:setup first");
     await checked([venvPython, "-c", "import pytest,allure"], { display: false });
-    const needsPostgres = selected.some((x) =>
-      x.scenario.requires.includes("postgres")
-    );
-    if (needsPostgres) {
+    const postgresCount = selected.filter(({ scenario }) =>
+      scenario.requires.includes("postgres")
+    ).length;
+    if (postgresCount) {
       await checked(
         ["cargo", "build", "--locked", "--manifest-path", "runtime/sidecar/Cargo.toml"],
         { timeoutMs: 900000 }
       );
-    }
-    const plan = batches(selected, hasCargoConfig(repoRoot, pythonEnvironment()));
-    if (plan.some((batch) => batch.length > 1)) {
-      const second = {
-        runId: runId + "-2",
-        runDir: ensureDir(path.join(runDir, "worker-2")),
-        allureResults: context.allureResults,
-      };
-      fs.writeFileSync(
-        path.join(second.runDir, ".env"),
-        "# Empty local test environment\n"
-      );
-      workers.push(second);
-    }
-    for (const [index, worker] of workers.entries()) {
-      if (wasInterrupted()) throw new HarnessError("Interrupted", 130);
-      if (workers.length > 1)
-        worker.tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "qt-"));
-      const count = plan.filter((batch) =>
-        batch[index]?.scenario.requires.includes("postgres")
-      ).length;
-      if (!count) continue;
-      const database = databaseSpec(worker);
-      worker.database = database;
+      database = databaseSpec(context);
       await startDatabase(database);
-      await migrateDatabase(database, worker);
-      if (count > 1) await prepareTemplate(database);
-      worker.databaseUrl = database.databaseUrl;
+      await migrateDatabase(database, context);
+      if (postgresCount > 1) await prepareTemplate(database);
+      context.databaseUrl = database.databaseUrl;
     }
-    async function prepare({ scenario }, lane) {
+    let used = false;
+    for (const { feature, scenario } of selected) {
       if (wasInterrupted()) throw new HarnessError("Interrupted", 130);
-      if (!scenario.requires.includes("postgres")) return;
-      const worker = workers[lane];
-      if (worker.used) await resetDatabase(worker.database);
-      worker.used = true;
-    }
-    async function execute({ feature, scenario }, lane, number) {
-      const worker = workers[lane];
       console.log(
-        `\n[${number}/${selected.length}] ${feature.name} · ${scenario.name}`
+        `\n[${summary.results.length + 1}/${selected.length}] ${feature.name} · ${scenario.name}`
       );
+      if (scenario.requires.includes("postgres")) {
+        if (used) await resetDatabase(database);
+        used = true;
+      }
       if (wasInterrupted()) throw new HarnessError("Interrupted", 130);
-      const junitFile = path.join(
-        worker.runDir,
-        scenario.id.replaceAll("/", "-") + ".xml"
-      );
-      const command = commandForScenario(feature, scenario, worker, junitFile);
+      const junitFile = path.join(runDir, scenario.id.replaceAll("/", "-") + ".xml");
+      const command = commandForScenario(feature, scenario, context, junitFile);
       const result = await runProcess(command.argv, {
         env: command.env,
         cwd: command.cwd,
@@ -208,7 +176,6 @@ async function business(selected) {
         name: scenario.name,
         status,
         counts,
-        worker: worker.runId,
         duration_ms: result.durationMs,
         boundary: scenario.boundary,
       };
@@ -218,51 +185,40 @@ async function business(selected) {
       summary.results.push(record);
       writeSummary(context, summary);
     }
-    await runBatches(plan, prepare, execute);
   } catch (error) {
     exitCode = wasInterrupted() || error.code === 130 ? 130 : 2;
     summary.errors.push(error.message);
     console.error(error.message);
   } finally {
-    for (const worker of workers) {
-      const { database } = worker;
-      try {
-        if (worker.tempDir) fs.rmSync(worker.tempDir, { recursive: true, force: true });
-      } catch (error) {
-        summary.errors.push("Temporary directory cleanup: " + error.message);
+    try {
+      if (database) {
+        const logs = await runProcess(
+          [...database.base, "logs", "--no-color", "postgres"],
+          { env: database.composeEnv, display: false, timeoutMs: 15000 }
+        );
+        fs.writeFileSync(
+          path.join(runDir, "postgres.log"),
+          sanitizeText(logs.stdout + logs.stderr)
+        );
+      }
+    } catch (error) {
+      summary.errors.push("PostgreSQL log: " + error.message);
+      if (exitCode !== 130) exitCode = 2;
+    }
+    try {
+      const cleanup = await stopDatabase(database);
+      summary.cleanup = cleanup;
+      if (
+        cleanup.error ||
+        (cleanup.owned && cleanup.downCode !== 0) ||
+        cleanup.volumeRemoved === false
+      ) {
+        summary.errors.push(cleanup.error || "Database cleanup incomplete");
         if (exitCode !== 130) exitCode = 2;
       }
-      try {
-        if (database) {
-          const logs = await runProcess(
-            [...database.base, "logs", "--no-color", "postgres"],
-            { env: database.composeEnv, display: false, timeoutMs: 15000 }
-          );
-          fs.writeFileSync(
-            path.join(worker.runDir, "postgres.log"),
-            sanitizeText(logs.stdout + logs.stderr)
-          );
-        }
-      } catch (error) {
-        summary.errors.push("PostgreSQL log: " + error.message);
-        if (exitCode !== 130) exitCode = 2;
-      }
-      try {
-        const cleanup = await stopDatabase(database);
-        if (worker === context) summary.cleanup = cleanup;
-        else summary.second_cleanup = cleanup;
-        if (
-          cleanup.error ||
-          (cleanup.owned && cleanup.downCode !== 0) ||
-          cleanup.volumeRemoved === false
-        ) {
-          summary.errors.push(cleanup.error || "Database cleanup incomplete");
-          if (exitCode !== 130) exitCode = 2;
-        }
-      } catch (error) {
-        summary.errors.push("Cleanup: " + error.message);
-        if (exitCode !== 130) exitCode = 2;
-      }
+    } catch (error) {
+      summary.errors.push("Cleanup: " + error.message);
+      if (exitCode !== 130) exitCode = 2;
     }
     // Complete the inventory in catalog order, after database cleanup. An
     // interrupted reset can leave the following test without a result.

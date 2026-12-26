@@ -529,19 +529,69 @@ export function databaseSpec({ runId, runDir }) {
   return { project, volume, composeEnv, base, runDir, runId };
 }
 
+// Resolve the Compose service once. A replacement container must never
+// inherit the authority to run commands for this test session.
+async function databaseContainer({ base, composeEnv, runId }) {
+  const options = { env: composeEnv, timeoutMs: 15_000, display: false };
+  const ps = await runProcess(
+    [...base, "ps", "--no-trunc", "--quiet", "postgres"],
+    options
+  );
+  const id = ps.stdout.trim();
+  if (
+    ps.code !== 0 ||
+    ps.timedOut ||
+    ps.outputTooLarge ||
+    ps.interrupted ||
+    !/^[0-9a-f]{64}$/.test(id)
+  )
+    throw new HarnessError("Expected one disposable PostgreSQL container");
+  const labels = await runProcess(
+    [
+      "docker",
+      "inspect",
+      "--type=container",
+      "--format",
+      '{{index .Config.Labels "com.qintopia.local-testing.owner"}} {{index .Config.Labels "com.qintopia.local-testing.run-id"}}',
+      id,
+    ],
+    options
+  );
+  if (
+    labels.code !== 0 ||
+    labels.timedOut ||
+    labels.outputTooLarge ||
+    labels.interrupted ||
+    labels.stdout.trim() !== "local-business-testing " + runId
+  )
+    throw new HarnessError("Database container ownership mismatch");
+  return id;
+}
+
 export async function startDatabase(database) {
   const { base, composeEnv, runId, runDir } = database;
   const up = await runProcess([...base, "up", "--detach", "--wait", "postgres"], {
     env: composeEnv,
     timeoutMs: 180_000,
   });
-  if (up.code !== 0) throw new HarnessError("PostgreSQL container failed to start");
-  const portResult = await runProcess([...base, "port", "postgres", "5432"], {
+  if (up.code !== 0 || up.timedOut || up.outputTooLarge || up.interrupted)
+    throw new HarnessError("PostgreSQL container failed to start");
+  const id = await databaseContainer(database);
+  database.psql = ["docker", "exec", id, "psql"];
+  const portResult = await runProcess(["docker", "port", id, "5432/tcp"], {
     env: composeEnv,
     timeoutMs: 15_000,
   });
-  const port = Number(portResult.stdout.trim().match(/:(\d+)\s*$/m)?.[1] ?? 0);
-  if (portResult.code !== 0 || !Number.isInteger(port) || port < 1 || port > 65535) {
+  const port = Number(portResult.stdout.trim().match(/^127\.0\.0\.1:(\d+)$/)?.[1] ?? 0);
+  if (
+    portResult.code !== 0 ||
+    portResult.timedOut ||
+    portResult.outputTooLarge ||
+    portResult.interrupted ||
+    !Number.isInteger(port) ||
+    port < 1 ||
+    port > 65535
+  ) {
     throw new HarnessError("could not resolve the PostgreSQL loopback port");
   }
   const databaseUrl = `postgres://postgres:postgres@127.0.0.1:${port}/qintopia_test?sslmode=disable`;
@@ -590,11 +640,7 @@ export async function migrateDatabase(database, runContext) {
 export async function databaseSql(database, name, ...sql) {
   const result = await runProcess(
     [
-      ...database.base,
-      "exec",
-      "-T",
-      "postgres",
-      "psql",
+      ...database.psql,
       "-U",
       "postgres",
       "-d",
@@ -654,6 +700,7 @@ export async function resetDatabase(database) {
     await databaseSql(
       database,
       "postgres",
+      "ALTER DATABASE qintopia_test IS_TEMPLATE false",
       "DROP DATABASE qintopia_test",
       "CREATE DATABASE qintopia_test"
     );
@@ -746,9 +793,6 @@ export function commandForScenario(feature, scenario, runContext, junitFile) {
     QINTOPIA_OPERATIONS_APPLY_SMOKE_ENABLE: "1",
   };
   const env = pythonEnvironment({ ...baseEnv });
-  if (runContext.tempDir && scenario.executor === "cargo") {
-    for (const key of ["TMPDIR", "TEMP", "TMP"]) env[key] = runContext.tempDir;
-  }
   if (target.pythonpath?.length)
     env.PYTHONPATH = target.pythonpath
       .map((entry) => assertRelativePath(entry, "pythonpath"))

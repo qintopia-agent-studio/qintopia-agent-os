@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { batches, hasCargoConfig, runBatches } from "../cargo.mjs";
 import test from "node:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -11,6 +10,7 @@ import {
   safeEnvironment,
   runProcess,
   databaseSpec,
+  startDatabase,
   repoRoot,
   runDirectory,
   createAllureResult,
@@ -177,11 +177,70 @@ test("legacy QiWe tests get only their declared import directory", () => {
   assert.equal(command.cwd, path.join(repoRoot, "skills/qiwe"));
 });
 
+test("only a unique owned database container with one loopback port may receive SQL", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "database-client-"));
+  try {
+    const id = "a".repeat(64);
+    const stub = path.join(root, "docker");
+    fs.writeFileSync(
+      stub,
+      `#!/bin/sh
+case "$1" in
+  compose)
+    case "$6" in
+      up) exit 0 ;;
+      ps) printf '%s\\n' "$IDS" ;;
+      *) exit 92 ;;
+    esac ;;
+  inspect) printf '%s\\n' "$LABELS" ;;
+  port) [ "$2" = "$EXPECTED_ID" ] || exit 93
+        printf '%s\\n' "$BIND" ;;
+  exec) [ "$2" = "$EXPECTED_ID" ] || exit 94
+        echo query >> "$TRACE"
+        echo 1 ;;
+  *) exit 95 ;;
+esac
+`,
+      { mode: 0o700 }
+    );
+    const trace = path.join(root, "queries");
+    const start = (values = {}) => {
+      const db = databaseSpec({ runId: "trial", runDir: root });
+      Object.assign(db.composeEnv, {
+        PATH: root,
+        IDS: id,
+        EXPECTED_ID: id,
+        LABELS: "local-business-testing trial",
+        BIND: "127.0.0.1:54322",
+        TRACE: trace,
+        ...values,
+      });
+      return startDatabase(db);
+    };
+    await assert.rejects(start({ IDS: "" }), /Expected one/);
+    await assert.rejects(start({ IDS: id + "\n" + "b".repeat(64) }), /Expected one/);
+    await assert.rejects(
+      start({ LABELS: "local-business-testing other" }),
+      /ownership mismatch/
+    );
+    await assert.rejects(start({ BIND: "0.0.0.0:54322" }), /loopback port/);
+    await assert.rejects(
+      start({ BIND: "0.0.0.0:54322\n127.0.0.1:54322" }),
+      /loopback port/
+    );
+    assert.ok(!fs.existsSync(trace));
+    assert.equal((await start()).port, 54322);
+    assert.equal(fs.readFileSync(trace, "utf8"), "query\n");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a foreign database ownership marker prevents reset before any mutation", async () => {
   const database = {
     runId: "this-run",
     composeEnv: safeEnvironment(),
-    base: [
+    psql: [
       process.execPath,
       "-e",
       `
@@ -195,149 +254,36 @@ test("a foreign database ownership marker prevents reset before any mutation", a
   await assert.rejects(resetDatabase(database), /marker mismatch; refusing reset/);
 });
 
-test("only pair adjacent exact Postgres tests and always use native Cargo", () => {
+test("exact database scenarios retain the native Cargo command and environment", () => {
   const { catalog } = validateCatalog();
-  const selected = selectScenarios(catalog)
-    .filter(
-      ({ scenario: s }) =>
-        s.executor === "cargo" &&
-        s.requires.includes("postgres") &&
-        s.target.features?.join() === "postgres-integration-tests"
-    )
-    .slice(0, 5);
-  assert.equal(selected.length, 5);
-  const plan = batches(selected, false);
-  assert.deepEqual(
-    plan.map((b) => b.length),
-    [1, 2, 2]
+  const cases = selectScenarios(catalog).filter(
+    ({ scenario }) =>
+      scenario.executor === "cargo" && scenario.requires.includes("postgres")
   );
-  assert.deepEqual(plan.flat(), selected);
-  assert.ok(batches(selected, true).every((b) => b.length === 1));
-  for (const { feature, scenario } of selected) {
+  assert.ok(cases.length > 0);
+  for (const { feature, scenario } of cases) {
     const { argv, env, cwd } = commandForScenario(feature, scenario, {
       runId: "trial",
       runDir: "/tmp/trial",
     });
+    const { target } = scenario;
     assert.deepEqual(argv, [
       "cargo",
       "test",
       "--locked",
       "--manifest-path",
-      scenario.target.manifest,
+      target.manifest,
       "--features",
-      "postgres-integration-tests",
-      scenario.target.filter,
-      ...scenario.target.args,
+      (target.features ?? []).join(","),
+      target.filter,
+      ...target.args,
     ]);
     assert.equal(env.QINTOPIA_TEST_SCENARIO_ID, scenario.id);
-    assert.equal(cwd, repoRoot);
+    assert.equal(env.QINTOPIA_TEST_RUN_ID, "trial");
+    for (const key of ["TMPDIR", "TEMP", "TMP"])
+      assert.equal(env[key], process.env[key]);
+    assert.equal(cwd, target.cwd ? path.resolve(repoRoot, target.cwd) : repoRoot);
   }
-  for (const modify of [
-    (s) => {
-      s.executor = "unittest";
-    },
-    (s) => {
-      s.requires = ["rust"];
-    },
-    (s) => {
-      s.target.manifest = "another/Cargo.toml";
-    },
-    (s) => {
-      delete s.target.filter;
-    },
-    (s) => {
-      s.target.features = [];
-    },
-    (s) => {
-      s.target.args = ["--", "--include-ignored"];
-    },
-  ]) {
-    const mixed = structuredClone(selected.slice(0, 3));
-    modify(mixed[1].scenario);
-    assert.deepEqual(
-      batches(mixed, false).map((b) => b.length),
-      [1, 1, 1]
-    );
-  }
-});
-
-test("local and inherited Cargo settings retain Cargo's own launcher", () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cargo-test-config-"));
-  try {
-    fs.mkdirSync(path.join(root, "project", "src"), { recursive: true });
-    const sub = path.join(root, "project", "src");
-    const env = { HOME: path.join(root, "home") };
-    const inherited = hasCargoConfig(sub, env);
-    const link = path.join(root, "project", ".cargo");
-    fs.mkdirSync(link);
-    fs.writeFileSync(path.join(link, "config"), "[env]\n");
-    assert.ok(hasCargoConfig(sub, env));
-    fs.unlinkSync(path.join(link, "config"));
-    fs.mkdirSync(path.join(env.HOME, ".cargo"), { recursive: true });
-    fs.writeFileSync(path.join(env.HOME, ".cargo", "config.toml"), "[env]\n");
-    assert.ok(hasCargoConfig(sub, env));
-    assert.equal(hasCargoConfig(sub, { ...env, CARGO_HOME: "other" }), inherited);
-    fs.mkdirSync(path.join(sub, "other"));
-    fs.writeFileSync(path.join(sub, "other", "config.toml"), "[env]\n");
-    assert.ok(hasCargoConfig(sub, { ...env, CARGO_HOME: "other" }));
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("pairing overlaps database preparation but never two rebuilds, even after a failing build", async () => {
-  for (const failFirst of [false, true]) {
-    const prepared = new Set();
-    const launches = [];
-    const overlap = [];
-    let active;
-    await runBatches(
-      [["a"], ["b", "c"], ["d", "e"], ["f"]],
-      async (id, lane) => {
-        if (active) {
-          assert.notEqual(active.lane, lane);
-          overlap.push([active.id, id]);
-        }
-        prepared.add(id);
-      },
-      async (id, lane) => {
-        assert.equal(active, undefined);
-        assert.ok(prepared.delete(id));
-        active = { id, lane };
-        await new Promise((resolve) => setImmediate(resolve));
-        // Normal compilation failures produce a result, not a runner error.
-        launches.push([id, failFirst && id === "a" ? 101 : 0]);
-        active = undefined;
-      }
-    );
-    assert.deepEqual(overlap, [
-      ["b", "c"],
-      ["c", "d"],
-      ["d", "e"],
-    ]);
-    assert.deepEqual(
-      launches,
-      [..."abcdef"].map((id) => [id, failFirst && id === "a" ? 101 : 0])
-    );
-  }
-});
-
-test("failed advance reset waits for the active test and stops the next launch", async () => {
-  const completed = [];
-  await assert.rejects(
-    runBatches(
-      [["a", "b"]],
-      async (id) => {
-        if (id === "b") throw new Error("foreign marker");
-      },
-      async (id) => {
-        await new Promise((resolve) => setImmediate(resolve));
-        completed.push(id);
-      }
-    ),
-    /foreign marker/
-  );
-  assert.deepEqual(completed, ["a"]);
 });
 
 test("database metadata that cannot be cloned requires migration, unknown metadata blocks reuse", async () => {
@@ -345,7 +291,7 @@ test("database metadata that cannot be cloned requires migration, unknown metada
     const database = {
       runId: "owner",
       composeEnv: safeEnvironment(),
-      base: [
+      psql: [
         process.execPath,
         "-e",
         `
@@ -370,7 +316,7 @@ test("template reset checks both the old and the new ownership marker", async ()
   const database = {
     runId: "owner",
     composeEnv: safeEnvironment(),
-    base: [
+    psql: [
       process.execPath,
       "-e",
       `
@@ -396,7 +342,7 @@ test("interrupt stops both active process groups without waiting for their timeo
     const reset = resetDatabase({
       runId: "owned",
       composeEnv: safeEnvironment(),
-      base: [process.execPath, "-e", "setInterval(() => {}, 60000)", "--"],
+      psql: [process.execPath, "-e", "setInterval(() => {}, 60000)", "--"],
     }).then(() => 0, err => err.code);
     const pending = [1, 2].map(() => runProcess(
       [process.execPath, "-e", "setInterval(() => {}, 60000)"],
