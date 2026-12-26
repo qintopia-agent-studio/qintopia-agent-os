@@ -327,7 +327,15 @@ for (const code of [130, 137, 143]) {
 const blockingHarness = `
   if (process.ppid !== Number(process.env.STEP_PID)) process.exit(8);
   console.log(process.argv.slice(1).join(" "));
-  process.on("SIGTERM", () => { console.log("cleaned"); process.exit(130); });
+  // Inherited stdout can stay open after the step exits. Check parentage
+  // after a non-instant cleanup, independently of when spawnSync returns.
+  process.once("SIGTERM", () => {
+    setTimeout(() => {
+      if (process.ppid !== Number(process.env.STEP_PID)) process.exit(9);
+      console.log("cleaned");
+      process.exit(130);
+    }, 150);
+  });
   setTimeout(() => { console.log("expired"); process.exit(1); }, 3000);
   process.kill(process.ppid, process.env.SIGNAL);
 `;
@@ -335,7 +343,7 @@ for (const [signal, code] of [
   ["SIGINT", 130],
   ["SIGTERM", 143],
 ]) {
-  for (const feature of ["all", testUnion]) {
+  for (const feature of ["all", "comfort-reminder", testUnion]) {
     const step = spawnSync(
       "bash",
       [

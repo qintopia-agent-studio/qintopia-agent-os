@@ -36,6 +36,10 @@
 - 正常执行舒适提醒 `20261226213745-f103f9bfe0` 和早报 `20261226213753-508c532f97`
   共 24.90 秒。6 个场景、92 项通过，零跳过。与全量对照逐项匹配，两个临时卷已删除。
 
+[第三轮复核][cleanup]在临时副本去掉退出等待。原用例仍能通过继承的输出管道读到完成标记，错误地通过。
+
+让模拟清理持续 150 毫秒，结束前核对父进程。对全量、单包、双包各发两种信号。去掉等待的 6 组均失去父进程，保留等待的 6 组均完成清理。
+
 ## 隔离验证
 
 - 对照 `9612379d`、`9c73c038` 和 `4a14da8e`
@@ -54,6 +58,8 @@
 本地 `check:pr:auto`
 首次复验在本文的链接行触发 MD013。使用引用链接后重跑，保留原有行长校验。
 
+[cleanup]:
+  https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/821#discussion_r5062944502
 [delay]:
   https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/821#discussion_r5062905103
 [bash]: https://man7.org/linux/man-pages/man1/bash.1.html
