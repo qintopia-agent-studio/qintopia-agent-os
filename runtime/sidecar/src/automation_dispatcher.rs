@@ -66,7 +66,8 @@ pub async fn run(cli: &Cli, options: DispatcherOptions) -> Result<()> {
     db::run_migrations(&pool).await?;
 
     loop {
-        let report = dispatch_once(&pool, Utc::now(), &options, agent_turn_runtime_ready).await?;
+        let report =
+            dispatch_once(&pool, Utc::now(), &options, agent_turn_runtime_ready, None).await?;
         info!(
             scanned = report.scanned,
             created = report.created,
@@ -87,6 +88,7 @@ async fn dispatch_once(
     now: DateTime<Utc>,
     options: &DispatcherOptions,
     agent_turn_runtime_ready: bool,
+    only_space: Option<Uuid>,
 ) -> Result<DispatchReport> {
     let mut tx = pool
         .begin()
@@ -135,6 +137,7 @@ async fn dispatch_once(
               AND automation.trigger_kind = 'schedule'
               AND automation.next_run_at IS NOT NULL
               AND automation.next_run_at <= $1
+              AND ($4::uuid IS NULL OR automation.space_id = $4)
               AND selected.capability_key = ANY(business.allowed_capabilities)
               AND COALESCE(policy.policy_config->'capability_grants', '[]'::jsonb)
                   ? selected.capability_key
@@ -153,6 +156,7 @@ async fn dispatch_once(
         .bind(now)
         .bind(options.batch_size)
         .bind(agent_turn_runtime_ready)
+        .bind(only_space)
         .fetch_all(&mut *tx)
         .await
         .context("select due automation definitions")?
@@ -199,6 +203,7 @@ async fn dispatch_once(
               AND automation.trigger_kind = 'schedule'
               AND automation.next_run_at IS NOT NULL
               AND automation.next_run_at <= $1
+              AND ($4::uuid IS NULL OR automation.space_id = $4)
               AND selected.capability_key = ANY(business.allowed_capabilities)
               AND COALESCE(policy.policy_config->'capability_grants', '[]'::jsonb)
                   ? selected.capability_key
@@ -216,6 +221,7 @@ async fn dispatch_once(
         .bind(now)
         .bind(options.batch_size)
         .bind(agent_turn_runtime_ready)
+        .bind(only_space)
         .fetch_all(&mut *tx)
         .await
         .context("preview due automation definitions")?
@@ -358,7 +364,23 @@ pub(crate) async fn dispatch_once_for_integration_test(
     now: DateTime<Utc>,
     options: &DispatcherOptions,
 ) -> Result<()> {
-    dispatch_once(pool, now, options, false).await.map(|_| ())
+    dispatch_once(pool, now, options, false, None)
+        .await
+        .map(|_| ())
+}
+
+// Select the simulated group before locking or limiting the batch. A future
+// test clock must not advance other fixtures sharing the disposable database.
+#[cfg(all(test, feature = "postgres-integration-tests"))]
+pub(crate) async fn dispatch_space_for_integration_test(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+    options: &DispatcherOptions,
+    space: Uuid,
+) -> Result<()> {
+    dispatch_once(pool, now, options, false, Some(space))
+        .await
+        .map(|_| ())
 }
 
 pub(crate) fn schedule_idempotency_key(

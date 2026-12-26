@@ -4,7 +4,7 @@ use super::*;
 
 mod editions;
 mod publication;
-use crate::automation_dispatcher::{dispatch_once_for_integration_test, DispatcherOptions};
+use crate::automation_dispatcher::{dispatch_space_for_integration_test, DispatcherOptions};
 use crate::space_automation_execution::news::run_fixture;
 use chrono::Timelike;
 use chrono_tz::Asia::Shanghai;
@@ -180,6 +180,10 @@ impl News {
     }
 
     async fn dispatch(&self, now: DateTime<Utc>) -> Result<()> {
+        self.dispatch_space(self.space, now).await
+    }
+
+    async fn dispatch_space(&self, space: Uuid, now: DateTime<Utc>) -> Result<()> {
         let options = DispatcherOptions {
             once: true,
             apply: true,
@@ -188,7 +192,7 @@ impl News {
             poll_seconds: 1,
         };
         for _ in 0..2 {
-            dispatch_once_for_integration_test(&self.s.store.pool, now, &options).await?;
+            dispatch_space_for_integration_test(&self.s.store.pool, now, &options, space).await?;
         }
         Ok(())
     }

@@ -56,6 +56,31 @@ impl News {
             .fetch_one(pool)
         };
         let next = cursor().await?;
+        // A second eligible group is due at exactly the same simulated time.
+        // The unscoped dispatcher would advance it and enqueue a second job.
+        let other = self.save(create("AI 群", "07:30")).await?;
+        let other_id: Uuid = sqlx::query_scalar(
+            "UPDATE qintopia_agent_os.automation_definition_versions SET next_run_at=$3
+             WHERE space_id=$1 AND definition_key=$2 AND status='active' RETURNING id",
+        )
+        .bind(self.ai)
+        .bind(other["key"].as_str().unwrap())
+        .bind(next)
+        .fetch_one(pool)
+        .await?;
+        let other_state = || {
+            sqlx::query_as::<_, (DateTime<Utc>, i64)>(
+                "SELECT next_run_at, (SELECT count(*) FROM qintopia_agent_os.work_items
+                 WHERE space_id=$1 AND work_item_type='space_automation_run')
+                 FROM qintopia_agent_os.automation_definition_versions
+                 WHERE id=$2 AND space_id=$1 AND status='active'",
+            )
+            .bind(self.ai)
+            .bind(other_id)
+            .fetch_one(pool)
+        };
+        let before = other_state().await?;
+        assert_eq!(before, (next, 0));
         let view = json!({"view":"news_preview","group":"在地群","plan":plan["key"]});
         let sample =
             while_editing(self.s.ask(OWNER, QUERY, view.clone()), self.dispatch(next)).await?;
@@ -63,6 +88,7 @@ impl News {
         assert!(sample["text"].as_str().unwrap().starts_with("在地要闻"));
         let advanced = cursor().await?;
         assert!(advanced > next);
+        assert_eq!(other_state().await?, before);
 
         // An edition reserved after the proposal moves the proposed next
         // delivery. Even though the plan is unchanged, require a fresh preview.
@@ -309,12 +335,12 @@ impl News {
             .execute(pool)
             .await?;
             assert_eq!(rows.rows_affected(), 1);
-            slots.push((group, plan, target, title, id, due));
+            slots.push((group, plan, target, title, id, due, space));
         }
 
         let log = Arc::new(Mutex::new(Vec::new()));
-        for (i, (group, plan, target, title, id, due)) in slots.iter().enumerate() {
-            self.dispatch(*due).await?;
+        for (i, (group, plan, target, title, id, due, space)) in slots.iter().enumerate() {
+            self.dispatch_space(*space, *due).await?;
             let before = self.evidence(group, plan, *due).await?;
             let work: Uuid = serde_json::from_value(before["work_item"].clone())?;
             let sent = log.clone();
@@ -357,9 +383,9 @@ impl News {
         row["publish_date"] = json!("2025-01-07 07:10:00");
         row["title"] = json!("模拟科普基地推出周末活动");
         row["summary"] = json!(STORY);
-        for (i, (group, plan, _, _, _, due)) in slots.iter().take(2).enumerate() {
+        for (i, (group, plan, _, _, _, due, space)) in slots.iter().take(2).enumerate() {
             let next = *due + Duration::days(1);
-            self.dispatch(next).await?;
+            self.dispatch_space(*space, next).await?;
             let before = self.evidence(group, plan, next).await?;
             let work: Uuid = serde_json::from_value(before["work_item"].clone())?;
             let at = if i == 0 {
