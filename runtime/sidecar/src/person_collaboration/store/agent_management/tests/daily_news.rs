@@ -84,7 +84,7 @@ impl News {
             .await
     }
 
-    async fn publish(&self, group: &str, allow: bool) -> Result<Value> {
+    async fn preview_publication(&self, group: &str, allow: bool) -> Result<Value> {
         let op = if allow {
             "approve_publish"
         } else {
@@ -112,7 +112,17 @@ impl News {
         assert_eq!(p["status"], "awaiting_confirmation");
         assert_eq!(p["preview"]["group"], group);
         assert_eq!(p["preview"]["impact"]["operation"], op);
-        assert!(!p["reply"].as_str().unwrap().contains("确认管理"));
+        let text = p["reply"].as_str().context("missing preview")?;
+        assert_eq!(p["preview"]["display_text"], text);
+        assert!(text.contains(group) && text.contains("每日新闻") && text.contains("计划"));
+        assert!(!text.contains("确认管理"));
+        self.accept_preview(OWNER, &msg, text, &Uuid::new_v4().to_string())
+            .await?;
+        Ok(p)
+    }
+
+    async fn publish(&self, group: &str, allow: bool) -> Result<Value> {
+        self.preview_publication(group, allow).await?;
         let saved = self
             .reply(
                 OWNER,

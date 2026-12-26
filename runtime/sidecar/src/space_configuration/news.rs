@@ -178,12 +178,14 @@ pub(crate) async fn publication(tx: &mut Tx<'_>, manager: &Manager) -> Result<Pu
     // current owner explicitly authorized this exact binding and business.
     let row = sqlx::query(
         "SELECT p.id,p.version,p.policy_config,p.definition_digest,
-            decision.operation_id,decision.change
+            decision.operation_id,decision.change,decision.preview_accepted
          FROM qintopia_messages.conversations c
          LEFT JOIN qintopia_agent_os.space_policy_versions p ON p.space_id=c.id
               AND p.definition_key='default' AND p.status='active'
          LEFT JOIN LATERAL (
-             SELECT operation_id,change FROM qintopia_agent_os.agent_management_proposals
+             SELECT operation_id,change,
+                news_preview_accepted_at IS NOT NULL AND news_delivery_hash IS NOT NULL AS preview_accepted
+             FROM qintopia_agent_os.agent_management_proposals
               WHERE tenant_key=c.tenant_id AND confirmed_at IS NOT NULL
                 AND change->>'action'='news' AND change->>'space'=c.id::text
                 AND change#>>'{intent,operation}' IN ('approve_publish','revoke_publish')
@@ -199,6 +201,7 @@ pub(crate) async fn publication(tx: &mut Tx<'_>, manager: &Manager) -> Result<Pu
     let receipt = row.get::<Option<Value>, _>("change").unwrap_or(Value::Null);
     let listed = has_grant(&config);
     let allowed = listed
+        && row.get::<Option<bool>, _>("preview_accepted") == Some(true)
         && receipt["intent"]["operation"] == "approve_publish"
         && receipt["member"] == json!(manager.issuer)
         && receipt["binding"] == json!(manager.binding)

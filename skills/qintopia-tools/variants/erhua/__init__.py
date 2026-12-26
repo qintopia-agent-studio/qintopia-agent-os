@@ -194,6 +194,8 @@ def _person_foundation_plugin():
         _PERSON_FOUNDATION_PLUGIN = _load_skill_plugin(
             "person-foundation", "qintopia_person_foundation"
         )
+        # Share the already loaded local broker client with the QiWe adapter.
+        sys.modules["qintopia_person_foundation"] = _PERSON_FOUNDATION_PLUGIN
     return _PERSON_FOUNDATION_PLUGIN
 
 

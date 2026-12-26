@@ -142,7 +142,8 @@ _NEWS_HELP = {
     "management_prepare": (
         " 每日新闻用 action=news，先查有权群和计划。create 新建需 patch.time，当地 HH:mm。"
         "只有主管理员在有效范围内明确要求批准或撤销某群每日新闻发布，才单独使用 approve_publish 或 revoke_publish。"
-        "仅传 action、group、operation，先展示具体群、业务、许可变化和受影响计划数。本人下一条自然确认后回读，不索要群角色或上级批准。"
+        "仅传 action、group、operation。开通或撤销发布时，只将返回的 reply 原样作为整条私聊回复，不能增删、加引号或改写。"
+        "其中已有具体群、业务、许可变化和受影响计划数。本人下一条自然确认后回读，不索要群角色或上级批准。"
         "绑定、管理计划、批准发布是分开的操作。计划不能隐式开通发布，批准不立即发送。"
         "update 只传明确变更的字段，days 从周一 1 到周日 7，每日为全周，工作日为 1 到 5。"
         "skip_date 仅跳过指定当地日期，取消单次跳过用 update 的 clear_skip_date=true，二者互斥。"
@@ -434,6 +435,24 @@ def socket_call(request: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def record_news_preview(session: dict[str, str], *, display_hash: str, source_hash: str,
+                        delivery_hash: str) -> bool:
+    """Internal QiWe acknowledgement only. Never exposed to tool callers."""
+    if (os.environ.get(_NEWS_FLAG) != "1" or "management_prepare" not in _tools_for("erhua")
+            or os.environ.get("QINTOPIA_ERHUA_MANAGEMENT_PAUSED") == "1"):
+        return False
+    context = trusted_context(lambda: session)
+    if context["chat_type"] != "direct" or context["chat_id"] != context["sender_id"]:
+        return False
+    response = socket_call({
+        "operation": "person_foundation_news_delivery", "schema_version": 1,
+        "agent": "erhua", "tool": "management_prepare", "trusted_context": context,
+        "arguments": {"display_hash": display_hash, "source_hash": source_hash,
+                      "delivery_hash": delivery_hash},
+    })
+    return response.get("ok") is True and response.get("result") == {"recorded": True}
+
+
 def invoke(tool: str, arguments: dict[str, Any], *, agent_id: str,
            session_provider: Callable[[], dict[str, str]] = _gateway_session,
            transport: Callable[[dict[str, Any]], dict[str, Any]] = socket_call) -> dict[str, Any]:
@@ -489,6 +508,8 @@ def _management_error(code: str) -> dict[str, Any]:
         message = "请先查该群现有新闻计划，核对时段和版本。"
     elif code in ("news_invalid_settings", "news_invalid_schedule", "news_provider_unavailable"):
         message = "请核对可用新闻来源、时区、周期和模板范围。"
+    elif code == "news_preview_delivery_required":
+        message = "未能核实发布许可预览的发送回执，许可没有改变。请重新展示具体群和影响，等本人再次确认。"
     elif code == "news_publish_not_authorized":
         message = "本群每日新闻发布许可尚未生效。主管理员可在本人私聊中单独确认开通，不能用计划确认代替。"
     elif code == "news_space_approval_required":

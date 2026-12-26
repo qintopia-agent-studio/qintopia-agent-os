@@ -7,6 +7,94 @@ fn permission(group: &str, grant: bool) -> Value {
 }
 
 impl News {
+    pub(super) async fn accept_preview(
+        &self,
+        sender: &str,
+        event: &str,
+        text: &str,
+        receipt: &str,
+    ) -> Result<()> {
+        let payload = json!({"operation":"person_foundation_news_delivery","schema_version":1,"agent":"erhua",
+            "tool":PREPARE,"token":"fixture","trusted_context":{
+                "platform":"qiwe","chat_type":"direct","chat_id":sender,"sender_id":sender,
+                "message_id":event,"gateway_id":GATEWAY},
+            "arguments":{"display_hash":digest(text.as_bytes()),"source_hash":source_hash()?,
+                "delivery_hash":digest(receipt.as_bytes())}});
+        let saved = broker_invoke(
+            &self.s.store,
+            GATEWAY,
+            "erhua",
+            parse_broker_request(&serde_json::to_vec(&payload)?)?,
+        )
+        .await?;
+        assert_eq!(saved, json!({"recorded":true}));
+        Ok(())
+    }
+
+    async fn preview_evidence(&self, approve: &Value) -> Result<()> {
+        let s = &self.s;
+        let start = || s.message(OWNER, "开通在地群每日新闻");
+        let event = start().await?;
+        let p = s.call(OWNER, &event, PREPARE, approve.clone()).await?;
+        let text = p["reply"].as_str().unwrap();
+        assert!(text.contains("开通") && text.contains("不会立即发送"));
+        assert!(self
+            .accept_preview(PEER, &event, text, "wrong-owner")
+            .await
+            .is_err());
+        assert!(self
+            .accept_preview(OWNER, &event, &text.replace("在地群", "AI 群"), "altered")
+            .await
+            .is_err());
+        assert!(s
+            .call(
+                OWNER,
+                &event,
+                PREPARE,
+                json!({"action":"check_reply","display_hash":digest(text.as_bytes())})
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            self.reply(OWNER, "好的").await.unwrap_err().to_string(),
+            "news_preview_delivery_required"
+        );
+
+        // A receipt that arrived after the confirmation cannot legitimize it.
+        let event = start().await?;
+        let p = s.call(OWNER, &event, PREPARE, approve.clone()).await?;
+        let text = p["reply"].as_str().unwrap();
+        let answer = s.message(OWNER, "可以").await?;
+        self.accept_preview(OWNER, &event, text, "late").await?;
+        assert!(self
+            .accept_preview(OWNER, &event, text, "overwrite")
+            .await
+            .is_err());
+        assert_eq!(
+            s.call(OWNER, &answer, PREPARE, json!({"action":"check_reply"}))
+                .await
+                .unwrap_err()
+                .to_string(),
+            "news_preview_delivery_required"
+        );
+
+        let event = start().await?;
+        let p = s.call(OWNER, &event, PREPARE, approve.clone()).await?;
+        let text = p["reply"].as_str().unwrap();
+        assert!(self
+            .accept_preview(OWNER, &event, text, "late")
+            .await
+            .is_err());
+        self.accept_preview(OWNER, &event, text, "accepted").await?;
+        s.message(OWNER, "先等一下").await?;
+        assert_eq!(
+            self.reply(OWNER, "可以").await.unwrap_err().to_string(),
+            "management_reply_invalid"
+        );
+        assert!(self.news_policy().await?.is_null());
+        Ok(())
+    }
+
     async fn news_policy(&self) -> Result<Value> {
         let row = sqlx::query_scalar::<_, Value>(
             "SELECT policy_config FROM qintopia_agent_os.space_policy_versions
@@ -57,6 +145,7 @@ impl News {
             "news_publish_not_authorized"
         );
         assert!(self.news_policy().await?.is_null());
+        self.preview_evidence(&approve).await?;
         let mut mixed = approve.clone();
         mixed["patch"] = json!({"time":"08:00"});
         assert!(s.ask(OWNER, PREPARE, mixed).await.is_err());
@@ -92,8 +181,11 @@ impl News {
             .bind(enabled).execute(pool)
         };
         assert_eq!(set_machine(false).await?.rows_affected(), 1);
-        s.ask(OWNER, PREPARE, approve.clone()).await?;
-        let message = s.message(OWNER, "同意发布。").await?;
+        self.preview_publication("在地群", true).await?;
+        let message = s.message(OWNER, "可以。").await?;
+        // A subsequent message already persisted by the time the tool runs
+        // does not interrupt the original confirmation.
+        s.message(OWNER, "谢谢").await?;
         let confirm = json!({"action":"check_reply"});
         let saved = s.call(OWNER, &message, PREPARE, confirm.clone()).await?;
         assert_eq!(saved["policy_version"], 2);
@@ -137,6 +229,14 @@ impl News {
         // A refusal leaves the existing grant and plan untouched.
         let proposal = s.ask(OWNER, PREPARE, permission("在地群", false)).await?;
         assert_eq!(proposal["preview"]["impact"]["active_plans"], 1);
+        assert_eq!(
+            self.reply(OWNER, "确认撤销发布")
+                .await
+                .unwrap_err()
+                .to_string(),
+            "news_preview_delivery_required"
+        );
+        self.preview_publication("在地群", false).await?;
         assert_eq!(
             self.reply(OWNER, "先不撤销").await.unwrap_err().to_string(),
             "explicit_reply_required"
@@ -286,7 +386,7 @@ impl News {
         );
         sqlx::query("UPDATE qintopia_identity.person_identity_gateways SET scope_id=$3 WHERE tenant_key=$1 AND gateway_key=$2")
             .bind(&s.store.tenant).bind(GATEWAY).bind(original).execute(pool).await?;
-        s.ask(OWNER, PREPARE, permission("在地群", false)).await?;
+        self.preview_publication("在地群", false).await?;
         sqlx::query("UPDATE qintopia_agent_os.collaboration_appointments
             SET valid_from=clock_timestamp()-interval '1 day',valid_until=clock_timestamp()-interval '1 second'
             WHERE id=$1").bind(s.appointment).execute(pool).await?;

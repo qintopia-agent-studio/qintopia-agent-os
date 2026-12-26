@@ -1,4 +1,5 @@
 """Paired with the ignored management broker test. The peer simulates NATS and Hermes only."""
+import asyncio
 import json
 import os
 import sys
@@ -49,6 +50,29 @@ def main():
     owner, peer = "sim-owner", "sim-peer"
     assert turn(owner, "二花，我是你的管理员么", query, {"view": "self"})["role"] == "owner"
     if os.environ.get("QINTOPIA_ERHUA_DAILY_NEWS_MANAGEMENT") == "1":
+        # Exercise the actual private adapter path with a simulated HTTP boundary.
+        # No configured endpoint, token, external transport or contact lookup.
+        os.environ["HERMES_HOME"] = os.path.join(os.environ["HOME"], ".hermes/profiles/erhua")
+        sender = object.__new__(adapter.QiWeAdapter)
+        sender.qiwe = adapter.QiWeConfig(
+            guid="sim-device", bot_user_id="sim-receiver", send_enabled=True, contact_guard_enabled=False,
+        )
+
+        def deliver(proposal, *, chat=owner, raw=None, ok=True, suffix="", guid="sim-device"):
+            text = proposal["reply"] + suffix
+            posted = []
+
+            async def fake_post(body):
+                posted.append(body)
+                response = raw if raw is not None else {"code": 0, "data": {"msgUniqueIdentifier": str(uuid4())}}
+                return adapter.SendResult(success=ok, raw_response=response)
+
+            sender._post_qiwe_body = fake_post
+            result = asyncio.run(sender.send(chat, text, metadata={"chat_type": "direct", "guid": guid}))
+            assert len(posted) == 1 and result.success is ok
+            assert posted[0]["method"] == "/msg/sendText" and posted[0]["params"]["content"] == text
+            assert posted[0]["params"]["toId"] == chat
+
         # An in-scope owner has news management without a per-capability grant.
         assert turn(owner, "我给谁授权了？", query, {"view": "grants"})["grants"] == []
         groups = turn(owner, "我可以管理哪些群？", query, {"view": "groups"})["groups"]
@@ -71,7 +95,20 @@ def main():
         proposal = turn(owner, "允许在在地群发布每日新闻。", prepare, approve)
         assert proposal["preview"]["impact"]["active_plans"] == 0
         assert proposal["preview"]["after"]["publication_allowed"]
-        assert "确认管理" not in proposal["reply"]
+        assert "确认管理" not in proposal["reply"] and "在地群" in proposal["reply"]
+        assert proposal["reply"] == proposal["preview"]["display_text"]
+        deliver(proposal, ok=False)
+        deliver(proposal, raw={"dryRun": True})
+        deliver(proposal, raw={"code": 0, "data": {}})
+        deliver(proposal, raw={"data": {"msgUniqueIdentifier": "no-code"}})
+        deliver(proposal, raw={"code": False, "data": {"msgUniqueIdentifier": "wrong-type"}})
+        deliver(proposal, chat=peer)
+        deliver(proposal, guid="other-device")
+        deliver(proposal, suffix="改写过的内容")
+        assert turn(owner, "好的", prepare, confirm, ok=False)["code"] == "news_preview_delivery_required"
+        assert not turn(owner, "许可改变了吗？", query, listing)["publication_allowed"]
+        proposal = turn(owner, "我想再确认一下开通在地群新闻的影响。", prepare, approve)
+        deliver(proposal)
         approved = turn(owner, "同意发布。", prepare, confirm)
         assert approved["status"] == "publication_approved" and not approved["external_send_executed"]
         assert turn(owner, "现在能发了吗？", query, listing)["publication_allowed"]
@@ -137,6 +174,8 @@ def main():
         assert turn(peer, "现在能看吗？", query, listing, ok=False)["code"] == "management_scope_denied"
         preview = turn(owner, "撤销在地群每日新闻发布许可。", prepare, revoke)
         assert preview["preview"]["impact"]["active_plans"] == 1
+        assert "撤销" in preview["reply"] and "已启用 1 条" in preview["reply"]
+        deliver(preview, raw={"code": 200, "data": {"msgServerId": 1234567}})
         revoked = turn(owner, "确认撤销发布。", prepare, confirm)
         assert revoked["status"] == "publication_revoked" and not revoked["external_send_executed"]
         final = turn(owner, "确认一下还有什么计划？", query, listing)

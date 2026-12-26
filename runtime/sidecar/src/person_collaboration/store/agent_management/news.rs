@@ -9,6 +9,9 @@ use crate::daily_news::{
 use crate::space_configuration::news as space;
 use chrono::NaiveDate;
 
+mod delivery;
+pub(crate) use delivery::record_news_delivery;
+
 fn enabled(access: &Access) -> Result<()> {
     ensure!(
         daily_news::management_enabled()
@@ -90,8 +93,11 @@ pub(super) async fn reply_proof(tx: &mut Tx<'_>, tenant: &str, turn: &Turn) -> R
     };
     // Only the immediately preceding inbound turn can be the proposal. No
     // model-provided proposal key. A duplicate can only read its original receipt.
-    let (proof,operation):(String,Option<String>)=sqlx::query_as(
-        "SELECT p.proof_hash,p.change#>>'{intent,operation}' FROM qintopia_agent_os.agent_management_proposals p
+    let (proof, operation, delivered): (String, Option<String>, bool) = sqlx::query_as(
+        "SELECT p.proof_hash,p.change#>>'{intent,operation}',
+              p.news_delivery_hash IS NOT NULL AND p.news_preview_accepted_at IS NOT NULL
+              AND p.news_preview_accepted_at < $5
+         FROM qintopia_agent_os.agent_management_proposals p
          JOIN qintopia_messages.messages m ON m.id=p.operation_id AND m.tenant_id=p.tenant_key
          JOIN qintopia_messages.raw_events r ON r.id=m.raw_event_id
          WHERE p.tenant_key=$1 AND p.actor_hash=$2 AND m.sender_id=$3 AND m.chat_id=$3
@@ -102,7 +108,7 @@ pub(super) async fn reply_proof(tx: &mut Tx<'_>, tenant: &str, turn: &Turn) -> R
               JOIN qintopia_messages.raw_events nr ON n.raw_event_id=nr.id
               WHERE n.tenant_id=$1 AND n.platform='qiwe' AND n.chat_type='direct'
                AND n.sender_id=$3 AND n.chat_id=$3 AND n.id NOT IN (m.id,$4)
-               AND nr.received_at>=r.received_at)))
+               AND nr.received_at>=r.received_at AND nr.received_at<=$5)))
          ORDER BY p.confirmed_by_message IS NOT NULL DESC LIMIT 1 FOR UPDATE OF p",
     )
     .bind(tenant)
@@ -120,6 +126,12 @@ pub(super) async fn reply_proof(tx: &mut Tx<'_>, tenant: &str, turn: &Turn) -> R
                 .is_some_and(|o| operations.contains(&o)),
         "explicit_reply_required"
     );
+    if operation
+        .as_deref()
+        .is_some_and(|op| daily_news::PUBLICATION_ACTIONS.contains(&op))
+    {
+        ensure!(delivered, "news_preview_delivery_required");
+    }
     Ok(proof)
 }
 
@@ -199,6 +211,9 @@ pub(super) async fn resolve(
             "operation":operation,"plans_unchanged":true,"external_send_executed":false,
             "description":if allow {"仅允许本群每日新闻在满足执行条件时按计划发布，不会立即发送。"}else{
                 "本群全部每日新闻计划停止发布，保留设置和历史，其他业务许可不变。"}});
+        let display = delivery::render(g, old.allowed, allow, &impact)?;
+        p.change["display_hash"] = json!(digest(display.as_bytes()));
+        p.preview["display_text"] = json!(display);
         p.change["impact"] = impact.clone();
         p.preview["impact"] = impact;
         p.change["plans_hash"] = json!(digest(&serde_json::to_vec(&plans)?));

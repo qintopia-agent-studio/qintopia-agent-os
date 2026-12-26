@@ -19,6 +19,7 @@ mod news;
     all(test, feature = "postgres-integration-tests")
 ))]
 pub(crate) use news::authorize_news_execution;
+pub(crate) use news::record_news_delivery;
 mod review;
 #[cfg(all(test, feature = "postgres-integration-tests"))]
 mod tests;
@@ -59,6 +60,18 @@ struct Gateway {
 }
 
 impl Gateway {
+    fn actor_hash(&self, tenant: &str, sender: &str) -> Result<String> {
+        Ok(digest(&serde_json::to_vec(&json!([
+            tenant,
+            self.key,
+            self.version,
+            self.namespace,
+            self.scope,
+            self.source,
+            sender
+        ]))?))
+    }
+
     async fn load(tx: &mut Tx<'_>, tenant: &str, key: &str, source: String) -> Result<Self> {
         let row = sqlx::query(
             "SELECT g.namespace, g.version, g.scope_id,
@@ -251,15 +264,7 @@ async fn invoke_verified(
     let (mut tx, version, now) = store.begin().await?;
     let gateway = Gateway::load(&mut tx, &store.tenant, gateway, source).await?;
     ensure!(gateway.agent_active, "agent_tool_denied");
-    let actor_hash = digest(&serde_json::to_vec(&json!([
-        &store.tenant,
-        gateway.key,
-        gateway.version,
-        gateway.namespace,
-        gateway.scope,
-        gateway.source,
-        t.sender_id
-    ]))?);
+    let actor_hash = gateway.actor_hash(&store.tenant, &t.sender_id)?;
     let turn = Turn {
         gateway,
         actor_hash,

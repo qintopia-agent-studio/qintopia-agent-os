@@ -6,18 +6,40 @@
 [流程图、对话与停用](../../workflows/daily-news/README.md) ·
 [数据设计](../../runtime/postgres/docs/data-design/2026-12-26-daily-news.md)
 
+## PR 评审与部署归属
+
+[PR #817](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/817) 首版
+`b31f620c`
+的[轻量检查](https://github.com/qintopia-agent-studio/qintopia-agent-os/actions/runs/51963826651/job/160663018258)在重启影响预览处失败。以
+`6bf1d472`
+为比较基线本地复现，仅有两条登记清单未归类。清单由仓库校验使用，不是运行时配置。
+
+负责人已单独批准沿用 `deploy/restart-target-rules.yaml` 的 `no_restart_paths`，只补
+`skills/daily-news/manifest.yaml` 和
+`workflows/daily-news/workflow.yaml`。不扩大目录匹配，不新增任务、步骤、依赖、检查例外或发布动作。编辑提示词直接由 Sidecar 源码持有，避免文档单独修改改变运行逻辑。复核方式见[变更检查](../../skills/daily-news/README.md#变更检查)。
+
+本地复核两条清单单独变更时无重启目标。两个目录内新增的未归类模拟程序仍被拦截。编辑器源码命中
+`hermes-erhua` 和 `qintopia-system-services`，共享人员插件另涉及
+`hermes-anan`。本次只预览影响。
+
+- [预览证据](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/817#discussion_r5061130789)已补验。开通和撤销都要求平台明确受理完整私聊预览。发送失败、仅模拟、缺少明确成功码或消息编号、内容变化、接收人或设备不符均未改变许可。回执晚于确认以及重复使用回执也被拒绝。
+- [回复顺序](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/817#discussion_r5061130794)已补验。预览与确认之间插话会阻断确认。先说“可以”再说“谢谢”时，即使两条都已入库，前一条仍能确认，重复提交原消息只读回执。
+
+人员插件 24 项通过。QiWe 原有用例共 434 项，432 项通过，两项环境跳过。模拟私聊走二花工具注册、发送适配器、受保护的本机套接字和独占 PostgreSQL。真实微信私聊的会话传递和平台回执格式仍需单独验收。
+
 ## 本次模组清单
 
-| 类型和入口                                                                                                                                                                      | 变化                         | 调用和影响                                                                                 | 已验证行为                                                                             |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------- | ------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------- |
-| [二花 Profile](../../agents/erhua/agent.yaml) 与 [人员插件](../../skills/person-foundation/__init__.py)                                                                         | 扩展                         | 复用 QiWe 可信私聊。独立开关控制管理工具里的新闻参数                                       | 同一 Profile 挂载、卸载、重挂。旧入口拒绝调用，原身份查询和岸岸工具保留                |
-| [管理工具](../../skills/person-foundation/README.md#每日新闻扩展)                                                                                                               | 复用本人申请，扩展查询和提案 | 主管理员在有效范围内自动拥有管理权和最终业务审批权。委派按群、业务、动作、期限受限         | 没有额外群角色或单项授权仍可批准发布。普通委派不能批准、撤销或代确认                   |
-| [人员服务](../../runtime/sidecar/src/person_collaboration/store/agent_management/news.rs) 与 [群配置](../../runtime/sidecar/src/space_configuration/news.rs)                    | 新增新闻分支                 | 区分本人任职与委派资格。分别确认、保存并回读发布许可和计划                                 | 否定、过期、歧义和无发布许可均未启用。出样设置与确认保存一致。可恢复模板和取消单次跳过 |
-| [新闻源](../../runtime/sidecar/src/daily_news/provider.rs)                                                                                                                      | 新增                         | 私聊预览或正式执行按计划读取登记来源。首家为聚合数据 850                                   | 本地 HTTP 模拟请求、栏目、分页、拒绝响应和凭据隔离。未访问真实接口                     |
-| [编辑指引](../../skills/daily-news/news-editor/SKILL.md) 与 [筛选排版](../../runtime/sidecar/src/daily_news/editor.rs)                                                          | 新增                         | 模型一次选择候选和原文句子。程序校验时效、来源、排除、重复、条数和输出                     | 综合和 AI 默认上限各 15 条，可少发。篡改数字、增加路由字段和越界引用均拒绝             |
-| [群运营调度器](../../runtime/sidecar/src/automation_dispatcher.rs) 与 [计划](../../runtime/sidecar/src/daily_news/plans.rs)                                                     | 复用调度，新增计划读写       | 时间与启停只存自动化定义，选编设置存业务定义。调度器按期创建群运营工单                     | 同群早晚两期与另群工作日计划独立。重复调度只建一单，当日已预留后改时不重发             |
-| [执行器](../../runtime/sidecar/src/space_automation_execution/news.rs) 与 [迁移](../../runtime/postgres/migrations/202612260002_daily_news.sql)                                 | 新增执行分支和期次表         | 取数与发送前按原计划回执核验任职、群、许可、委派及机器条件。按群、计划和当地业务日唯一预留 | 并发只调用一次模拟发送器。超窗、暂停、撤权阻止发送。丢回执和中断不重试                 |
-| [能力注册](../../runtime/sidecar/src/operations.rs)、[冒烟用例](../../deploy/sidecar/scripts/operations-control-plane-smoke.sh) 与 [测试目录](../../tools/testing/catalog.json) | 扩展                         | 新能力默认关闭，仅允许系统群运营工单。沿用现有运行器                                       | 注册数量和调用边界通过。新闻专项 23 个场景全部通过，零跳过                             |
+| 类型和入口                                                                                                                                                                      | 变化                         | 调用和影响                                                                                 | 已验证行为                                                                               |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------- | ------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
+| [二花 Profile](../../agents/erhua/agent.yaml) 与 [人员插件](../../skills/person-foundation/__init__.py)                                                                         | 扩展                         | 复用 QiWe 可信私聊。独立开关控制管理工具里的新闻参数                                       | 同一 Profile 挂载、卸载、重挂。旧入口拒绝调用，原身份查询和岸岸工具保留                  |
+| [管理工具](../../skills/person-foundation/README.md#每日新闻扩展)                                                                                                               | 复用本人申请，扩展查询和提案 | 主管理员在有效范围内自动拥有管理权和最终业务审批权。委派按群、业务、动作、期限受限         | 没有额外群角色或单项授权仍可批准发布。普通委派不能批准、撤销或代确认                     |
+| [私聊回执](../../skills/qiwe/adapter.py) 与 [发布预览](../../runtime/sidecar/src/person_collaboration/store/agent_management/news/delivery.rs)                                  | 扩展原回复链路               | 仅经二花人员服务的内部回执入口，记录受理时间与摘要，不能授权或发消息                       | 按相同会话、账号和实际正文匹配。接收人、设备、正文不符及回执晚到或重复均不能作为审批依据 |
+| [人员服务](../../runtime/sidecar/src/person_collaboration/store/agent_management/news.rs) 与 [群配置](../../runtime/sidecar/src/space_configuration/news.rs)                    | 新增新闻分支                 | 区分本人任职与委派资格。分别确认、保存并回读发布许可和计划                                 | 否定、过期、歧义和无发布许可均未启用。出样设置与确认保存一致。可恢复模板和取消单次跳过   |
+| [新闻源](../../runtime/sidecar/src/daily_news/provider.rs)                                                                                                                      | 新增                         | 私聊预览或正式执行按计划读取登记来源。首家为聚合数据 850                                   | 本地 HTTP 模拟请求、栏目、分页、拒绝响应和凭据隔离。未访问真实接口                       |
+| [编辑指引](../../skills/daily-news/news-editor/SKILL.md) 与 [筛选排版](../../runtime/sidecar/src/daily_news/editor.rs)                                                          | 新增                         | 模型一次选择候选和原文句子。程序校验时效、来源、排除、重复、条数和输出                     | 综合和 AI 默认上限各 15 条，可少发。篡改数字、增加路由字段和越界引用均拒绝               |
+| [群运营调度器](../../runtime/sidecar/src/automation_dispatcher.rs) 与 [计划](../../runtime/sidecar/src/daily_news/plans.rs)                                                     | 复用调度，新增计划读写       | 时间与启停只存自动化定义，选编设置存业务定义。调度器按期创建群运营工单                     | 同群早晚两期与另群工作日计划独立。重复调度只建一单，当日已预留后改时不重发               |
+| [执行器](../../runtime/sidecar/src/space_automation_execution/news.rs) 与 [迁移](../../runtime/postgres/migrations/202612260002_daily_news.sql)                                 | 新增执行分支和期次表         | 取数与发送前按原计划回执核验任职、群、许可、委派及机器条件。按群、计划和当地业务日唯一预留 | 并发只调用一次模拟发送器。超窗、暂停、撤权阻止发送。丢回执和中断不重试                   |
+| [能力注册](../../runtime/sidecar/src/operations.rs)、[冒烟用例](../../deploy/sidecar/scripts/operations-control-plane-smoke.sh) 与 [测试目录](../../tools/testing/catalog.json) | 扩展                         | 新能力默认关闭，仅允许系统群运营工单。沿用现有运行器                                       | 注册数量和调用边界通过。新闻专项 23 个场景全部通过，零跳过                               |
 
 ## 复核方法与证据
 
@@ -50,8 +72,8 @@
 | 普通委派                       | 本人获授的群和动作可执行。不能代确认或取得发布审批权。群角色失效、委派过期或撤销后阻断。                               |
 | 编辑期间撤权                   | 分别撤销本群新闻发布和主管理员任职。两次均在发送前停止，预留数和发送次数均为零。重新批准后旧工单不重放。               |
 
-本机专项验收编号为 `20261226143228-998c0af191`。可用
-`pnpm test:report -- --run 20261226143228-998c0af191` 查阅本地结果。原始运行数据不入库。
+本机专项验收编号为 `20261226150446-31e617725a`。可用
+`pnpm test:report -- --run 20261226150446-31e617725a` 查阅本地结果。原始运行数据不入库。
 
 [news-permissions]:
   ../../runtime/sidecar/src/person_collaboration/store/agent_management/tests/daily_news/publication.rs

@@ -2044,6 +2044,40 @@ def _private_management_enabled() -> bool:
             and Path(os.getenv("HERMES_HOME", "")) == Path.home() / ".hermes/profiles/erhua")
 
 
+async def _record_news_preview(config: QiWeConfig, body: Dict[str, Any], result: SendResult) -> None:
+    """Only an accepted, account-bound private preview may support later consent."""
+    params = body["params"]
+    raw = result.raw_response
+    if (body["method"] != "/msg/sendText" or not config.send_enabled or result.success is not True
+            or not _private_management_enabled() or os.getenv("QINTOPIA_ERHUA_DAILY_NEWS_MANAGEMENT") != "1"
+            or not config.guid or not config.bot_user_id or params.get("guid") != config.guid
+            or not isinstance(raw, dict) or raw.get("dryRun") or raw.get("skipped")
+            or type(raw.get("code")) is not int or raw["code"] not in (0, 200)
+            or not isinstance(raw.get("data"), dict)):
+        return
+    data = raw["data"]
+    message = data.get("msgUniqueIdentifier") or data.get("msgServerId")
+    if (type(message) not in (int, str) or str(message) in ("", "0")
+            or len(str(message)) > 240 or any(c.isspace() for c in str(message))):
+        return
+    session = trusted_qiwe_turn_session()
+    if (session["conversation_type"] != "direct" or params["toId"] != session["conversation_id"]
+            or params["toId"] != session["requester_user_id"]):
+        return
+    foundation = sys.modules.get("qintopia_person_foundation")
+    if foundation is None:
+        return
+    source = f"{config.guid}\n{config.bot_user_id}"
+    recorded = await asyncio.to_thread(
+        foundation.record_news_preview, session,
+        display_hash=hashlib.sha256(params["content"].encode()).hexdigest(),
+        source_hash=hashlib.sha256(source.encode()).hexdigest(),
+        delivery_hash=hashlib.sha256(f"{source}\n{message}".encode()).hexdigest(),
+    )
+    if not recorded:
+        logger.warning("[qiwe] private news preview acknowledgement unavailable")
+
+
 def _private_source_valid(parsed: ParsedQiWeMessage, config: QiWeConfig) -> bool:
     # The general parser accepts aliases and generates fallback identifiers. Only
     # original, stable, account-bound provider events can support management.
@@ -2547,7 +2581,14 @@ class QiWeAdapter(BasePlatformAdapter):
             is_group=is_group,
             reply_ref=metadata.get("qiwe_reply_ref") if isinstance(metadata.get("qiwe_reply_ref"), dict) else None,
         )
-        return await self._post_qiwe_body(body)
+        result = await self._post_qiwe_body(body)
+        if not is_group and body["params"]["content"].startswith("每日新闻发布确认\n"):
+            try:
+                await _record_news_preview(self.qiwe, body, result)
+            except Exception:
+                # The private send has already happened. Never retry it to repair the audit.
+                logger.warning("[qiwe] private news preview acknowledgement unavailable")
+        return result
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:
         return None

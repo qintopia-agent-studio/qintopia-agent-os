@@ -328,8 +328,16 @@ pub(super) async fn prepare<'s>(
         .bind(&p.change).bind(&hash).bind(digest(code.as_bytes())).fetch_optional(&mut *tx)
         .await?.context("management_preview_conflict")?
     };
+    let reply = if let Some(text) = p.preview["display_text"].as_str() {
+        text.to_owned()
+    } else if news::natural(&p.change) {
+        "请用下一条本人消息明确同意，例如「可以」「好的」「就这样」。也可以取消或继续修改。"
+            .to_owned()
+    } else {
+        format!("确认管理 {code}")
+    };
     let mut result = json!({"status":"awaiting_confirmation","receipt":turn.message,"preview":p.preview,"expires_at":expires,
-        "reply":if news::natural(&p.change) {"请用下一条本人消息明确同意，例如「可以」「好的」「就这样」；也可以取消或继续修改。".to_string()}else{format!("确认管理 {code}")},"simulated":access.simulated});
+        "reply":reply,"simulated":access.simulated});
     if let Some(sample) = sample {
         result["sample"] = sample;
     }
