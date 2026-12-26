@@ -91,23 +91,35 @@ class QiWeSender:
     def manual_route(self, target):
         return None
 
-    def member_observation(self, target, member_hash):
+    def _query(self, target, fields, failure, data=b""):
         namespace, chat = self.routes[target]
-        query = {"target": target, "namespace": namespace, "chat": chat, "member_hash": member_hash}
+        query = {"target": target, "namespace": namespace, "chat": chat, **fields}
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 client.settimeout(20)
                 client.connect(self.path)
                 if peer_uid(client) != self.uid:
                     raise PermissionError("gateway_identity_mismatch")
-                client.sendall(json.dumps(query).encode() + b"\n")
+                client.sendall(json.dumps(query).encode() + b"\n" + data)
                 with client.makefile("rb") as stream:
                     reply = unique_json(stream.readline(1024))
-                if reply["target"] == target and reply["member_hash"] == member_hash and reply["observed"]:
-                    return reply["observed"]
+                if isinstance(reply, dict) and reply.get("target") == target:
+                    return reply
         except (OSError, KeyError, ValueError, TypeError):
             pass
+        raise ArrivalError(failure)
+
+    def member_observation(self, target, member_hash):
+        reply = self._query(target, {"member_hash": member_hash}, "current_target_membership_required")
+        if reply.get("member_hash") == member_hash and reply.get("observed"):
+            return reply["observed"]
         raise ArrivalError("current_target_membership_required")
+
+    def check_text(self, target, text):
+        data = text.encode("utf-8")
+        reply = self._query(target, {"check_text_size": len(data)}, "channel_not_committed", data)
+        if reply != {"target": target, "checked_text": sha(data)}:
+            raise ArrivalError("channel_not_committed")
 
     def deliver(self, target, part, content, attempt, content_hash, validate):
         committing = False
@@ -324,6 +336,7 @@ class ArrivalService:
             formal = self.prepare_formal(current, grant, source)
             if formal is None:
                 return {"phase": phase, "status": "awaiting_approval", "parts": current["parts"]}
+        message = None
         verified_basis = current["basis_hash"]
         for part in ("image", "text"):
             current = self.context(case_ref, grant, phase, selection=selection)
@@ -335,13 +348,21 @@ class ArrivalService:
                 continue
             if self.source(current) != source:
                 raise ArrivalError("source_changed")
+            # The card receipt pins the approved pair. Do not claim it if
+            # the account already cannot send the pending text unchanged.
+            paired = part == "image" and current["parts"].get("text") != "sent" and isinstance(self.sender, QiWeSender)
+            if message is None and (paired or part == "text"):
+                message = formal["text"] if formal else compose(source["material"], current["arrival_date"])
+            if paired:
+                self.authorize(grant, current)
+                self.sender.check_text(current["target"], message)
             with tempfile.TemporaryDirectory(prefix="arrival-", dir=self.scratch) as scratch:
                 artifact = None
                 if part == "image":
                     content = self.verified_card(current, scratch)
                     content_hash, artifact = current["card"]["digest"], current["card"]["artifact"]
                 else:
-                    content = formal["text"] if formal else compose(source["material"], current["arrival_date"])
+                    content = message
                     content_hash = sha(content.encode())
                 data = {"profile": self.authorize(grant, current), "case_ref": case_ref, "part": part, "phase": phase}
                 proof = {"display_name": formal["display_name"], "proof_hash": formal["proof_hash"],
@@ -364,6 +385,8 @@ class ArrivalService:
                     fresh = current_attempt()
                     if formal and self.prepare_formal(fresh, grant, source) != formal:
                         raise ArrivalError("source_changed")
+                    if paired:
+                        self.sender.check_text(fresh["target"], message)
                     if self.source(fresh, recheck=True) != source:
                         raise ArrivalError("source_changed")
                     # After the final remote read, bind this attempt to the

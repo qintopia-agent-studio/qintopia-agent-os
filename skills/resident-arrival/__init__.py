@@ -150,6 +150,16 @@ class ArrivalGateway:
                 raise PermissionError("arrival_target_denied")
 
         check_route()
+        if set(header) == {"target", "namespace", "chat", "check_text_size"}:
+            size = header["check_text_size"]
+            if type(size) is not int or not 0 < size <= 32768:
+                raise ValueError("invalid_arrival_part")
+            data = await reader.readexactly(size)
+            check_route()
+            self.adapter.arrival_text_body(chat, data)
+            writer.write(json.dumps({"target": target, "checked_text": sha256(data).hexdigest()}).encode() + b"\n")
+            await writer.drain()
+            return
         if set(header) == {"target", "namespace", "chat", "member_hash"}:
             member_hash = header["member_hash"]
             if not isinstance(member_hash, str) or not access.TOKEN.fullmatch(member_hash):

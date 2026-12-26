@@ -2603,6 +2603,14 @@ class QiWeAdapter(BasePlatformAdapter):
                    and type(member.get("userId")) in (str, int) and _text(member["userId"])
                    and hashlib.sha256(_text(member["userId"]).encode()).hexdigest() == member_hash) == 1
 
+    def arrival_text_body(self, chat, data):
+        """Build the exact group text for both local checks and submission."""
+        content = data.decode("utf-8")
+        body = self._build_send_body(chat, content, guid=self.qiwe.guid, is_group=True)
+        if body["params"]["content"] != [{"subtype": 0, "text": content}]:
+            raise ValueError("arrival_text_changed")
+        return body
+
     async def send_resident_arrival(self, chat, part, data, attempt, hosts, authorize):
         """Use the connected account and authenticated CDN callback, never a fallback reply."""
         q = self.qiwe
@@ -2622,10 +2630,7 @@ class QiWeAdapter(BasePlatformAdapter):
                          fileSize=len(data), filename=filename), guid=q.guid,
                 )
             elif part == "text":
-                content = data.decode("utf-8")
-                body = self._build_send_body(chat, content, guid=q.guid, is_group=True)
-                if body["params"]["content"] != [{"subtype": 0, "text": content}]:
-                    raise ValueError("arrival_text_changed")
+                body = self.arrival_text_body(chat, data)
             else:
                 raise ValueError("arrival_part_required")
             await authorize()

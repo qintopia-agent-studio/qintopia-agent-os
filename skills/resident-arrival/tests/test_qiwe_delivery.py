@@ -128,7 +128,7 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
                                     ("image", "remove", "approval"), ("text", "withdraw", "approval"),
                                     ("text", "withdraw", "attachment"), ("image", "remove", "attachment"),
                                     ("text", "replace", "attachment"), ("image", "revoke", "row"),
-                                    ("text", "revoke", "row")):
+                                    ("text", "revoke", "row"), ("image", "limit", "upload")):
             with self.subTest(part=part, stage=stage, change=change):
                 self.calls.clear()
                 source = Source()
@@ -195,6 +195,12 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
                 send = self.adapter.send_resident_arrival
                 present = self.adapter.arrival_member_present
 
+                if stage == "upload":
+                    def shrink_limit():
+                        self.adapter.qiwe.max_reply_chars = 2
+                        changed.set()
+                    self.after_upload = shrink_limit
+
                 async def sending(*args):
                     ready.set()
                     return await send(*args)
@@ -216,13 +222,47 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([c["method"] for c in self.calls], [])
                 self.assertEqual(outcomes, ["not_sent"])
                 self.assertEqual(failure, "channel_not_committed")
-        self.assertEqual(len(self.uploads), 4)
+        self.assertEqual(len(self.uploads), 5)
+
+    async def test_pair_requires_lossless_text_before_first_claim(self):
+        from test_arrival import CASE, Source, TOKEN, context
+
+        self.adapter.qiwe.max_reply_chars = 24
+        for phase, text in (("preview", None), ("formal", "欢" * 25),
+                            ("formal", " 欢迎小禾"), ("formal", "欢迎\r\n小禾")):
+            with self.subTest(phase=phase, text=text):
+                source = Source()
+                source.attachments = [service.sha(TOKEN.encode())]
+                state = dict(context({}, card=True), target=self.target, conversation="building-1",
+                             phase=phase, member={"hash": service.sha(b"synthetic-resident")})
+                def step(operation, **data):
+                    if operation == "context":
+                        return state
+                    if operation == "prepare_formal" and phase == "formal":
+                        return {"status": "ready", "proof_hash": "1"*64, "text": text}
+                    self.fail(f"unexpected ledger action {operation}")
+                grant = Mock(return_value="erhua")
+                grant.operator_route.return_value = None
+                worker = service.ArrivalService(Mock(step=step), source, self.sender, self.root)
+                with self.assertRaisesRegex(service.ArrivalError, "channel_not_committed"):
+                    await asyncio.wait_for(asyncio.to_thread(worker.process, CASE, grant), timeout=5)
+                self.assertEqual((self.uploads, self.calls), ([], []))
+
+        # Exactly at the account's character limit is allowed, including
+        # multibyte text. Checking alone must not invoke the provider.
+        exact = "欢" * 24
+        await asyncio.to_thread(self.sender.check_text, self.target, exact)
+        self.assertEqual((self.uploads, self.calls), ([], []))
+        self.assertEqual(await self.deliver(exact), "simulated-message")
+        self.assertEqual(self.calls[0]["params"]["content"], [{"subtype": 0, "text": exact}])
 
     async def test_wrong_profile_or_peer_blocks_even_before_upload(self):
         with patch.dict(os.environ, {"HERMES_HOME": str(self.root / "other")}):
             with self.assertRaises(service.BeforeCommit):
                 await self.deliver(self.image)
         self.peer.return_value = self.uid + 2
+        with self.assertRaisesRegex(service.ArrivalError, "channel_not_committed"):
+            await asyncio.to_thread(self.sender.check_text, self.target, "欢迎")
         with self.assertRaises(service.BeforeCommit):
             await self.deliver(self.image)
         self.assertEqual((self.uploads, self.calls), ([], []))
