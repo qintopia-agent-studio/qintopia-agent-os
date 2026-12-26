@@ -91,12 +91,17 @@ export function coverage(guide, head) {
       if (!line.trim()) continue;
       if (!line.trim().startsWith("- ")) break;
       const item = line.trim().slice(2);
-      const display = item.replace(/<hr\s*\/?>$/i, "");
-      const span = /^(`+)([^`].*?)\1$/.exec(display);
+      // An attached tag may be part of an unquoted Git path. Only a
+      // completed code span or a whitespace boundary separates it.
+      const tag = /<hr[ \t]*\/?>$/i.exec(item);
+      const path = tag ? item.slice(0, tag.index).trimEnd() : item;
+      const span = /^(`+)([^`].*?)\1$/.exec(path);
+      const separated = tag && (span !== null || path.length < tag.index);
+      const display = separated ? path : item;
       let name = span?.[2] ?? display;
       if (span && name.startsWith(" ") && name.endsWith(" ")) name = name.slice(1, -1);
       entries.push({ name, display });
-      if (display !== item) break;
+      if (separated) break;
     }
     add(reason, entries);
   }

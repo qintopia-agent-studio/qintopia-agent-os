@@ -40,6 +40,11 @@
 
 让模拟清理持续 150 毫秒，结束前核对父进程。对全量、单包、双包各发两种信号。去掉等待的 6 组均失去父进程，保留等待的 6 组均完成清理。
 
+[第四轮][rule]用未引用的 `notes<HR>` 和 `next.md`
+复现补查列表提前终止。紧接普通文件名的标签保留为路径内容。仅在完整代码段后或有空白分隔时识别列表末尾的分隔线。
+
+用不同写法复核后续条目、说明段落和页脚去重。完整 Git 路径清单不受报告提示影响。
+
 ## 隔离验证
 
 - 对照 `9612379d`、`9c73c038` 和 `4a14da8e`
@@ -58,6 +63,8 @@
 本地 `check:pr:auto`
 首次复验在本文的链接行触发 MD013。使用引用链接后重跑，保留原有行长校验。
 
+[rule]:
+  https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/821#discussion_r5062960326
 [cleanup]:
   https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/821#discussion_r5062944502
 [delay]:

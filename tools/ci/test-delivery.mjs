@@ -600,6 +600,29 @@ try {
     assert.equal(report.listed, 1);
     assert.deepEqual(report.gaps[0].paths, ["`" + path + "`"]);
   }
+  for (const raw of ["notes<HR>", "notes<hr>", "<hr>", "a`<hr>", "`literal<hr>`"]) {
+    const current = reportFor(
+      prefix + c + "\n**Review coverage:** omitted:\n- " + raw + "\n- next.md\n"
+    );
+    assert.deepEqual(current.gaps[0].paths, [raw, "next.md"]);
+  }
+  for (const [item, display, name] of [
+    ["notes.md <hr>", "notes.md", "notes.md"],
+    ["`notes.md` <HR/>", "`notes.md`", "notes.md"],
+    ["``a`b.md``<hr />", "``a`b.md``", "a`b.md"],
+    ["`notes<hr>`<hr>", "`notes<hr>`", "notes<hr>"],
+  ]) {
+    const current = reportFor(
+      prefix +
+        c +
+        "\n**Review coverage:** omitted:\n- " +
+        item +
+        "\n- Help\n" +
+        state.replace("[]", JSON.stringify([name]))
+    );
+    assert.equal(current.listed, 1);
+    assert.deepEqual(current.gaps[0].paths, [display]);
+  }
   for (const bad of [
     "",
     state.slice(0, -4),
