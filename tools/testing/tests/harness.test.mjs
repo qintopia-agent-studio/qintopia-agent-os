@@ -46,6 +46,9 @@ test("catalog resolves full, feature, alias and parameterized scenario without d
     .find((x) => x.executor === "cargo");
   cargoCase.target.args = ["--", "--ignored"];
   assert.throws(() => validateCatalog(broad), /exact filter/);
+  cargoCase.target.args = ["--", "--exact"];
+  delete cargoCase.target.filter;
+  assert.throws(() => validateCatalog(broad), /exact filter/);
 });
 
 test("native test counts cannot turn zero matches or skips into execution", () => {
@@ -238,6 +241,9 @@ test("only pair adjacent exact Postgres tests and always use native Cargo", () =
     },
     (s) => {
       s.target.manifest = "another/Cargo.toml";
+    },
+    (s) => {
+      delete s.target.filter;
     },
     (s) => {
       s.target.features = [];

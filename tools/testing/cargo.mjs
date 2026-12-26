@@ -27,6 +27,7 @@ function buildKey({ executor, target, requires }) {
     !requires.includes("postgres") ||
     target.cwd ||
     target.manifest !== "runtime/sidecar/Cargo.toml" ||
+    typeof target.filter !== "string" ||
     !/^\w+(?:::\w+)*$/.test(target.filter) ||
     !["-- --exact", "-- --ignored --exact", "-- --include-ignored --exact"].includes(
       args.join(" ")
