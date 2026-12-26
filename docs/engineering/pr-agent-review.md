@@ -119,6 +119,11 @@ latest-head review.
   the run matches its current head before using GitHub's rerun action. Verify both the
   new check result and the posted review; a cancellation is not a pass. See the
   [PR #792 interruption report](../reports/2026-12-10-pr792-review-check-interruption.md).
+- If the job has no step logs, inspect its check annotations with
+  `gh api repos/{owner}/{repo}/check-runs/{job_id}/annotations`. Compare the run time
+  and concurrency group with other PR and comment events. Record the original attempt,
+  its replacement and the review link. See the
+  [PR #814 interruption report](../reports/2026-12-26-pr814-review-interruption.md).
 - Treat PR-Agent findings as review candidates, not facts.
 - If PR-Agent suggests a direction that conflicts with `AGENTS.md`,
   `docs/engineering/programming-agent-guardrails.md`, or current roadmap docs, follow
