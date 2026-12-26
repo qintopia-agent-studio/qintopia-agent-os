@@ -54,6 +54,10 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Validate PR body
+        if: ${{ github.event_name == 'pull_request' }}
+        run: node tools/ci/check-pr-body.mjs
+
       - name: Detect changed files
         id: detect
         shell: bash
@@ -219,10 +223,6 @@ jobs:
           TIER: ${{ needs.changes.outputs.tier }}
           PACKAGES: ${{ needs.changes.outputs.packages }}
         run: |
-          if [[ "${{ github.event_name }}" == "pull_request" && \
-            "${{ needs.changes.outputs.release-please-pr }}" != "true" ]]; then
-            pnpm pr:check-body
-          fi
           case "$TIER" in
             full) pnpm check:light ;;
             docs|python)
@@ -784,11 +784,36 @@ jobs:
         env:
           FEATURE: ${{ needs.changes.outputs.business }}
         run: |
+          set -euo pipefail
+          # Wait is interruptible. The sole background job is the test harness,
+          # which owns cancellation of its child processes and database cleanup.
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          trap '
+            trap "" INT TERM
+            kill -TERM %+ 2>/dev/null || true
+            wait || true
+          ' EXIT
+          run_suite() {
+            node tools/testing/run.mjs business "$@" &
+            wait "$!"
+          }
           if [[ "$FEATURE" == all ]]; then
-            pnpm test:business
-          else
-            pnpm test:business -- --feature "$FEATURE"
+            run_suite
+            exit 0
           fi
+          [[ "$FEATURE" =~ ^[a-z0-9-]+(\ [a-z0-9-]+)*$ ]] || exit 2
+          read -ra features <<< "$FEATURE"
+          status=0
+          for suite in "${features[@]}"; do
+            case "$suite" in none|all|-*) exit 2 ;; esac
+            run_suite --feature "$suite" || {
+              code=$?
+              case "$code" in 130|137|143) exit "$code" ;; esac
+              if (( code > status )); then status=$code; fi
+            }
+          done
+          exit "$status"
       - name: Retain business test evidence
         if: always()
         uses: actions/upload-artifact@v7
