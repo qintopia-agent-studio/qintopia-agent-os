@@ -204,7 +204,12 @@ class ArrivalService:
             raise ArrivalError("card_readback_required") from None
         if not isinstance(attachments, list) or any(not isinstance(t, str) for t in attachments):
             raise ArrivalError("card_readback_required")
-        return (self.current_material(current) if recheck else value), sorted(attachments)
+        if recheck:
+            value = self.current_material(current)
+        attachments = sorted(attachments)
+        if value.get("attachment_hashes") != attachments:
+            raise ArrivalError("card_readback_required")
+        return value, attachments
 
     def source(self, current, *, recheck=False):
         value, attachments = self.read_application(current, recheck=recheck)
@@ -349,16 +354,27 @@ class ArrivalService:
                     return {"phase": phase, "status": "unknown", "parts": current["parts"]}
                 attempt = started["attempt"]
 
-                def validate():
+                def current_attempt():
                     fresh = self.context(case_ref, grant, phase, part=part, attempt=attempt, selection=selection)
                     if fresh["basis_hash"] != current["basis_hash"]:
                         raise ArrivalError("source_changed")
+                    return fresh
+
+                def validate():
+                    fresh = current_attempt()
                     if formal and self.prepare_formal(fresh, grant, source) != formal:
                         raise ArrivalError("source_changed")
-                    # Neither a slow membership query nor a pending approval
-                    # lookup may outlive a withdrawal on the original record.
                     if self.source(fresh, recheck=True) != source:
                         raise ArrivalError("source_changed")
+                    # After the final remote read, bind this attempt to the
+                    # current ledger. No more roster or Feishu requests.
+                    if formal:
+                        checked = self.scoped_step(grant, "verify_formal", **data, **proof, attempt=attempt,
+                                                   basis_hash=verified_basis, archive_selection=selection)
+                        if checked.get("verified") is not True:
+                            raise ArrivalError("source_changed")
+                    elif isinstance(self.sender, QiWeSender):
+                        current_attempt()
                     self.authorize(grant, fresh)
 
                 try:

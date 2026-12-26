@@ -211,6 +211,11 @@ class FeishuWelcomeStore:
         material.pop("姓名", None)
         result = {"consent": consent, "material": material, "field_hash": observed["field_hash"],
                   "resource_sha256": self.resource_sha256, "card_material": revision}
+        if consent:
+            # The stable field ID is checked separately. This row also has
+            # to contain those exact attachments at the time of consent.
+            result["attachment_hashes"] = sorted(hashlib.sha256(token.encode()).hexdigest()
+                                                 for token, _ in attachment_cells(fields.get("欢迎卡片")))
         if formal and consent:
             # Only the private ledger verifies this projection against the intake
             # digest. Never add it to material, tool arguments, logs or messages.

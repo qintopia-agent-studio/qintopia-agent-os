@@ -1201,7 +1201,9 @@ pub(super) async fn decision_for_eligible_case(
             }
         );
         let expected = approval_basis(&tenant, scope, &rule, &publish, &auth, kind);
-        let approval:Option<Uuid>=sqlx::query_scalar("SELECT id FROM qintopia_agent_os.welcome_approvals WHERE artifact_id=$1 AND target_id=$2 AND target_version=$3 AND phase=$4 AND content_hash=$5 AND approved_by=$6 AND revoked_at IS NULL AND foundation_basis=$7 ORDER BY created_at DESC LIMIT 1")
+        // Keep the first decision valid while checking the second. A
+        // concurrent withdrawal fails this attempt instead of racing it.
+        let approval:Option<Uuid>=sqlx::query_scalar("SELECT id FROM qintopia_agent_os.welcome_approvals WHERE artifact_id=$1 AND target_id=$2 AND target_version=$3 AND phase=$4 AND content_hash=$5 AND approved_by=$6 AND revoked_at IS NULL AND foundation_basis=$7 ORDER BY created_at DESC LIMIT 1 FOR SHARE NOWAIT")
             .bind(artifact).bind(target_ref).bind(row.get::<i64,_>("target_version")).bind(phase).bind(row.get::<String,_>("content_hash")).bind(reviewer).bind(expected).fetch_optional(&mut **tx).await?;
         ensure!(approval.is_some(), "{}", missing);
         if kind == "content_review" {

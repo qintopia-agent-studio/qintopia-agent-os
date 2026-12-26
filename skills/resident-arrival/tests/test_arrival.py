@@ -68,6 +68,8 @@ class Source:
     def arrival_material(self, record, *, formal=False):
         assert record == "recArrivalA"
         data = {"consent": self.consent, "field_hash": "1" * 64, "resource_sha256": "2" * 64, "material": dict(self.material)}
+        if self.consent:
+            data["attachment_hashes"] = sorted(self.attachments)
         if self.consent and formal:
             data["verification_fields"] = {"nickname": self.material["花名"], "name": "模拟登记名",
                                            "phone": "13800138000", "consent": True}

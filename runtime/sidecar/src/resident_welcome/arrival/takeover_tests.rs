@@ -248,6 +248,15 @@ pub(super) async fn checkin_only_archive() -> Result<()> {
     let binding: Uuid = sqlx::query_scalar("SELECT binding_id FROM qintopia_agent_os.application_intake_states WHERE tenant_key=$1 AND record_ref='recArrival0'")
         .bind(&f.tenant).fetch_one(pool).await?;
     let archive = |r| crate::resident_welcome::shared::fixture_step(pool, &f.tenant, binding, r);
+    // Issuing a card under the application's own assignment must not require
+    // a publication grant, and must never restore either sender's permission.
+    let publish: Uuid = sqlx::query_scalar(
+        "UPDATE qintopia_agent_os.collaboration_grants g SET status='revoked',revoked_at=clock_timestamp()
+        FROM qintopia_agent_os.agent_collaborations c JOIN qintopia_agent_os.collaboration_appointments a ON a.id=c.appointment_id
+        WHERE g.collaboration_id=c.id AND g.tenant_key=$1 AND a.person_id=$2 AND g.action_key='publish' AND g.status='active'
+        RETURNING g.id")
+        .bind(&f.tenant).bind(f.stewards[0]).fetch_one(pool).await?;
+    assert!(call(json!({"operation":"context"})).await.is_err());
     let mut r = json!({"operation":"open","profile":"silaoshi","record":"recArrival0","template":"fixture-v10",
         "authorization":{"scope":"assigned_work","owner":"silaoshi"},"material":digest(b"late card input"),
         "resource":"2".repeat(64),"field_hash":application_hash("recArrival0")});
@@ -262,6 +271,14 @@ pub(super) async fn checkin_only_archive() -> Result<()> {
     archive(r.clone()).await?;
     r["operation"] = json!("begin_send");
     assert_eq!(archive(r).await.unwrap_err().to_string(), "case_not_ready");
+    assert!(call(json!({"operation":"context"})).await.is_err());
+    assert!(
+        call(json!({"operation":"begin","phase":"formal","part":"image"}))
+            .await
+            .is_err()
+    );
+    sqlx::query("UPDATE qintopia_agent_os.collaboration_grants SET status='active',revoked_at=NULL WHERE id=$1")
+        .bind(publish).execute(pool).await?;
     let current = call(json!({"operation":"context"})).await?;
     assert_eq!(current["card"]["artifact"], artifact);
     assert_eq!(current["phase"], "formal");
@@ -284,8 +301,50 @@ pub(super) async fn checkin_only_archive() -> Result<()> {
         } else {
             json!(digest(pair["text"].as_str().unwrap().as_bytes()))
         };
-        let sent = call(args.clone()).await?;
+        let mut sent = call(args.clone()).await?;
         assert_eq!(sent["status"], "started");
+        let mut verify = args.clone();
+        verify["operation"] = json!("verify_formal");
+        verify.as_object_mut().unwrap().remove("member_observed_at");
+        verify["attempt"] = sent["attempt"].clone();
+        assert_eq!(call(verify.clone()).await?, json!({"verified":true}));
+        if part == "text" {
+            call(json!({"operation":"finish","phase":"formal","part":part,
+                "attempt":sent["attempt"],"outcome":"not_sent"}))
+            .await?;
+            // Both upstream archive reads and PMS wakeups call evaluation.
+            // Legacy non-admission must not erase an explicit pre-channel result.
+            assert_eq!(f.welcome.evaluate(stay).await?.reasons, ["not_admitted"]);
+            let status: String = sqlx::query_scalar(
+                "SELECT status FROM qintopia_agent_os.welcome_actions
+                WHERE case_id=$1 AND part='text' AND phase='formal'",
+            )
+            .bind(stay)
+            .fetch_one(pool)
+            .await?;
+            assert_eq!(status, "retryable");
+            let mut hold = pool.begin().await?;
+            sqlx::query("UPDATE qintopia_agent_os.welcome_cases SET manual_hold=true WHERE id=$1")
+                .bind(stay)
+                .execute(&mut *hold)
+                .await?;
+            crate::resident_welcome::state::evaluate_tx(&mut hold, stay).await?;
+            let cancelled: String = sqlx::query_scalar(
+                "SELECT status FROM qintopia_agent_os.welcome_actions
+                WHERE case_id=$1 AND part='text' AND phase='formal'",
+            )
+            .bind(stay)
+            .fetch_one(&mut *hold)
+            .await?;
+            assert_eq!(cancelled, "cancelled");
+            hold.rollback().await?;
+            sent = call(args.clone()).await?;
+            assert_eq!(sent["status"], "started");
+            assert_ne!(sent["attempt"], verify["attempt"]);
+            assert!(call(verify.clone()).await.is_err());
+            verify["attempt"] = sent["attempt"].clone();
+            assert_eq!(call(verify).await?, json!({"verified":true}));
+        }
         call(
             json!({"operation":"finish","phase":"formal","part":part,"attempt":sent["attempt"],
             "outcome":"sent","receipt":digest(part.as_bytes())}),

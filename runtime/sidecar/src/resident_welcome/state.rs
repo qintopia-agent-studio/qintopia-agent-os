@@ -458,7 +458,15 @@ pub(crate) async fn evaluate_tx(
         .execute(&mut **tx)
         .await?;
     if !ready {
-        sqlx::query("UPDATE qintopia_agent_os.welcome_actions SET status='cancelled',version=version+1 WHERE case_id=$1 AND status IN ('prepared','claimed','retryable')").bind(case).execute(&mut **tx).await?;
+        // The live arrival route has separate event admission. Legacy
+        // non-admission alone must not erase its explicit pre-send result.
+        // check_history still requires the matching attempt audit and all
+        // current gates. Any actual invalidation keeps normal cancellation.
+        sqlx::query("UPDATE qintopia_agent_os.welcome_actions SET status='cancelled',version=version+1
+            WHERE case_id=$1 AND status IN ('prepared','claimed','retryable')
+              AND NOT ($2 AND phase='formal' AND status='retryable' AND attempt_id IS NOT NULL
+                AND receipt_hash IS NULL AND coalesce(foundation_basis ? 'arrival_destination',false))")
+            .bind(case).bind(reasons == ["not_admitted"]).execute(&mut **tx).await?;
         sqlx::query("UPDATE qintopia_agent_os.work_items w SET status='cancelled',claimed_by=NULL,locked_at=NULL,claim_expires_at=NULL FROM qintopia_agent_os.welcome_actions a WHERE a.work_item_id=w.id AND a.case_id=$1 AND a.status='cancelled'").bind(case).execute(&mut **tx).await?;
     }
     if row.get::<Value, _>("readiness_reasons") != json!(reasons) {

@@ -126,8 +126,10 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
 
         for part, change, stage in (("image", "withdraw", "member"), ("text", "remove", "member"),
                                     ("image", "remove", "approval"), ("text", "withdraw", "approval"),
-                                    ("text", "withdraw", "attachment")):
-            with self.subTest(part=part, stage=stage):
+                                    ("text", "withdraw", "attachment"), ("image", "remove", "attachment"),
+                                    ("text", "replace", "attachment"), ("image", "revoke", "row"),
+                                    ("text", "revoke", "row")):
+            with self.subTest(part=part, stage=stage, change=change):
                 self.calls.clear()
                 source = Source()
                 source.attachments = [service.sha(TOKEN.encode())]
@@ -141,16 +143,28 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
                     if ready.is_set():
                         if change == "withdraw":
                             source.consent = False
-                        else:
+                        elif change == "remove":
                             source.attachments = []
+                        elif change == "replace":
+                            source.attachments = [service.sha(b"replacement")]
                         changed.set()
 
                 def read_attachments(record):
+                    snapshot = list(source.attachments)
                     if stage == "attachment":
                         change_source()
-                    return source.attachments
+                    return snapshot
+
+                material = source.arrival_material
+
+                def read_row(record, *, formal):
+                    value = material(record, formal=formal)
+                    if stage == "row":
+                        change_source()
+                    return value
 
                 source.arrival_attachments = read_attachments
+                source.arrival_material = read_row
 
                 def step(operation, **data):
                     if operation == "context":
@@ -159,6 +173,12 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
                         if stage == "approval":
                             change_source()
                         return {"status": "ready", "proof_hash": "1"*64, "text": "欢迎 小禾"}
+                    if operation == "verify_formal":
+                        self.assertEqual((data["attempt"], data["part"]), (attempt, part))
+                        self.assertEqual(data["proof_hash"], "1"*64)
+                        if change == "revoke" and changed.is_set():
+                            raise service.ArrivalError("source_changed")
+                        return {"verified": True}
                     if operation == "begin":
                         state["parts"] = {**prior, part: "sending"}
                         return {"status": "started", "attempt": attempt}
@@ -196,7 +216,7 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([c["method"] for c in self.calls], [])
                 self.assertEqual(outcomes, ["not_sent"])
                 self.assertEqual(failure, "channel_not_committed")
-        self.assertEqual(len(self.uploads), 2)
+        self.assertEqual(len(self.uploads), 4)
 
     async def test_wrong_profile_or_peer_blocks_even_before_upload(self):
         with patch.dict(os.environ, {"HERMES_HOME": str(self.root / "other")}):

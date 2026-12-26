@@ -97,6 +97,7 @@ class AdapterTests(unittest.TestCase):
     def test_arrival_material_is_public_only_and_never_downloads_photos(self):
         fields = self.raw["data"]["record"]["fields"]
         fields.update({"自我介绍": "喜欢阅读", "内部备注": "private-note", "手机号码": "private-phone",
+                       "欢迎卡片": self.files,
                        "兴趣爱好是": {"unavailable": True}})
         with patch.object(self.store, "_lark", self.invoke), patch.object(self.store, "_field_files", side_effect=AssertionError("no photo read")):
             value = self.store.arrival_material("recTest")
@@ -111,6 +112,12 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(formal["material"], value["material"])
             self.assertEqual(formal["verification_fields"]["name"], "模拟住客")
             self.assertEqual(formal["card_material"], value["card_material"])
+            hashes = sorted(hashlib.sha256(f["file_token"].encode()).hexdigest() for f in self.files)
+            for data in (value, formal):
+                self.assertEqual(data["attachment_hashes"], hashes)
+                self.assertNotIn("tokenCard", repr(data))
+            del fields["欢迎卡片"]
+            self.assertEqual(self.store.arrival_material("recTest")["attachment_hashes"], [])
             fields["模拟同意"] = "撤回"
             self.assertEqual(self.store.arrival_material("recTest")["material"], {})
 

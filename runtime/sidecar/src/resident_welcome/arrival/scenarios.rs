@@ -222,6 +222,43 @@ pub(super) async fn approval_and_membership() -> Result<()> {
     .fetch_one(pool)
     .await?;
     assert!(!review_created);
+    // Withdraw one approval after a valid in-flight image attempt. The host
+    // must verify both original decisions again without refreshing membership.
+    let replacement = approve(&f, 0, &items[0], f.stewards[0]).await?;
+    let mut verify = image_request(&f, 0).await?;
+    let claim = request(&f, 0, verify.clone()).await?;
+    assert_eq!(claim["status"], "started");
+    verify["operation"] = json!("verify_formal");
+    assert!(request(&f, 0, verify.clone()).await.is_err());
+    verify["attempt"] = json!(Uuid::new_v4());
+    assert!(request(&f, 0, verify.clone()).await.is_err());
+    verify["attempt"] = claim["attempt"].clone();
+    assert_eq!(
+        request(&f, 0, verify.clone()).await?,
+        json!({"verified":true})
+    );
+    let mut forged = verify.clone();
+    forged["proof_hash"] = json!(digest(b"different proof"));
+    assert!(request(&f, 0, forged).await.is_err());
+    f.welcome
+        .foundation_revoke_approval(
+            &f.tenant,
+            f.stewards[0],
+            id(&replacement["approval_ref"]),
+            1,
+        )
+        .await?;
+    assert!(request(&f, 0, verify).await.is_err());
+    assert_eq!(
+        request(
+            &f,
+            0,
+            json!({"operation":"finish","part":"image","phase":"formal",
+        "attempt":claim["attempt"],"outcome":"not_sent"})
+        )
+        .await?["status"],
+        "prepared"
+    );
     formal_without_preview(&f).await?;
     preview_before_resume(&["image", "text"], false).await?;
     preview_before_resume(&["image", "text"], true).await?;

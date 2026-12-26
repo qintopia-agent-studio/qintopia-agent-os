@@ -174,8 +174,7 @@ pub(super) async fn require_archive_basis(
         // without any prior preview. This read never claims a send.
         ..Default::default()
     };
-    context::resolve(tx, &scope, &req, true).await?;
-    Ok(())
+    context::require_archive_event(tx, &scope, &req).await
 }
 
 async fn live_pool(database: &str) -> Result<PgPool> {
@@ -232,7 +231,10 @@ fn read_request(input: impl Read) -> Result<Request> {
         ensure!(
             req.profile == "erhua"
                 && req.phase.as_deref() == Some("formal")
-                && matches!(req.operation.as_str(), "prepare_formal" | "begin"),
+                && matches!(
+                    req.operation.as_str(),
+                    "prepare_formal" | "verify_formal" | "begin"
+                ),
             "invalid_request"
         );
         let fields = req
@@ -297,8 +299,10 @@ async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
         .bind(format!("resident-arrival/{case}"))
         .execute(&mut *tx)
         .await?;
-    if matches!(req.operation.as_str(), "prepare_formal" | "begin")
-        && req.phase.as_deref() == Some("formal")
+    if matches!(
+        req.operation.as_str(),
+        "prepare_formal" | "verify_formal" | "begin"
+    ) && req.phase.as_deref() == Some("formal")
     {
         // Same tenant -> case lock order as the shared rule and approval paths.
         sqlx::query(
@@ -316,6 +320,25 @@ async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
         "context" => context::current(&mut tx, scope, req).await?,
         "associate" => archive::associate(&mut tx, scope, req).await?,
         "prepare_formal" => formal::prepare(pool, &mut tx, scope, req).await?,
+        "verify_formal" => {
+            ensure!(
+                req.phase.as_deref() == Some("formal")
+                    && req.attempt.is_some()
+                    && req.member_observed_at.is_none(),
+                "invalid_request"
+            );
+            // Reuse the full pair decision under the current attempt lock.
+            // Verification may not refresh membership or persist new artifacts.
+            let proof = formal::prepare(pool, &mut tx, scope, req).await?;
+            ensure!(
+                proof["status"] == "ready"
+                    && req.proof_hash.is_some()
+                    && proof["proof_hash"].as_str() == req.proof_hash.as_deref(),
+                "source_changed"
+            );
+            tx.rollback().await?;
+            return Ok(json!({"verified":true}));
+        }
         "begin" if req.phase.as_deref() == Some("formal") => {
             formal::begin(pool, &mut tx, scope, req).await?
         }

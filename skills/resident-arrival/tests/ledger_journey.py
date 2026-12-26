@@ -56,6 +56,8 @@ class Provider(FeishuWelcomeStore):
     def _read_row(self, record, *, include_fields=False):
         fields = {"花名": "模拟" + record, "姓名": "模拟登记名", "自我介绍": "喜欢散步，期待认识朋友。",
                   "手机号码": "13800138000", "允许公开": True}
+        fields["欢迎卡片"] = [{"file_token": token, "size": size}
+                              for token, size in self._field_files(record, self.card_field)]
         config = {"fields": {"nickname": "花名", "name": "姓名", "phone": "手机号码", "consent": "允许公开"},
                   "consent_value": True}
         raw = {"code": 0, "data": {"record": {"record_id": record, "fields": fields}}}

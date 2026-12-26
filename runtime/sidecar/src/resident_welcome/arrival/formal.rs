@@ -523,7 +523,7 @@ fn formal_verification_accepts_long_utf8_fields_only_in_private_proofs() -> Resu
     let read = |v: &Value| super::read_request(serde_json::to_vec(v)?.as_slice());
     assert!(serde_json::to_vec(&input)?.len() > 8192);
     let current = json!({"field_hash":hash});
-    for operation in ["prepare_formal", "begin"] {
+    for operation in ["prepare_formal", "verify_formal", "begin"] {
         input["operation"] = json!(operation);
         assert_eq!(verified_name(&read(&input)?, &current)?, "小林");
     }

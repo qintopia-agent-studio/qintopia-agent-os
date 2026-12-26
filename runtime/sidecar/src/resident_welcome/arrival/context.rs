@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{anyhow, ensure, Result};
 use chrono::{Duration, Utc};
 use serde_json::{json, Value};
-use sqlx::{Postgres, Row, Transaction};
+use sqlx::{postgres::PgRow, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 // The same event must be attributable to this stay in both the bounded scan
@@ -45,12 +45,13 @@ pub(super) async fn current(
     Ok(current)
 }
 
-pub(super) async fn resolve(
+// Only the alternate event admission is shared with the card host. Its
+// application assignment, consent and binding are checked in shared.rs.
+async fn applicable_stay(
     tx: &mut Transaction<'_, Postgres>,
     scope: &Scope,
     req: &Request,
-    read_basis: bool,
-) -> Result<Value> {
+) -> Result<(PgRow, Snapshot, chrono::NaiveDate)> {
     let case = req.case_ref.ok_or_else(|| anyhow!("invalid_request"))?;
     let operator = req.operator_route.as_ref();
     let rows = sqlx::query(&format!("SELECT c.*,events.preview,events.formal,a.revision AS application_revision,a.consent_version,a.field_hash,a.record_ref,
@@ -82,7 +83,7 @@ pub(super) async fn resolve(
         .bind(operator.map(|r| &r.namespace)).bind(operator.map(|r| &r.conversation))
         .fetch_all(&mut **tx).await?;
     ensure!(rows.len() == 1, "case_or_route_not_ready");
-    let row = &rows[0];
+    let row = rows.into_iter().next().unwrap();
     let route: Uuid = row.get("route");
     let profile: String = sqlx::query_scalar(
         "SELECT profile FROM qintopia_agent_os.resident_arrival_routes WHERE id=$1",
@@ -103,14 +104,44 @@ pub(super) async fn resolve(
                 .any(|o| o.active && o.id == row.get::<String, _>("occupant_id")),
         "stay_not_applicable"
     );
+    let arrival = snapshot
+        .arrival_date
+        .ok_or_else(|| anyhow!("arrival_date_required"))?;
+    Ok((row, snapshot, arrival))
+}
+
+pub(super) async fn require_archive_event(
+    tx: &mut Transaction<'_, Postgres>,
+    scope: &Scope,
+    req: &Request,
+) -> Result<()> {
+    let (row, snapshot, arrival) = applicable_stay(tx, scope, req).await?;
+    let eligible = match snapshot.state {
+        StayState::Reserved => row.get::<bool, _>("preview") && arrival >= snapshot.business_date,
+        StayState::InHouse => row.get::<bool, _>("formal") && arrival <= snapshot.business_date,
+        StayState::Terminated => false,
+    };
+    ensure!(
+        eligible && snapshot.observed_at <= Utc::now() + Duration::seconds(5),
+        "case_not_ready"
+    );
+    Ok(())
+}
+
+pub(super) async fn resolve(
+    tx: &mut Transaction<'_, Postgres>,
+    scope: &Scope,
+    req: &Request,
+    read_basis: bool,
+) -> Result<Value> {
+    let (row, snapshot, arrival) = applicable_stay(tx, scope, req).await?;
+    let case = req.case_ref.unwrap();
+    let route: Uuid = row.get("route");
     ensure!(
         (read_basis || snapshot.observed_at >= Utc::now() - Duration::seconds(60))
             && snapshot.observed_at <= Utc::now() + Duration::seconds(5),
         "pms_refresh_required"
     );
-    let arrival = snapshot
-        .arrival_date
-        .ok_or_else(|| anyhow!("arrival_date_required"))?;
     let destination = json!({"route":route,"route_version":row.get::<i64,_>("route_version"),
         "target":row.get::<Uuid,_>("target"),"target_version":row.get::<i64,_>("target_version"),
         "building":row.get::<String,_>("building_code"),"namespace":row.get::<String,_>("namespace"),
@@ -206,7 +237,7 @@ pub(super) async fn resolve(
     } else {
         Value::Null
     };
-    let card = super::archive::current(tx, case, row, scope, req).await?;
+    let card = super::archive::current(tx, case, &row, scope, req).await?;
     let basis = json!({"member":member,"phase":phase,"destination":destination,"case_version":row.get::<i64,_>("version"),
         "field_hash":row.get::<String,_>("field_hash"),"application_revision":row.get::<i64,_>("application_revision"),
         "consent_version":row.get::<i64,_>("consent_version"),"projection_hash":row.get::<String,_>("projection_hash"),
