@@ -204,11 +204,11 @@ async def response_bytes(response, limit):
     return bytes(data)
 
 
-async def post(http, url, token, *, single_result=False, **kwargs):
+async def post(http, url, token, *, single_result=False, response_limit=65536, **kwargs):
     async with http.post(
         url, headers={"x-qiwei-token": token}, allow_redirects=False, **kwargs
     ) as resp:
-        result = parse_strict_bounded_json(await response_bytes(resp, 65536), max_bytes=65536)
+        result = parse_strict_bounded_json(await response_bytes(resp, response_limit), max_bytes=response_limit)
     if single_result and isinstance(result.get("data"), list) and len(result["data"]) == 1:
         result["data"] = result["data"][0]
     if (

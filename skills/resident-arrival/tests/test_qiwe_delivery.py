@@ -1,5 +1,6 @@
 """Exercise the real local socket with a simulated provider, never a network session."""
 import asyncio
+import json
 from contextlib import ExitStack
 import os
 from pathlib import Path
@@ -42,6 +43,32 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
         observed = await asyncio.to_thread(self.sender.member_observation, self.target, member)
         self.assertTrue(observed.endswith("+00:00"))
         self.assertEqual(self.calls, [])
+
+    async def test_room_detail_has_its_own_limit_without_enlarging_send_receipts(self):
+        # A normal single-room roster can be larger than a send response.
+        roster = [{"userId": str(n), "name": "模拟同学" * 10} for n in range(480)]
+        resident = {"userId": "simulated-new-resident"}
+        roster.append(resident)
+        member = service.sha(resident["userId"].encode())
+        self.rooms = [{"roomId": "building-1", "memberList": roster}]
+        self.assertGreater(len(json.dumps(self.rooms, ensure_ascii=False).encode()), 65536)
+        self.assertLess(len(json.dumps(self.rooms).encode()), 1024 * 1024)
+        observed = await asyncio.to_thread(self.sender.member_observation, self.target, member)
+        self.assertTrue(observed.endswith("+00:00"))
+        roster.append(resident)
+        with self.assertRaisesRegex(service.ArrivalError, "current_target_membership_required"):
+            await asyncio.to_thread(self.sender.member_observation, self.target, member)
+        roster.pop()
+        for n in range(12):
+            roster[n]["extra"] = "x" * 100000
+        with self.assertRaisesRegex(service.ArrivalError, "current_target_membership_required"):
+            await asyncio.to_thread(self.sender.member_observation, self.target, member)
+        self.assertFalse(self.calls)
+        self.receipt = {"isSendSuccess": 1, "msgUniqueIdentifier": "simulated-large", "extra": "x" * 65536}
+        for content in ("欢迎", self.image):
+            with self.assertRaises((ValueError, ConnectionError)):
+                await self.deliver(content)
+        self.assertEqual(len(self.calls), 2)
 
     async def test_original_twice_and_exact_text_use_pinned_group(self):
         text = "欢迎 小禾 来到社区。"
@@ -94,11 +121,13 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.deliver("恢复后新请求"), "simulated-message")
         self.assertEqual(len(self.calls), 2)
 
-    async def test_final_member_query_cannot_outlive_consent_or_attachment(self):
+    async def test_final_member_or_approval_check_cannot_outlive_consent_or_attachment(self):
         from test_arrival import Source, context, TOKEN, CASE
 
-        for part, change in (("image", "withdraw"), ("text", "remove")):
-            with self.subTest(part=part):
+        for part, change, stage in (("image", "withdraw", "member"), ("text", "remove", "member"),
+                                    ("image", "remove", "approval"), ("text", "withdraw", "approval"),
+                                    ("text", "withdraw", "attachment")):
+            with self.subTest(part=part, stage=stage):
                 self.calls.clear()
                 source = Source()
                 source.attachments = [service.sha(TOKEN.encode())]
@@ -108,10 +137,27 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
                 outcomes = []
                 attempt = str(uuid4())
 
+                def change_source():
+                    if ready.is_set():
+                        if change == "withdraw":
+                            source.consent = False
+                        else:
+                            source.attachments = []
+                        changed.set()
+
+                def read_attachments(record):
+                    if stage == "attachment":
+                        change_source()
+                    return source.attachments
+
+                source.arrival_attachments = read_attachments
+
                 def step(operation, **data):
                     if operation == "context":
                         return state
                     if operation == "prepare_formal":
+                        if stage == "approval":
+                            change_source()
                         return {"status": "ready", "proof_hash": "1"*64, "text": "欢迎 小禾"}
                     if operation == "begin":
                         state["parts"] = {**prior, part: "sending"}
@@ -135,12 +181,8 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
 
                 async def checking(*args):
                     verified = await present(*args)
-                    if ready.is_set():
-                        if change == "withdraw":
-                            source.consent = False
-                        else:
-                            source.attachments = []
-                        changed.set()
+                    if stage == "member":
+                        change_source()
                     return verified
 
                 with patch.object(self.adapter, "send_resident_arrival", sending), \
@@ -154,7 +196,7 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([c["method"] for c in self.calls], [])
                 self.assertEqual(outcomes, ["not_sent"])
                 self.assertEqual(failure, "channel_not_committed")
-        self.assertEqual(len(self.uploads), 1)
+        self.assertEqual(len(self.uploads), 2)
 
     async def test_wrong_profile_or_peer_blocks_even_before_upload(self):
         with patch.dict(os.environ, {"HERMES_HOME": str(self.root / "other")}):

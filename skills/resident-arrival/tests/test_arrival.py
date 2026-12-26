@@ -225,6 +225,7 @@ class ServiceTests(unittest.TestCase):
     def test_revoked_consent_does_not_degrade_to_public_text(self):
         self.provider.consent = False
         service, ledger = self.service([("context", context())])
+        self.provider.arrival_attachments = lambda _: self.fail("initial consent required before attachment read")
         with self.assertRaisesRegex(ArrivalError, "source_changed"):
             service.process(CASE, self.grant)
         self.assertFalse(self.sender.calls)

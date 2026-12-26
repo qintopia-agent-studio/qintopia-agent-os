@@ -201,3 +201,107 @@ pub(super) async fn changed_photo() -> Result<()> {
     assert!(matches!(blocked,Err(e) if e.to_string()=="card_version_ambiguous"));
     Ok(())
 }
+
+// Fixture only: exercise the live-mode admission branch on loopback PostgreSQL.
+// There is no preview event, no manual admission and no upstream group send.
+pub(super) async fn checkin_only_archive() -> Result<()> {
+    let f = configured(false).await?;
+    let pool = &f.welcome.pool;
+    let stay = case(&f, 0);
+    scenarios::application(&f, 0).await?;
+    setting(&f, 0, "direct", &["image", "text"], None, 0).await?;
+    event(
+        &f,
+        0,
+        "pms.stay.checked_in",
+        "live",
+        StayState::InHouse,
+        None,
+    )
+    .await?;
+    sqlx::query("UPDATE qintopia_agent_os.welcome_cases SET admitted=false WHERE id=$1")
+        .bind(stay)
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "UPDATE qintopia_agent_os.welcome_sources SET mode='live' WHERE source_instance=$1",
+    )
+    .bind(f.seed["source"].as_str())
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE qintopia_agent_os.collaboration_tenants SET mode='live' WHERE tenant_key=$1",
+    )
+    .bind(&f.tenant)
+    .execute(pool)
+    .await?;
+    let call = |mut input: Value| {
+        input["profile"] = json!("erhua");
+        input["case_ref"] = json!(stay);
+        fixture_request(pool, &f.tenant, "live", input)
+    };
+    let before = call(json!({"operation":"context"})).await?;
+    assert_eq!(before["phase"], "formal");
+    assert!(before["card"].is_null());
+    let preview = call(json!({"operation":"context","phase":"preview"})).await;
+    assert!(matches!(preview,Err(e) if e.to_string()=="reservation_required"));
+    let binding: Uuid = sqlx::query_scalar("SELECT binding_id FROM qintopia_agent_os.application_intake_states WHERE tenant_key=$1 AND record_ref='recArrival0'")
+        .bind(&f.tenant).fetch_one(pool).await?;
+    let archive = |r| crate::resident_welcome::shared::fixture_step(pool, &f.tenant, binding, r);
+    let mut r = json!({"operation":"open","profile":"silaoshi","record":"recArrival0","template":"fixture-v10",
+        "authorization":{"scope":"assigned_work","owner":"silaoshi"},"material":digest(b"late card input"),
+        "resource":"2".repeat(64),"field_hash":application_hash("recArrival0")});
+    r["work"] = archive(r.clone()).await?["work"].clone();
+    r["operation"] = json!("register");
+    r["digest"] = json!(digest(b"late card"));
+    let artifact = archive(r.clone()).await?["artifact"].clone();
+    r["operation"] = json!("begin_upload");
+    assert_eq!(archive(r.clone()).await?["started"], true);
+    r["operation"] = json!("finish_upload");
+    r["attachment"] = json!("simulated-recArrival0");
+    archive(r.clone()).await?;
+    r["operation"] = json!("begin_send");
+    assert_eq!(archive(r).await.unwrap_err().to_string(), "case_not_ready");
+    let current = call(json!({"operation":"context"})).await?;
+    assert_eq!(current["card"]["artifact"], artifact);
+    assert_eq!(current["phase"], "formal");
+    let mut args = json!({"operation":"prepare_formal","phase":"formal","basis_hash":current["basis_hash"],
+        "display_name":"模拟recArrival0","verification_fields":verification_fields("recArrival0"),
+        "member_observed_at":Utc::now()});
+    let pair = call(args.clone()).await?;
+    assert_eq!(pair["status"], "ready");
+    args["operation"] = json!("begin");
+    args["proof_hash"] = pair["proof_hash"].clone();
+    for part in ["image", "text"] {
+        args["part"] = json!(part);
+        args["artifact"] = if part == "image" {
+            artifact.clone()
+        } else {
+            Value::Null
+        };
+        args["content_hash"] = if part == "image" {
+            current["card"]["digest"].clone()
+        } else {
+            json!(digest(pair["text"].as_str().unwrap().as_bytes()))
+        };
+        let sent = call(args.clone()).await?;
+        assert_eq!(sent["status"], "started");
+        call(
+            json!({"operation":"finish","phase":"formal","part":part,"attempt":sent["attempt"],
+            "outcome":"sent","receipt":digest(part.as_bytes())}),
+        )
+        .await?;
+    }
+    assert_eq!(
+        call(json!({"operation":"context"})).await?["parts"],
+        json!({"image":"sent","text":"sent"})
+    );
+    let preview: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM qintopia_agent_os.resident_arrival_parts WHERE case_id=$1",
+    )
+    .bind(stay)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(preview, 0);
+    Ok(())
+}

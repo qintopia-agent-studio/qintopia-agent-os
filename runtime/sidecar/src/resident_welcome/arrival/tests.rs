@@ -323,6 +323,7 @@ async fn resident_arrival_postgres_admission_and_revocation() -> Result<()> {
     assert!(start(&f, 1, "text").await.is_err());
     scenarios::approval_and_membership().await?;
     takeover_tests::registered_before_renewal().await?;
+    takeover_tests::checkin_only_archive().await?;
     Ok(())
 }
 

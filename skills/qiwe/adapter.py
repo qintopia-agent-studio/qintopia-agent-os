@@ -162,6 +162,7 @@ DEFAULT_WEBHOOK_PORT = 18661
 DEFAULT_WEBHOOK_PATH = "/qiwe/webhook"
 QIWE_WEBHOOK_AUTH_HEADER = "X-Qintopia-Qiwe-Ingress-Auth"
 DEFAULT_MAX_BODY_BYTES = 1_048_576
+ROOM_DETAIL_MAX_BYTES = 1_048_576
 DEFAULT_MAX_ENVELOPE_EVENTS = 64
 SYSTEM_EVENT_DURABLE_CAPTURE_TIMEOUT_SECONDS = 1.5
 DEFAULT_MAX_REPLY_CHARS = 3500
@@ -2586,7 +2587,11 @@ class QiWeAdapter(BasePlatformAdapter):
             return False
         body = {"method": "/room/batchGetRoomDetail", "params": {"guid": q.guid, "roomIdList": [chat]}}
         async with ClientSession(timeout=ClientTimeout(total=15)) as http:
-            data = await media_transport.post(http, q.api_url, q.token, json=body, single_result=True)
+            # This one-room read includes the roster. Upload and send replies
+            # still have the transport's independent 64 KiB ceiling.
+            data = await media_transport.post(
+                http, q.api_url, q.token, json=body, single_result=True, response_limit=ROOM_DETAIL_MAX_BYTES
+            )
         rooms = data.get("roomList")
         if not isinstance(rooms, list) or len(rooms) != 1 or not isinstance(rooms[0], dict):
             return False

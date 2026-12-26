@@ -20,6 +20,10 @@ change production server files.
 [二花的排房预告和正式入住欢迎](../resident-arrival/README.md#二花-qiwe-出口)复用已有的 QiWe 账号、出站图文协议和已认证的异步图片回调。`QIWE_RESIDENT_ARRIVAL_CONFIG`
 默认未设置。工具不取得渠道凭据，不增加订阅。隔离验收核对固定楼栋、原图、上传后撤权、未知回执和关闭出口后的普通收发。
 
+正式欢迎只读核对一个目标群的成员，群详情响应最多 1
+MiB。仍需唯一匹配本栋群和已确认的账号。图片、文字及上传回执保持 64
+KiB 上限。响应超限或不明确时停止，不能改查其他群或改走其他账号。
+
 ## Current Source
 
 | Source           | Value                                                       |

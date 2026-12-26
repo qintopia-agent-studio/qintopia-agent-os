@@ -170,7 +170,8 @@ pub(super) async fn require_archive_basis(
     let req = Request {
         profile: "erhua".into(),
         case_ref: Some(case),
-        phase: Some("preview".into()),
+        // Resolve the eligible event from this stay, including check-in
+        // without any prior preview. This read never claims a send.
         ..Default::default()
     };
     context::resolve(tx, &scope, &req, true).await?;

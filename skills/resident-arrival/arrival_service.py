@@ -186,21 +186,28 @@ class ArrivalService:
             current["archive_selection"] = selection
         return current
 
-    def read_application(self, current):
+    def current_material(self, current):
         value = self.provider.arrival_material(current["record"], formal=current.get("phase") == "formal")
         if (value["consent"] is not True or value["field_hash"] != current["field_hash"]
                 or value["resource_sha256"] != current["resource_sha256"]):
             raise ArrivalError("source_changed")
+        return value
+
+    def read_application(self, current, *, recheck=False):
+        # First access requires consent before reading attachment references.
+        # For a previously authorized send, observe consent last so withdrawal
+        # during the attachment read cannot be hidden by an older snapshot.
+        value = None if recheck else self.current_material(current)
         try:
             attachments = self.provider.arrival_attachments(current["record"])
         except Exception:
             raise ArrivalError("card_readback_required") from None
         if not isinstance(attachments, list) or any(not isinstance(t, str) for t in attachments):
             raise ArrivalError("card_readback_required")
-        return value, sorted(attachments)
+        return (self.current_material(current) if recheck else value), sorted(attachments)
 
-    def source(self, current):
-        value, attachments = self.read_application(current)
+    def source(self, current, *, recheck=False):
+        value, attachments = self.read_application(current, recheck=recheck)
         selection = current.get("archive_selection")
         if selection and (selection["material"] != value.get("card_material")
                           or selection["attachments"] != attachments):
@@ -243,10 +250,6 @@ class ArrivalService:
         if isinstance(self.sender, QiWeSender):
             self.authorize(grant, current)
             observed = self.sender.member_observation(current["target"], current["member"]["hash"])
-        # Membership may take a network round trip. Re-read the original
-        # before the final local checks of rules, approvals and authority.
-        if self.source(current) != source:
-            raise ArrivalError("source_changed")
         result = self.scoped_step(grant, "prepare_formal", profile=self.authorize(grant, current), case_ref=current["case_ref"],
                                   phase="formal", basis_hash=current["basis_hash"], display_name=name, member_observed_at=observed,
                                   verification_fields=source["verification_fields"], archive_selection=current.get("archive_selection"))
@@ -350,10 +353,11 @@ class ArrivalService:
                     fresh = self.context(case_ref, grant, phase, part=part, attempt=attempt, selection=selection)
                     if fresh["basis_hash"] != current["basis_hash"]:
                         raise ArrivalError("source_changed")
-                    if formal:
-                        if self.prepare_formal(fresh, grant, source) != formal:
-                            raise ArrivalError("source_changed")
-                    elif self.source(fresh) != source:
+                    if formal and self.prepare_formal(fresh, grant, source) != formal:
+                        raise ArrivalError("source_changed")
+                    # Neither a slow membership query nor a pending approval
+                    # lookup may outlive a withdrawal on the original record.
+                    if self.source(fresh, recheck=True) != source:
                         raise ArrivalError("source_changed")
                     self.authorize(grant, fresh)
 
