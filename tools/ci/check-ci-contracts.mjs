@@ -497,8 +497,8 @@ for (const [workflowName, workflowText, expectedEvent] of [
   }
 }
 
-if (ciWorkflow && !ciWorkflow.includes("pnpm pr:check-body")) {
-  errors.push(".github/workflows/ci.yml: pull_request checks must validate PR body");
+if (packageJson.scripts["pr:check-body"] !== "node tools/ci/check-pr-body.mjs") {
+  errors.push("CI and pnpm pr:check-body must use the same validator");
 }
 
 if (ciWorkflow && !ciWorkflow.includes("      - edited")) {
@@ -646,9 +646,24 @@ if (ciWorkflow) {
         errors.push(`.github/workflows/ci.yml: jobs.changes must output ${outputName}`);
       }
     }
-    const detectChangesStep = parsedWorkflow?.jobs?.changes?.steps?.find(
+    const steps = parsedWorkflow?.jobs?.changes?.steps;
+    const changesSteps = Array.isArray(steps) ? steps : [];
+    const detectChangesStep = changesSteps.find(
       (step) => step?.name === "Detect changed files"
     );
+    const bodyStep = changesSteps.find((step) => step?.name === "Validate PR body");
+    if (
+      !bodyStep ||
+      !detectChangesStep ||
+      bodyStep.run !== packageJson.scripts["pr:check-body"] ||
+      bodyStep.if !== "${{ github.event_name == 'pull_request' }}" ||
+      bodyStep["continue-on-error"] ||
+      changesSteps.indexOf(bodyStep) >= changesSteps.indexOf(detectChangesStep)
+    ) {
+      errors.push(
+        ".github/workflows/ci.yml: validate PR bodies before scheduling dependent checks"
+      );
+    }
     const detectChangesScript = String(detectChangesStep?.run ?? "");
     if (
       !/if \[\[ "\$release_please_pr" == "true" \]\]; then\s+full_check=true\s+rust_quality_check=true\s+postgres_integration_check=true/.test(
@@ -674,11 +689,6 @@ if (ciWorkflow) {
         );
       } else {
         const runScript = String(lightCheckStep.run ?? "");
-        if (!runScript.includes("pnpm pr:check-body")) {
-          errors.push(
-            ".github/workflows/ci.yml: Light check must run pnpm pr:check-body for PRs"
-          );
-        }
         if (!runScript.includes("pnpm check:light")) {
           errors.push(
             ".github/workflows/ci.yml: Light check must run pnpm check:light"

@@ -38,6 +38,36 @@ assert.equal(
   "all"
 );
 assert.equal(plan(["README.md"], true).business, "all");
+const morning = "workflows/erhua-morning-brief/tests/fixtures/qunmind-ai-report.md";
+const comfort = "workflows/comfort-reminder/tests/test_journal.py";
+const testUnion = "comfort-reminder erhua-morning-brief";
+const guide = "workflows/erhua-morning-brief/tests/business/README.md";
+assert.equal(plan([guide, "fixtures/qiwe/README.md"]).tier, "docs");
+assert.equal(plan([guide, morning]).business, "erhua-morning-brief");
+assert.equal(plan([morning]).business, "erhua-morning-brief");
+assert.equal(plan([morning, comfort, morning, "docs/README.md"]).business, testUnion);
+assert.equal(plan([comfort, morning]).business, testUnion);
+assert.equal(
+  plan([comfort, morning, "workflows/comfort-reminder/ledger.py"]).business,
+  "all"
+);
+for (const shared of [
+  "tools/testing/lib.mjs",
+  "runtime/sidecar/fixtures/sample.md",
+  "runtime/sidecar/fixtures/README.md",
+  "runtime/postgres/next.sql",
+  "workflows/mystery/tests/fixtures/input.md",
+  ".github/workflows/ci.yml",
+  "skills/qiwe/adapter.py",
+  "unknown",
+]) {
+  const p = plan([comfort, morning, shared]);
+  assert.equal(p.business, "all");
+  assert.equal(p.heavy, true);
+}
+assert.equal(plan([morning, comfort], true).business, "all");
+assert.equal(plan([comfort, "skills/qiwe/adapter.py"]).recovery, true);
+assert.throws(() => plan(["runtime/sidecar/a.rs\nREADME.md"]));
 const ci = read("ci");
 assert.equal(ci.jobs.business.permissions.contents, "read");
 assert.equal(ci.jobs.business.steps.at(-1).if, "always()");
@@ -249,6 +279,98 @@ for (const [tier, full, runtime, exit] of [
   });
   assert.equal(r.status, exit);
 }
+const runSelection = ci.jobs.business.steps.find(
+  (s) => s.name === "Run selected business tests"
+).run;
+const scripts = JSON.parse(fs.readFileSync("package.json", "utf8")).scripts;
+const businessCommand = "tools/testing/run.mjs business";
+assert.equal(scripts["test:business"], "node " + businessCommand);
+function runSuites(feature, fail = "", code = "2") {
+  return spawnSync(
+    "bash",
+    [
+      "-ec",
+      'node() { echo "$*"; if [[ "$*" == "$FAIL" ]]; then return "$CODE"; fi; }\n' +
+        runSelection,
+    ],
+    { encoding: "utf8", env: { FEATURE: feature, FAIL: fail, CODE: code } }
+  );
+}
+const suites = testUnion
+  .split(" ")
+  .map((feature) => businessCommand + " --feature " + feature);
+for (const [input, expected] of [
+  ["all", [businessCommand]],
+  ["comfort-reminder", suites.slice(0, 1)],
+  [testUnion, suites],
+]) {
+  const actual = runSuites(input);
+  assert.equal(actual.status, 0, actual.stderr);
+  assert.deepEqual(actual.stdout.trim().split("\n"), expected);
+  for (const command of expected) {
+    const failed = runSuites(input, command);
+    assert.equal(failed.status, 2);
+    assert.deepEqual(failed.stdout.trim().split("\n"), expected);
+  }
+}
+for (const code of [1, 128, 139, 255]) {
+  const failed = runSuites(testUnion, suites[0], String(code));
+  assert.equal(failed.status, code);
+  assert.deepEqual(failed.stdout.trim().split("\n"), suites);
+}
+for (const code of [130, 137, 143]) {
+  const cancelled = runSuites(testUnion, suites[0], String(code));
+  assert.equal(cancelled.status, code);
+  assert.equal(cancelled.stdout.trim(), suites[0]);
+}
+// A child that stays alive until notified catches a deferred foreground trap.
+const blockingHarness = `
+  if (process.ppid !== Number(process.env.STEP_PID)) process.exit(8);
+  console.log(process.argv.slice(1).join(" "));
+  // Inherited stdout can stay open after the step exits. Check parentage
+  // after a non-instant cleanup, independently of when spawnSync returns.
+  process.once("SIGTERM", () => {
+    setTimeout(() => {
+      if (process.ppid !== Number(process.env.STEP_PID)) process.exit(9);
+      console.log("cleaned");
+      process.exit(130);
+    }, 150);
+  });
+  setTimeout(() => { console.log("expired"); process.exit(1); }, 3000);
+  process.kill(process.ppid, process.env.SIGNAL);
+`;
+for (const [signal, code] of [
+  ["SIGINT", 130],
+  ["SIGTERM", 143],
+]) {
+  for (const feature of ["all", "comfort-reminder", testUnion]) {
+    const step = spawnSync(
+      "bash",
+      [
+        "-ec",
+        'export STEP_PID=$$; node() { exec "$NODE" -e "$PROBE" "$@"; }\n' +
+          runSelection,
+      ],
+      {
+        encoding: "utf8",
+        timeout: 6000,
+        env: {
+          FEATURE: feature,
+          SIGNAL: signal,
+          NODE: process.execPath,
+          PROBE: blockingHarness,
+        },
+      }
+    );
+    assert.equal(step.status, code, step.stderr);
+    assert.deepEqual(step.stdout.trim().split("\n"), [
+      feature === "all" ? businessCommand : suites[0],
+      "cleaned",
+    ]);
+  }
+}
+for (const bad of ["", " ", "none", "unknown\nall", "all *"])
+  assert.notEqual(runSuites(bad).status, 0);
 const light = ci.jobs["check-light"].steps.find((s) => s.name === "Light check").run;
 for (const [tier, packages, commands] of [
   [
@@ -288,11 +410,70 @@ for (const [tier, packages, commands] of [
   if (tier !== "full")
     assert.ok(!ran.includes("check:runtime") && !ran.includes("check:light"));
 }
+const repo = "org/project";
+const generated = {
+  state: "open",
+  base: { ref: "master", sha },
+  head: {
+    repo: { full_name: repo },
+    sha: "b".repeat(40),
+    ref: "release-please--branches--master--components--qintopia-agent-os",
+  },
+  body: "This PR was generated with [Release Please]",
+  user: { login: "github-actions[bot]" },
+};
+
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "change-selection-"));
 try {
   const git = (...args) =>
     execFileSync("git", args, { cwd: scratch, encoding: "utf8" }).trim();
   git("init", "-q");
+  const bodyStep = ci.jobs.changes.steps.find((s) => s.name === "Validate PR body");
+  const template = fs.readFileSync(".github/PULL_REQUEST_TEMPLATE.md", "utf8");
+  const completed = template
+    .replaceAll("- [ ] ", "- [x] ")
+    .replace("## Summary\n", "## Summary\n\nExample\n")
+    .replace("Branch:", "Branch: ci/example")
+    .replace("```text\n\n", "```text\npnpm check\n")
+    .replace("Notes:", "Notes: local only");
+  const eventFile = path.join(scratch, "event.json");
+  const {
+    body: marker,
+    head: { ref: release },
+    user: { login: bot },
+  } = generated;
+  for (const [body, code, login = "contributor", ref = "feat/example"] of [
+    ["", 1],
+    [template, 1],
+    [completed, 0],
+    [marker, 0, bot, release],
+    [marker, 0, "app/github-actions", release],
+    [marker, 1, bot],
+    [marker, 1, "contributor", release],
+    [marker, 1],
+    [template, 1, bot, release],
+  ]) {
+    fs.writeFileSync(
+      eventFile,
+      JSON.stringify({
+        action: "edited",
+        pull_request: { body, user: { login }, head: { ref } },
+      })
+    );
+    const run = spawnSync("bash", ["-ec", bodyStep.run], {
+      env: {
+        ...process.env,
+        GITHUB_EVENT_NAME: "pull_request",
+        GITHUB_EVENT_PATH: eventFile,
+      },
+      encoding: "utf8",
+    });
+    assert.equal(run.status, code, `${login} ${ref}: ${run.stderr}`);
+    if (code === 1) assert.match(run.stderr, /PR body check failed/);
+    else if (body === marker) assert.match(run.stdout, /skipped for Release Please/);
+    else assert.match(run.stdout, /PR body check passed/);
+  }
+  fs.unlinkSync(eventFile);
   const commit = () => {
     git("add", "-A");
     git(
@@ -323,6 +504,84 @@ try {
   assert.notEqual(detect(a, "0".repeat(40)).status, 0);
   fs.writeFileSync(path.join(scratch, "fix.rs"), "fix");
   const c = commit();
+
+  // A gitlink change must stay visible in both the PR and follow-up inventories,
+  // even if the checkout normally ignores submodules.
+  const commitIndex = (parent) =>
+    git(
+      "-c",
+      "user.name=CI",
+      "-c",
+      "user.email=ci@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "commit-tree",
+      git("write-tree"),
+      "-p",
+      parent,
+      "-m",
+      "fixture"
+    );
+  git("config", "diff.ignoreSubmodules", "all");
+  const pointer = (oid) =>
+    git("update-index", "--add", "--cacheinfo", "160000," + oid + ",extension");
+  pointer(a);
+  const linkBase = commitIndex(c);
+  git(
+    "update-index",
+    "--add",
+    "--cacheinfo",
+    "100644," + git("rev-parse", c + ":fix.rs") + ",README.md"
+  );
+  const linkPrior = commitIndex(linkBase);
+  pointer(b);
+  const linkHead = commitIndex(linkPrior);
+  const linkPlan = JSON.parse(
+    execFileSync(
+      process.execPath,
+      [
+        path.resolve("tools/ci/review-scope.mjs"),
+        linkBase,
+        linkHead,
+        linkBase + ".." + linkPrior,
+      ],
+      { cwd: scratch, encoding: "utf8" }
+    )
+  );
+  assert.deepEqual(linkPlan.all, ["README.md", "extension"]);
+  assert.deepEqual(linkPlan.priority, ["extension"]);
+  assert.match(detect(linkBase, linkHead).stdout, /heavy=true/);
+
+  // Changing a gitlink or symlink under a test-like name must never narrow CI.
+  const blob = git("rev-parse", c + ":fix.rs");
+  const pair = (mode, oid) => {
+    git("read-tree", c);
+    git("update-index", "--add", "--cacheinfo", `100644,${blob},${morning}`);
+    git("update-index", "--add", "--cacheinfo", `${mode},${oid},${comfort}`);
+    return commitIndex(c);
+  };
+  const regular = pair("100755", blob);
+  const submodule = pair("160000", a);
+  const symlink = pair("120000", blob);
+  assert.ok(detect(c, regular).stdout.includes("business=" + testUnion));
+  for (const [base, tip] of [
+    [c, submodule],
+    [submodule, c],
+    [submodule, pair("160000", b)],
+    [c, symlink],
+    [symlink, c],
+    [regular, symlink],
+    [submodule, regular],
+  ]) {
+    const run = detect(base, tip);
+    assert.equal(run.status, 0, run.stderr);
+    assert.match(run.stdout, /^business=all$/m);
+    assert.match(run.stdout, /^tier=full$/m);
+    assert.match(run.stdout, /^heavy=true$/m);
+    assert.match(run.stdout, /^recovery=true$/m);
+  }
+  git("read-tree", c);
+
   const head = (previous, guide) =>
     JSON.parse(
       execFileSync(
@@ -393,12 +652,35 @@ try {
         c +
         "\n⚠️ **Review coverage:** omitted:\n- `" +
         path +
-        "`<hr>\n" +
+        "`<hr>\n\n- Follow-up note\n" +
         state.replace("[]", JSON.stringify([path]))
     ).report;
     assert.equal(report.headMatches, true);
     assert.equal(report.listed, 1);
     assert.deepEqual(report.gaps[0].paths, ["`" + path + "`"]);
+  }
+  for (const raw of ["notes<HR>", "notes<hr>", "<hr>", "a`<hr>", "`literal<hr>`"]) {
+    const current = reportFor(
+      prefix + c + "\n**Review coverage:** omitted:\n- " + raw + "\n- next.md\n"
+    );
+    assert.deepEqual(current.gaps[0].paths, [raw, "next.md"]);
+  }
+  for (const [item, display, name] of [
+    ["notes.md <hr>", "notes.md", "notes.md"],
+    ["`notes.md` <HR/>", "`notes.md`", "notes.md"],
+    ["``a`b.md``<hr />", "``a`b.md``", "a`b.md"],
+    ["`notes<hr>`<hr>", "`notes<hr>`", "notes<hr>"],
+  ]) {
+    const current = reportFor(
+      prefix +
+        c +
+        "\n**Review coverage:** omitted:\n- " +
+        item +
+        "\n- Help\n" +
+        state.replace("[]", JSON.stringify([name]))
+    );
+    assert.equal(current.listed, 1);
+    assert.deepEqual(current.gaps[0].paths, [display]);
   }
   for (const bad of [
     "",
@@ -466,7 +748,6 @@ try {
   assert.match(incomplete.report.action, /Inspect all/);
   // Exercise a real git diff larger than execFileSync's default pipe buffer.
   // Populate the scratch index only; no long working-tree paths are needed.
-  const blob = git("rev-parse", c + ":fix.rs");
   const long = "x".repeat(215);
   const files = Array.from(
     { length: 2500 },
@@ -477,20 +758,7 @@ try {
     cwd: scratch,
     input: files.map((name) => "100644 " + blob + "\t" + name + "\0").join(""),
   });
-  const large = git(
-    "-c",
-    "user.name=CI",
-    "-c",
-    "user.email=ci@example.invalid",
-    "-c",
-    "commit.gpgsign=false",
-    "commit-tree",
-    git("write-tree"),
-    "-p",
-    c,
-    "-m",
-    "long paths"
-  );
+  const large = commitIndex(c);
   const list = JSON.parse(
     execFileSync(
       process.execPath,
@@ -499,6 +767,7 @@ try {
     )
   );
   assert.deepEqual(list.all, files);
+  assert.match(detect(c, large).stdout, /heavy=true/);
 
   for (const stale of [
     prefix + b + "\n**Review coverage:** missed\n- old.rs\n",
@@ -521,25 +790,13 @@ try {
       )
     ),
   });
-  const invalid = git(
-    "-c",
-    "user.name=CI",
-    "-c",
-    "user.email=ci@example.invalid",
-    "-c",
-    "commit.gpgsign=false",
-    "commit-tree",
-    git("write-tree"),
-    "-p",
-    large,
-    "-m",
-    "invalid path"
-  );
+  const invalid = commitIndex(large);
   const badNames = spawnSync(
     process.execPath,
     [path.resolve("tools/ci/review-scope.mjs"), large, invalid],
     { cwd: scratch, encoding: "utf8" }
   );
+  assert.notEqual(detect(large, invalid).status, 0);
   assert.equal(badNames.stdout, "");
   assert.notEqual(badNames.status, 0);
   assert.match(badNames.stderr, /ERR_ENCODING_INVALID_ENCODED_DATA|utf-8/i);
@@ -594,18 +851,6 @@ try {
 }
 
 import { dispatchChecks } from "./dispatch-release-checks.mjs";
-const repo = "org/project";
-const generated = {
-  state: "open",
-  base: { ref: "master", sha },
-  head: {
-    repo: { full_name: repo },
-    sha: "b".repeat(40),
-    ref: "release-please--branches--master--components--qintopia-agent-os",
-  },
-  body: "This PR was generated with [Release Please]",
-  user: { login: "github-actions[bot]" },
-};
 function simulate({
   pr = generated,
   file = ".release-please-manifest.json",

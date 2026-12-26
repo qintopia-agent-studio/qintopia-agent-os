@@ -18,6 +18,8 @@
 
 - [2026-12-10 二花 v0.3.23 生产切换与验收状态](2026-12-10-erhua-v0323-production-cutover.md)
 
+- [2026-12-27 PR 触发与检查范围](2026-12-27-pr-routing.md)
+
 - [2026-12-27 PR 评审覆盖与复审](2026-12-27-review-coverage.md)
 
 - [2026-12-26 PR #814 自动评审中断与恢复](2026-12-26-pr814-review-interruption.md)
