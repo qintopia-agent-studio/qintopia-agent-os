@@ -363,7 +363,24 @@ try {
     true
   );
   assert.equal(head(b, prefix + b + state).report.identified, false);
+  const incomplete = head(
+    b,
+    prefix +
+      c +
+      "\n**Review coverage:** files missing:\n- x.rs\n" +
+      state.replace('"complete":true', '"complete":false')
+  );
+  assert.equal(incomplete.report.listed, 1);
+  assert.match(incomplete.report.action, /Inspect all/);
   const agent = read("pr-agent");
+  const writers = agent.jobs["pr-agent"].concurrency;
+  assert.equal(writers.queue, "max");
+  assert.ok(!writers["cancel-in-progress"]);
+  assert.match(
+    writers.group,
+    /github\.event\.pull_request\.number\s*\|\|\s*github\.event\.issue\.number/
+  );
+  assert.doesNotMatch(writers.group, /event_name|comment\.id/);
   const group = agent.concurrency.group;
   assert.match(group, /github\.event_name/);
   assert.match(group, /github\.event\.pull_request\.number/);

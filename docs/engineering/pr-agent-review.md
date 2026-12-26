@@ -100,7 +100,10 @@ the release PR current.
 
 Cancel obsolete automatic runs on the same PR. Slash commands and ignored comments have
 separate concurrency identities so that an issue comment cannot cancel the required pull
-request run. Release Please dispatch remains independent.
+request run. Jobs that can publish a review share a per-PR FIFO queue. The automatic
+workflow can still cancel its own superseded revision. Manual commands cannot overwrite
+a newer automatic result from a simultaneous run. Release Please dispatch remains
+independent.
 
 The third-party PR-Agent Action is pinned to a full commit SHA. Upgrade it through a
 normal PR after reviewing the upstream release.
@@ -112,7 +115,7 @@ normal PR after reviewing the upstream release.
 2. 自动评审保留完整差异。单次输入放不下时启用评审器原生分批，最多三批，合并发现，每轮最多列出 15 条，保留安全、测试、需求检查和历史上下文。分批后仍需核对跨模块行为。
 3. 复审时给清单命令追加上一次已核实的提交。优先核对本轮改动、关联调用方和历史讨论，再检查完整清单。前序提交不在同一历史、基线变化、存在遗漏或公共契约变动时，重新审查全量影响。不用最后一次提交的差异缩减 CI 范围。
 4. 将最新提交的 Reviewer Guide 保存到标准输入，给清单命令加
-   `--guide`。它只统计评审器明确报告的遗漏和裁剪。逐项补审，截短列表、缺报告、批次失败或版本不明时回到完整清单。以 GitHub 实际讨论状态为准。误报说明规格和证据，禁止批量自动关闭。合并前核对完整报告、所有讨论、最新提交和适用检查。无遗漏提示不能证明模型理解了每行代码。
+   `--guide`。它只统计评审器明确报告的遗漏和裁剪。逐项补审，运行记录不完整、截短列表、缺报告、批次失败或版本不明时回到完整清单。以 GitHub 实际讨论状态为准。误报说明规格和证据，禁止批量自动关闭。合并前核对完整报告、所有讨论、最新提交和适用检查。无遗漏提示不能证明模型理解了每行代码。
 
 ## Merge Boundary
 

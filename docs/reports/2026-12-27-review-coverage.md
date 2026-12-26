@@ -21,6 +21,16 @@ tokens，指出列表留空行、旧提交不可用两种清单问题。两项�
 [lint]:
   https://github.com/qintopia-agent-studio/qintopia-agent-os/actions/runs/51985834232/job/160732661052
 
+复审发现不完整报告即使列出路径也需要全量核对，`7be97a3d`
+保留 49 个遗漏提示并回到 54 个文件的清单。授权指令与自动报告的写入作业按同一 PR 串行。工作流仍按事件隔离取消。
+
+本地独立工具 actionlint 1.7.12 不识别 `queue: max`。仓库未使用它作门禁。按
+[GitHub 作业并发文档][queue]在发布作业使用等待队列，取消旧版仅在上层自动工作流。用实际 GitHub
+Actions 执行验证是否接受此语法。
+
+[queue]:
+  https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idconcurrency
+
 验收时比较同类规模的报告、日志、评审轮次和耗时。模型回退、用量和费用须有对应证据。如中转站不接受预算，降低仓库变量，复查当次真实输入和覆盖。整体可撤销本次 PR，不涉及生产部署、密钥或业务数据。
 
 [log]:

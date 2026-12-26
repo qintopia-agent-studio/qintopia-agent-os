@@ -84,7 +84,7 @@ export function coverage(guide, head) {
     action:
       !identified ||
       gaps.some((g) => !g.paths.length) ||
-      (last && last.complete !== true && !listed.size) ||
+      (last && (last.complete !== true || last.kind === "partial")) ||
       /chunk\(s\) failed|\.\.\. and \d+ more/.test(visible)
         ? "Inspect all files: unbound or incomplete report"
         : gaps.length

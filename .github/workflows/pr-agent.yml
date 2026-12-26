@@ -30,6 +30,13 @@ permissions:
 jobs:
   pr-agent:
     name: PR-Agent review assistant
+    # Serialize writers of the same persistent guide. Unrelated comments
+    # cannot replace an automatic run, including while it waits to start.
+    concurrency:
+      group:
+        review-publisher-${{ github.event.pull_request.number ||
+        github.event.issue.number || github.ref }}
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 10
     if: >
