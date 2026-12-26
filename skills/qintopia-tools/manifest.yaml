@@ -24,6 +24,7 @@ validation:
     - pnpm skills:qintopia-tools:check
     - pnpm check:light
 dependencies:
+  - skills/person-foundation
   - agents/erhua
   - agents/xiaoman
   - agents/wenyuange

@@ -72,17 +72,18 @@ pub(super) fn formal_route(path: &str) -> bool {
 
 fn erhua_tool_allowed(operation: &str, tool: &str) -> bool {
     operation == "person_foundation_tool"
-        && matches!(
-            tool,
-            "context"
-                | "workspace"
-                | "change_knowledge"
-                | "remember"
-                | "history"
-                | "task_status"
-                | "delegate_review"
-                | "candidates"
-        )
+        && (super::store::agent_management::mounted(tool)
+            || matches!(
+                tool,
+                "context"
+                    | "workspace"
+                    | "change_knowledge"
+                    | "remember"
+                    | "history"
+                    | "task_status"
+                    | "delegate_review"
+                    | "candidates"
+            ))
 }
 
 pub(super) async fn dispatch(
@@ -1657,6 +1658,14 @@ pub(super) async fn broker_invoke(
         "agent_tool_denied"
     );
     let t = r.trusted_context;
+    if r.tool.starts_with("management_") {
+        ensure!(
+            profile == "erhua" && r.operation == "person_foundation_tool",
+            "agent_tool_denied"
+        );
+        return super::store::agent_management::invoke(store, gateway, t, &r.tool, r.arguments)
+            .await;
+    }
     if r.operation == "person_foundation_tool" && r.tool.starts_with("welcome_operations_") {
         return super::store::welcome_review::broker_invoke(
             store,

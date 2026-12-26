@@ -12,6 +12,7 @@ description: >
   general-purpose contact tools for the agent.
 author: Qintopia
 provides_tools:
+  - qiwe_comfort_private
   - qintopia_space_change_prepare
   - qintopia_space_change_confirm
   - qintopia_space_change_status

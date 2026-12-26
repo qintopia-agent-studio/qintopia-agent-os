@@ -2,6 +2,15 @@
 
 Status: adopting source snapshot
 
+二花的[私聊管理](../person-foundation/README.md#二花私聊管理)默认关闭。启用后，普通私聊交给 Hermes 选择工具。
+
+插件并行核对通道、会话、发信人、接收账号、设备与平台消息标识。模型不能传入来源身份、原始回调或确认凭据。
+
+管理服务仅凭受保护的 NATS 原始主题和对应消息核验，不信任普通消息主题中自报的认证标志。登记和授权都不发送群消息。
+
+`qiwe_comfort_private`
+仅在新模式和原舒适区入口都启用的二花 Profile 挂载，接收当前可信私聊，不接受模型改写的消息、账号或目标。专用业务仍执行原有核验和发送限制。通用身份问题走人员工具。对“同意刚才这条申请”等跨业务指代先澄清。关闭新模式恢复原专用路径，不清除授权和审计。
+
 This package is the future monorepo home for the QiWe / WeCom Hermes platform adapter.
 M4B imports a clean source snapshot from `../qiwei-hermes-plugin@6f69794`. It does not
 change production server files.
@@ -68,8 +77,10 @@ to `0.4` seconds.
 The switch governs ordinary group turns only. An explicitly authenticated QiWe direct
 session keeps the existing direct-tool behavior without projecting a group policy, but
 the gateway platform, conversation type, chat, speaker, and message fields must all be
-present. Direct tools remain bound to the current direct conversation and speaker; a
-direct turn cannot select a group target or another user.
+present. Direct tools remain bound to the current direct conversation and speaker. The
+existing Space tools cannot select a group from a direct turn. The optional private
+management tools resolve a separate set of authorized bindings in Person Foundation.
+They never project a group session or provide a send destination.
 
 The enforcement switch defaults to `0` for the one-time reviewed rollout. Ordinary
 capabilities remain registered, but a governed call is effective only when the current
@@ -144,6 +155,12 @@ SHA-256. The plaintext bearer belongs solely in the isolated runner environment.
   `ingress_auth_verified` value and derives that fact only from the ACL-protected
   subject. Compatibility-mode or ordinary raw capture therefore cannot self-assert
   trust, drive Space event mappings, or count as real shadow evidence.
+- With Erhua private management enabled, authenticated personal text events with a
+  stable provider ID and verified receiving account also use this protected raw subject.
+  After acknowledgement the ordinary normalized message is still published. Without
+  acknowledgement the adapter retains ordinary capture and conversation. Management
+  requires a stored protected receipt. This path does not change the system-event
+  acknowledgement policy.
 - Keeps ordinary message capture best-effort even when NATS is unavailable. The separate
   `QIWE_SYSTEM_EVENT_DURABLE_CAPTURE_ENABLED=1` gate applies only to authenticated
   system events: the whole `data[]` envelope has a fixed 1.5-second budget to receive a
