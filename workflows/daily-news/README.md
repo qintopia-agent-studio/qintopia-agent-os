@@ -121,7 +121,7 @@ K -->|平台确认| N[另验群内可见]
 
 按[测试目录](../../tools/testing/catalog.json)运行
 `pnpm test:business -- --feature daily-news`。该命令使用独占的 Docker
-PostgreSQL、模拟群和本机模拟服务。模拟时钟下每次调度只选取本场景指定群的计划。同库另一群即使同时到期，也不应推进游标或生成工单。正式调度仍按原范围扫描。
+PostgreSQL、模拟群和本机模拟服务。模拟会话内固定计划计算时钟，跨越播报时刻时显式推进。任职、授权、确认期限、回执和租约保留数据库时间。模拟时钟下每次调度只选取本场景指定群的计划。同库另一群即使同时到期，也不应推进游标或生成工单。正式调度仍按原范围扫描。
 
 在独占的一次性 PostgreSQL 上按[测试指南](../../docs/testing/agent-guide.md)显式设置测试库和门禁，运行
 `pnpm test:sidecar --features postgres-integration-tests daily_news -- --ignored --test-threads=1`。测试使用模拟来源、模型及发送器。无真实调用许可。可暂停指定计划、撤销指定群的新闻发布许可或禁用新闻执行能力。另可单独撤下新闻管理入口。保留版本、历史、期次和未确认尝试，不关闭共享调度器。

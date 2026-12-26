@@ -195,7 +195,15 @@ pub(crate) async fn fixtures<T>(
     editor: Value,
     future: impl std::future::Future<Output = T>,
 ) -> T {
-    SIMULATED.scope((source, editor), future).await
+    // Keep one clock across preview, confirmation and nested editor fixtures.
+    // Allow for the real DB guard against writing elapsed schedules, while
+    // keeping the same-day reschedule (+10 min) inside the test window.
+    let at = plans::PLAN_TIME
+        .try_with(|at| *at)
+        .unwrap_or_else(|_| Utc::now() + Duration::minutes(5));
+    plans::PLAN_TIME
+        .scope(at, SIMULATED.scope((source, editor), future))
+        .await
 }
 
 pub(crate) fn simulated() -> bool {

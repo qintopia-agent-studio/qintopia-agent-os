@@ -374,10 +374,36 @@ impl News {
         assert_eq!(normal["next_run_at"], restored["next_run_at"]);
         assert_eq!(normal["schedule"], restored["schedule"]);
         assert_eq!(normal["settings"], restored["settings"]);
-        assert!(s.ask(OWNER, QUERY, list.clone()).await?["plans"]
-            .as_array()
-            .unwrap()
-            .contains(&second));
+
+        // Crossing the real slot between preview and approval *must* invalidate
+        // the promise. Exercise both sides explicitly instead of waiting for it.
+        use crate::daily_news::plans::PLAN_TIME;
+        let patch = update(json!({"settings":{"limit":11}}));
+        let before = PLAN_TIME
+            .scope(
+                skip - Duration::milliseconds(1),
+                self.presented(OWNER, patch.clone()),
+            )
+            .await?;
+        assert_eq!(
+            before["preview"]["after"]["next_run_at"],
+            normal["next_run_at"]
+        );
+        let stale = PLAN_TIME.scope(skip, self.reply(OWNER, "确认修改")).await;
+        assert_eq!(
+            stale.unwrap_err().to_string(),
+            "management_preview_conflict"
+        );
+        let after = PLAN_TIME.scope(skip, s.ask(OWNER, PREPARE, patch)).await?;
+        assert_eq!(
+            serde_json::from_value::<DateTime<Utc>>(
+                after["preview"]["after"]["next_run_at"].clone()
+            )?,
+            skip + Duration::days(1)
+        );
+        let listed = s.ask(OWNER, QUERY, list.clone()).await?;
+        assert!(listed["plans"].as_array().unwrap().contains(&normal));
+        assert!(listed["plans"].as_array().unwrap().contains(&second));
         assert_eq!(
             s.ask(OWNER, QUERY, json!({"view":"news","group":"AI 群"}))
                 .await?["plans"],

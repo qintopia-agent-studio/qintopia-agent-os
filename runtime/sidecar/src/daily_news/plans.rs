@@ -4,6 +4,13 @@ use chrono::NaiveDate;
 use sqlx::{Postgres, Row, Transaction};
 
 pub(crate) type Tx<'a> = Transaction<'a, Postgres>;
+
+#[cfg(all(test, feature = "postgres-integration-tests"))]
+tokio::task_local! {
+    // Only plan calculations. Authorization, leases and persistence use DB time.
+    pub(crate) static PLAN_TIME: DateTime<Utc>;
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Plan {
@@ -204,6 +211,8 @@ pub(crate) async fn revise(
     let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&mut **tx)
         .await?;
+    #[cfg(all(test, feature = "postgres-integration-tests"))]
+    let now = PLAN_TIME.try_with(|at| *at).unwrap_or(now);
     if let Some(date) = patch.skip_date {
         ensure!(
             date >= now.with_timezone(&zone).date_naive(),
