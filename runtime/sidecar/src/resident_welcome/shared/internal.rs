@@ -21,6 +21,69 @@ fn key(scope: &Scope, application: Uuid, r: &Request) -> String {
     )
 }
 
+// Keep the original key prefix for readback. A changed application or
+// consent may have identical material. Only a preparation that never began
+// uploading can be left behind for a new version. Never rewrite its basis.
+async fn current_archive(
+    tx: &mut Transaction<'_, Postgres>,
+    scope: &Scope,
+    r: &Request,
+) -> Result<(Uuid, String, Value)> {
+    let application = sqlx::query(
+        "SELECT a.id,a.revision,a.consent_version FROM qintopia_agent_os.application_intake_states i
+        JOIN qintopia_agent_os.welcome_applications a ON a.id=i.application_id
+        WHERE i.binding_id=$1 AND i.tenant_key=$2 AND i.resource_alias=$3 AND i.record_ref=$4
+        AND a.valid AND a.consent_active AND a.field_hash=$5 FOR SHARE OF i,a",
+    )
+    .bind(scope.binding)
+    .bind(&scope.tenant)
+    .bind(&scope.alias)
+    .bind(&r.record)
+    .bind(&r.field_hash)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| anyhow!("source_changed"))?;
+    let app: Uuid = application.get("id");
+    let source = json!({"revision":application.get::<i64,_>("revision"),"consent_version":application.get::<i64,_>("consent_version"),
+        "field_hash":r.field_hash,"material":r.material,"template":r.template});
+    let base = key(scope, app, r);
+    let current = format!(
+        "{base}/{}/{}",
+        source["revision"], source["consent_version"]
+    );
+    // Existing jobs from before versioned keys retain their work and media
+    // receipts. Never bypass an unresolved upload by opening another work.
+    let prior = sqlx::query(
+        "SELECT idempotency_key,metadata->'internal_card' AS card
+        FROM qintopia_agent_os.work_items WHERE work_item_type='welcome_card'
+        AND (idempotency_key=$1 OR starts_with(idempotency_key,$1||'/'))
+        AND metadata ? 'internal_card' FOR SHARE",
+    )
+    .bind(&base)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut matched = None;
+    for row in prior {
+        let saved: Value = row.get("card");
+        let existing: String = row.get("idempotency_key");
+        if saved["status"] == "prepared" && saved["source"] != source && existing != current {
+            continue;
+        }
+        let legacy = saved["source"].is_null()
+            && saved["status"] == "registered"
+            && source["revision"] == 1
+            && source["consent_version"] == 1;
+        ensure!(
+            matched.is_none()
+                && (existing == base || existing == current)
+                && (saved["source"] == source || legacy),
+            "source_changed"
+        );
+        matched = Some(existing);
+    }
+    Ok((app, matched.unwrap_or(current), source))
+}
+
 pub(super) async fn verify(
     tx: &mut Transaction<'_, Postgres>,
     scope: &Scope,
@@ -28,8 +91,10 @@ pub(super) async fn verify(
     r: &Request,
     part: &str,
 ) -> Result<()> {
+    let (app, key, _) = current_archive(tx, scope, r).await?;
+    ensure!(app == application, "source_changed");
     let state:Value=sqlx::query_scalar("SELECT metadata->'internal_card' FROM qintopia_agent_os.work_items WHERE id=$1 AND idempotency_key=$2 AND status='completed' FOR SHARE")
-        .bind(r.work).bind(key(scope,application,r)).fetch_optional(&mut **tx).await?.ok_or_else(||anyhow!("artifact_conflict"))?;
+        .bind(r.work).bind(key).fetch_optional(&mut **tx).await?.ok_or_else(||anyhow!("artifact_conflict"))?;
     ensure!(
         state["status"] == "registered"
             && r.artifact.is_some()
@@ -46,22 +111,7 @@ pub(super) async fn archive(
     r: &Request,
 ) -> Result<Value> {
     check(r)?;
-    let application = sqlx::query(
-        "SELECT a.id,a.revision,a.consent_version FROM qintopia_agent_os.application_intake_states i
-        JOIN qintopia_agent_os.welcome_applications a ON a.id=i.application_id
-        WHERE i.binding_id=$1 AND i.tenant_key=$2 AND i.resource_alias=$3 AND i.record_ref=$4
-        AND a.valid AND a.consent_active AND a.field_hash=$5 FOR SHARE OF i,a",
-    )
-    .bind(scope.binding)
-    .bind(&scope.tenant)
-    .bind(&scope.alias)
-    .bind(&r.record)
-    .bind(&r.field_hash)
-    .fetch_optional(&mut **tx)
-    .await?
-    .ok_or_else(|| anyhow!("source_changed"))?;
-    let app: Uuid = application.get("id");
-    let key = key(scope, app, r);
+    let (app, key, source) = current_archive(tx, scope, r).await?;
     let work = if r.operation == "open" {
         create_profile_work(
             tx,
@@ -79,8 +129,6 @@ pub(super) async fn archive(
         WHERE id=$1 AND idempotency_key=$2 AND work_item_type='welcome_card' AND status IN ('processing','completed') FOR UPDATE")
         .bind(work).bind(key).fetch_optional(&mut **tx).await?.ok_or_else(||anyhow!("source_changed"))?;
     let mut state = row.get::<Option<Value>, _>("state").unwrap_or(Value::Null);
-    let source = json!({"revision":application.get::<i64,_>("revision"),"consent_version":application.get::<i64,_>("consent_version"),
-        "field_hash":r.field_hash,"material":r.material,"template":r.template});
     if r.operation == "open" {
         let known = known_attachments(tx, scope, app, &r.resource).await?;
         return Ok(

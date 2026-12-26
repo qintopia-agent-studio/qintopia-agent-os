@@ -110,26 +110,7 @@ pub(super) async fn resolve(
         "application":row.get::<Uuid,_>("application_id"),"person":row.get::<Uuid,_>("person_id"),
         "identity_link":row.get::<Uuid,_>("identity_link_id"),"identity_version":row.get::<i64,_>("identity_version"),
         "epoch":row.get::<i64,_>("execution_epoch")});
-    let existing = sqlx::query(
-        "SELECT destination_basis FROM qintopia_agent_os.resident_arrival_runs WHERE case_id=$1",
-    )
-    .bind(case)
-    .fetch_optional(&mut **tx)
-    .await?;
     let preview = states(tx, case).await?;
-    let effect = preview
-        .as_object()
-        .unwrap()
-        .values()
-        .any(|v| v != "prepared");
-    if effect {
-        ensure!(
-            existing
-                .as_ref()
-                .is_some_and(|r| r.get::<Value, _>("destination_basis") == destination),
-            "changed_stay_requires_review"
-        );
-    }
     let in_house = snapshot.state == StayState::InHouse && arrival <= snapshot.business_date;
     let formal_due = in_house && row.get::<bool, _>("formal");
     let late = in_house && preview["text"] == "sent";

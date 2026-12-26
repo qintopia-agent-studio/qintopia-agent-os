@@ -74,6 +74,23 @@ async fn observe_member(
     Ok(())
 }
 
+// A new live event can advance only the epoch. In particular a changed
+// route, target version, date, application or identity is never equivalent.
+fn same_destination(old: &Value, current: &Value, allow_earlier: bool) -> bool {
+    if old == current {
+        return true;
+    }
+    let (Some(prior), Some(now)) = (old["epoch"].as_i64(), current["epoch"].as_i64()) else {
+        return false;
+    };
+    if !allow_earlier || prior >= now {
+        return false;
+    }
+    let mut expected = current.clone();
+    expected["epoch"] = json!(prior);
+    old == &expected
+}
+
 pub(super) async fn check_history(
     tx: &mut Transaction<'_, Postgres>,
     case: Uuid,
@@ -86,52 +103,92 @@ pub(super) async fn check_history(
     let epoch = destination["epoch"]
         .as_i64()
         .ok_or_else(|| anyhow!("source_changed"))?;
-    let rows=sqlx::query("SELECT a.target_id,a.phase,a.part,a.status,a.foundation_basis,a.execution_epoch
+    let rows=sqlx::query("SELECT a.target_id,a.phase,a.part,a.status,a.foundation_basis,a.execution_epoch,a.receipt_hash,
+            (a.status='retryable' AND a.receipt_hash IS NULL AND EXISTS(
+                SELECT 1 FROM qintopia_agent_os.work_item_events e
+                WHERE e.work_item_id=a.work_item_id AND e.event_type='arrival_formal_result'
+                AND e.actor_type='system' AND e.data->>'status'='retryable'
+                AND e.data->>'attempt'=a.attempt_id::text AND e.data->>'part'=a.part)) AS not_sent
         FROM qintopia_agent_os.welcome_actions a JOIN qintopia_agent_os.welcome_targets t ON t.id=a.target_id
         WHERE a.case_id=$1 AND t.kind='building' AND (a.status IN ('claimed','sending','unknown','succeeded','failed')
-            OR (a.phase='formal' AND a.status='retryable' AND a.execution_epoch<>$2
-                AND a.foundation_basis ? 'arrival_destination'))
+            OR (a.phase='formal' AND a.status='retryable' AND a.foundation_basis ? 'arrival_destination'))
         FOR SHARE OF a")
-        .bind(case).bind(epoch).fetch_all(&mut **tx).await?;
+        .bind(case).fetch_all(&mut **tx).await?;
+    // A prior success is read-only. It may accompany the matching, provably
+    // unsubmitted part, including during and after its new claim. It cannot
+    // make a dormant case eligible for a new action by itself.
+    let continuing = |part: &str| {
+        formal
+            && rows.iter().any(|r| {
+                r.get::<&str, _>("phase") == "formal"
+                    && r.get::<&str, _>("part") == part
+                    && (r.get::<bool, _>("not_sent")
+                        || (r.get::<i64, _>("execution_epoch") == epoch
+                            && matches!(
+                                r.get::<&str, _>("status"),
+                                "sending" | "unknown" | "succeeded"
+                            )))
+            })
+    };
+    if preview
+        .as_object()
+        .unwrap()
+        .values()
+        .any(|v| v != "prepared")
+    {
+        let prior:Option<Value>=sqlx::query_scalar(
+            "SELECT destination_basis FROM qintopia_agent_os.resident_arrival_runs WHERE case_id=$1 FOR SHARE")
+            .bind(case).fetch_optional(&mut **tx).await?;
+        let complete = preview["text"] == "sent" && preview["image"] == "sent";
+        let resume = complete && (continuing("text") || continuing("image"));
+        ensure!(
+            prior.is_some_and(|old| same_destination(&old, destination, resume)),
+            "changed_stay_requires_review"
+        );
+    }
     let mut parts = json!({});
-    for row in rows {
+    for row in &rows {
         let phase: &str = row.get("phase");
         let state: &str = row.get("status");
+        let part: &str = row.get("part");
         let basis: Value = row
             .get::<Option<Value>, _>("foundation_basis")
             .unwrap_or_default();
+        let prior = &basis["arrival_destination"];
+        let carry_image = phase == "formal"
+            && part == "image"
+            && state == "succeeded"
+            && row
+                .get::<Option<&str>, _>("receipt_hash")
+                .is_some_and(super::sha)
+            && basis["arrival_content"].is_object()
+            && continuing("text");
+        ensure!(
+            json!(row.get::<Uuid, _>("target_id")) == destination["target"]
+                && (prior.is_null()
+                    || (prior["epoch"] == row.get::<i64, _>("execution_epoch")
+                        && same_destination(
+                            prior,
+                            destination,
+                            state == "retryable" || carry_image
+                        ))),
+            "changed_stay_requires_review"
+        );
         if state == "retryable" {
-            // A new event may replace only the epoch. A different route, stay
-            // or target must not evade the old action via a new key.
-            let old_epoch: i64 = row.get("execution_epoch");
-            let mut expected = destination.clone();
-            expected["epoch"] = json!(old_epoch);
             ensure!(
-                formal
-                    && old_epoch < epoch
-                    && basis["arrival_destination"] == expected
-                    && json!(row.get::<Uuid, _>("target_id")) == destination["target"],
-                "changed_stay_requires_review"
+                formal && !prior.is_null() && row.get::<bool, _>("not_sent"),
+                "arrival_phase_conflict"
             );
             continue;
         }
-        ensure!(
-            json!(row.get::<Uuid, _>("target_id")) == destination["target"]
-                && (basis["arrival_destination"].is_null()
-                    || basis["arrival_destination"] == *destination),
-            "changed_stay_requires_review"
-        );
         if phase == "preview" {
             ensure!(formal && state == "succeeded", "arrival_phase_conflict");
         } else if phase == "formal" {
             ensure!(
-                formal
-                    && !basis["arrival_destination"].is_null()
-                    && matches!(state, "succeeded" | "unknown" | "sending"),
+                formal && !prior.is_null() && matches!(state, "succeeded" | "unknown" | "sending"),
                 "arrival_phase_conflict"
             );
-            parts[row.get::<&str, _>("part")] =
-                json!(if state == "succeeded" { "sent" } else { state });
+            parts[part] = json!(if state == "succeeded" { "sent" } else { state });
         }
     }
     if !formal {
@@ -372,11 +429,7 @@ pub(super) async fn begin(
             AND (welcome_actions.execution_epoch=EXCLUDED.execution_epoch OR (
                 welcome_actions.status='retryable' AND welcome_actions.execution_epoch<EXCLUDED.execution_epoch
                 AND welcome_actions.receipt_hash IS NULL AND welcome_actions.foundation_basis ? 'arrival_destination'
-                AND welcome_actions.foundation_basis->'arrival_content'=EXCLUDED.foundation_basis->'arrival_content'
-                AND EXISTS(SELECT 1 FROM qintopia_agent_os.work_item_events e
-                    WHERE e.work_item_id=welcome_actions.work_item_id AND e.event_type='arrival_formal_result'
-                    AND e.actor_type='system' AND e.data->>'status'='retryable'
-                    AND e.data->>'attempt'=welcome_actions.attempt_id::text AND e.data->>'part'=welcome_actions.part)))")
+                AND welcome_actions.foundation_basis->'arrival_content'=EXCLUDED.foundation_basis->'arrival_content'))")
         .bind(case).bind(target).bind(part).bind(work).bind(basis["approval_ref"].as_str().map(Uuid::parse_str).transpose()?)
         .bind(current["destination"]["target_version"].as_i64()).bind(current["destination"]["epoch"].as_i64())
         .bind(attempt).bind(artifact).bind(&basis).execute(&mut **tx).await?;

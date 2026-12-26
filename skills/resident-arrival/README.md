@@ -36,7 +36,11 @@ flowchart TD
 
 正式欢迎准备及领取许可时，用申请白名单字段复核已保存的摘要。可能包含联系方式的校验材料只经受信宿主与本机账本间的标准输入作内存校验，不进入公开文案、工具参数、模型、审计或投递记录。
 
-切换执行代次不重放旧事件。仅当上一次正式尝试已明确在渠道提交前终止，新代次有独立的实时入住事件，且相同住宿事项、目标、图文及当前授权重新通过核验时，才能沿用原动作键另领一次许可。原尝试的迟到回执无效。已有送达、发送中、结果不明或目标变化仍按原限制停止。
+切换执行代次不重放旧事件。仅当上一次正式尝试已明确在渠道提交前终止，新代次有独立的实时入住事件，且相同住宿事项、目标、图文及当前授权重新通过核验时，才能沿用原动作键另领一次许可。原尝试的迟到回执无效。原图有成功回执而文字明确未交给渠道时，只能补同版文字，不能重发图片。已完整送达的预告保留原回执。没有未发依据、仍在发送、结果不明或目标变化时停止。
+
+### 上游原卡的版本
+
+原制卡账本在登记与开始上传时均须匹配当前申请修订和同意版本。撤回后再次同意，即使公开材料相同，也不能沿用旧上传许可。旧准备记录保留，现版本单独登记。已上传或上传结果不明时不能自动重传。二花仍只回读归档成果。
 
 ## 对话与后台执行边界
 
@@ -53,6 +57,7 @@ flowchart TD
 | Tool [`qintopia_resident_arrival`](__init__.py) 与 [Plugin](plugin.yaml)                                                                         | 扩展                       | 二花 Hermes Profile 只交 `case_ref`，模型不能选阶段、群或内容                                   | 同一 Profile 挂载、卸载、旧调用拒绝、重挂通过                  |
 | [Green PMS 接收与消费](../../runtime/sidecar/src/resident_welcome/arrival/receiver.rs)                                                           | 复用，补接收归属及代次     | Worker 推送签名事件，Sidecar 领取后只读回查                                                     | 双库同一订单从预订到实际入住，模拟投递取得四条回执，重放无新增 |
 | [宿主](arrival_host.py)、[办理逻辑](arrival_service.py)、[授权](arrival_access.py)                                                               | 修改                       | 工具和[原调度脚本](../../runtime/hermes/scripts/qintopia_erhua_arrival_tick.sh)触发本机有界轮次 | 分栋、分阶段撤权和整体暂停已验。本次未注册真实调度             |
+| [原申请内部归档](../../runtime/sidecar/src/resident_welcome/shared/internal.rs)                                                                  | 修正版本核对               | 上游制卡宿主在 Sidecar 登记及领取上传许可，二花没有上传权                                       | 撤回后重新同意只能按当前版本登记，未决上传不能重开             |
 | [原申请只读适配器](../resident-welcome-card/adapters.py) 与 [原卡关联](../../runtime/sidecar/src/resident_welcome/arrival/archive.rs)            | 扩展                       | 二花宿主回读原行和原卡，不改飞书                                                                | 新旧归档、同意版本、并发关联及附件异常已验。真实原行待核       |
 | [正式欢迎](../../runtime/sidecar/src/resident_welcome/arrival/formal.rs) 与 [本栋规则](../../runtime/sidecar/src/resident_welcome/foundation.rs) | 新增阶段处理，复用已有规则 | Sidecar 核对实际入住、当前在群、持续授权或已有的逐项批准                                        | 退群、撤权及错人均停止，同版再获准只补文字，无转审             |
 | `QiWeSender`、`ArrivalGateway` 和 [QiWe 适配器](../qiwe/adapter.py)                                                                              | 接入二花原账号的独立出口   | 宿主经本机 Unix socket 交给已连接的二花进程，复用[媒体传输](../qiwe/sensor_history_reply.py)    | 模拟接口核对群、成员、PNG 字节和回执。真实账号及群内收件待验   |

@@ -185,7 +185,8 @@ pub(super) async fn approval_and_membership() -> Result<()> {
     .fetch_one(pool)
     .await?;
     assert!(!review_created);
-    formal_without_preview(&f).await
+    formal_without_preview(&f).await?;
+    completed_preview_before_resume().await
 }
 
 // A departure and a capability revocation must both serialize with the
@@ -380,12 +381,7 @@ async fn resume_same_welcome(f: &Fixture, current: &Value, image_attempt: Uuid) 
     assert_ne!(renewed["proof_hash"], ready["proof_hash"]);
     assert!(request(f, 1, args.clone()).await.is_err());
     args["proof_hash"] = renewed["proof_hash"].clone();
-    let claim = request(f, 1, args.clone()).await?;
-    assert_eq!(claim["status"], "started");
-    let sent = json!({"operation":"finish","phase":"formal","part":"text",
-        "attempt":claim["attempt"],"outcome":"sent","receipt":digest(b"confirmed-text")});
-    assert_eq!(request(f, 1, sent).await?["status"], "sent");
-    assert_eq!(request(f, 1, args).await?["status"], "sent");
+    resume_text_after_epoch(f, args).await?;
     assert_eq!(
         context(f, 1).await?["parts"],
         json!({"image":"sent","text":"sent"})
@@ -421,6 +417,92 @@ async fn resume_same_welcome(f: &Fixture, current: &Value, image_attempt: Uuid) 
     )
     .await?;
     assert!(context(f, 1).await.is_err());
+    Ok(())
+}
+
+async fn resume_text_after_epoch(f: &Fixture, mut args: Value) -> Result<()> {
+    let first = request(f, 1, args.clone()).await?;
+    assert_eq!(first["status"], "started");
+    let mut finish = json!({"operation":"finish","phase":"formal","part":"text",
+        "attempt":first["attempt"],"outcome":"not_sent"});
+    assert_eq!(request(f, 1, finish.clone()).await?["status"], "prepared");
+    bump_epoch(f).await?;
+    assert!(context(f, 1).await.is_err());
+    event(
+        f,
+        1,
+        "pms.stay.checked_in",
+        "live",
+        StayState::InHouse,
+        None,
+    )
+    .await?;
+    let next = context(f, 1).await?;
+    assert_eq!(next["parts"], json!({"image":"sent"}));
+    assert!(request(f, 1, args.clone()).await.is_err());
+    args["basis_hash"] = next["basis_hash"].clone();
+    let current = prepare(f, 1).await?;
+    assert_eq!(current["status"], "ready");
+    args["proof_hash"] = current["proof_hash"].clone();
+    let claim = request(f, 1, args.clone()).await?;
+    assert_eq!(claim["status"], "started");
+    assert_ne!(claim["attempt"], first["attempt"]);
+    assert_eq!(
+        context(f, 1).await?["parts"],
+        json!({"image":"sent","text":"sending"})
+    );
+    finish["outcome"] = json!("sent");
+    finish["receipt"] = json!(digest(b"confirmed-text"));
+    assert!(request(f, 1, finish.clone()).await.is_err());
+    finish["attempt"] = claim["attempt"].clone();
+    assert_eq!(request(f, 1, finish).await?["status"], "sent");
+    assert_eq!(request(f, 1, args).await?["status"], "sent");
+    Ok(())
+}
+
+async fn completed_preview_before_resume() -> Result<()> {
+    let f = configured(true).await?;
+    let case_ref = case(&f, 1);
+    setting(&f, 1, "direct", &["image", "text"], None, 0).await?;
+    card(&f, 1, false).await?;
+    let mut attempts = vec![];
+    for part in ["image", "text"] {
+        let claim = start(&f, 1, part).await?;
+        finish(&f, 1, part, &claim, "sent").await?;
+        attempts.push(id(&claim["attempt"]));
+    }
+    event(
+        &f,
+        1,
+        "pms.stay.checked_in",
+        "live",
+        StayState::InHouse,
+        None,
+    )
+    .await?;
+    let mut args = image_request(&f, 1).await?;
+    let image = request(&f, 1, args.clone()).await?;
+    request(
+        &f,
+        1,
+        json!({"operation":"finish","phase":"formal","part":"image",
+        "attempt":image["attempt"],"outcome":"sent","receipt":digest(b"formal-image")}),
+    )
+    .await?;
+    args["part"] = json!("text");
+    args["artifact"] = Value::Null;
+    args["content_hash"] = json!(digest(
+        prepare(&f, 1).await?["text"].as_str().unwrap().as_bytes()
+    ));
+    resume_text_after_epoch(&f, args).await?;
+    let prior: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT attempt_id FROM qintopia_agent_os.resident_arrival_parts
+          WHERE case_id=$1 AND status='sent' ORDER BY part",
+    )
+    .bind(case_ref)
+    .fetch_all(&f.welcome.pool)
+    .await?;
+    assert_eq!(prior, attempts);
     Ok(())
 }
 
@@ -551,6 +633,7 @@ pub(super) async fn original(f: &Fixture, n: usize, material: &str, hash: &str) 
 // The previous internal archive stored only the work key, file token and
 // content digest. It predates the stay, so there must be no case-bound upload.
 pub(super) async fn historical_archive() -> Result<()> {
+    prepared_before_consent_change().await?;
     let f = configured(false).await?;
     application(&f, 0).await?;
     let pool = &f.welcome.pool;
@@ -613,5 +696,69 @@ pub(super) async fn historical_archive() -> Result<()> {
         AND metadata->'internal_card'->'source' IS NULL FROM qintopia_agent_os.work_items WHERE id=$1")
         .bind(work).fetch_one(pool).await?;
     assert!(untouched);
+    Ok(())
+}
+
+// The public material can be byte-identical after consent was withdrawn.
+// No prior prepared intent can upload or be turned into a current registration.
+async fn prepared_before_consent_change() -> Result<()> {
+    let f = configured(false).await?;
+    application(&f, 0).await?;
+    let pool = &f.welcome.pool;
+    let binding:Uuid=sqlx::query_scalar("SELECT binding_id FROM qintopia_agent_os.application_intake_states WHERE tenant_key=$1 AND record_ref='recArrival0'")
+        .bind(&f.tenant).fetch_one(pool).await?;
+    sqlx::query(
+        "UPDATE qintopia_agent_os.collaboration_tenants SET mode='live' WHERE tenant_key=$1",
+    )
+    .bind(&f.tenant)
+    .execute(pool)
+    .await?;
+    let call = |v| crate::resident_welcome::shared::fixture_step(pool, &f.tenant, binding, v);
+    let open = json!({"operation":"open","profile":"silaoshi","internal_only":true,"record":"recArrival0","template":"fixture-v10",
+        "authorization":{"scope":"assigned_work","owner":"silaoshi"},"material":digest(b"alias"),"resource":"2".repeat(64),"field_hash":application_hash("recArrival0")});
+    let mut args = open.clone();
+    args["work"] = call(open.clone()).await?["work"].clone();
+    let old = id(&args["work"]);
+    args["digest"] = json!(digest(b"prepared"));
+    args["operation"] = json!("register");
+    call(args.clone()).await?;
+    let state = "SELECT metadata->'internal_card' FROM qintopia_agent_os.work_items WHERE id=$1";
+    let before: Value = sqlx::query_scalar(state).bind(old).fetch_one(pool).await?;
+    let change = "UPDATE qintopia_agent_os.welcome_applications SET consent_active=$2,consent_version=consent_version+1
+       WHERE id=(SELECT application_id FROM qintopia_agent_os.welcome_cases WHERE id=$1)";
+    for active in [false, true] {
+        sqlx::query(change)
+            .bind(case(&f, 0))
+            .bind(active)
+            .execute(pool)
+            .await?;
+    }
+    args["operation"] = json!("begin_upload");
+    assert_eq!(
+        call(args.clone()).await.unwrap_err().to_string(),
+        "source_changed"
+    );
+    let mut reconcile = args.clone();
+    reconcile["operation"] = json!("finish_upload");
+    reconcile["attachment"] = json!("simulated-not-authorized");
+    assert!(call(reconcile).await.is_err());
+    let current = call(open.clone()).await?;
+    assert_ne!(id(&current["work"]), old);
+    assert!(current["upload_status"].is_null());
+    assert_eq!(call(open.clone()).await?["work"], current["work"]);
+    args["work"] = current["work"].clone();
+    args["operation"] = json!("register");
+    call(args.clone()).await?;
+    args["operation"] = json!("begin_upload");
+    assert_eq!(call(args).await?["started"], true);
+    // With an outstanding upload, a later revision cannot create another attempt.
+    sqlx::query(change)
+        .bind(case(&f, 0))
+        .bind(true)
+        .execute(pool)
+        .await?;
+    assert!(call(open).await.is_err());
+    let after: Value = sqlx::query_scalar(state).bind(old).fetch_one(pool).await?;
+    assert_eq!(before, after);
     Ok(())
 }
