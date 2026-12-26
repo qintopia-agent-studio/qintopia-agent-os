@@ -162,12 +162,15 @@ class QiWeNatsPublisher:
                 msg_id=f"raw:{message_id}",
                 event_type="raw",
             ),
-            self.publish_json(
-                self.config.message_subject,
-                message_event,
-                msg_id=f"message:{message_id}",
-                event_type="message",
-            ),
+            self.publish_message(message_event, message_id=message_id),
+        )
+
+    async def publish_message(self, message_event: Dict[str, Any], *, message_id: str) -> None:
+        await self.publish_json(
+            self.config.message_subject,
+            message_event,
+            msg_id=f"message:{message_id}",
+            event_type="message",
         )
 
     async def publish_raw_durable(

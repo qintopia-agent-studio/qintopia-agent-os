@@ -5,7 +5,9 @@ groups. It represents the community-facing digital presence of Erhua the cat whi
 handling Public-safe group replies, member-aware greetings, light consultation intake,
 controlled handoff, and trainer memory submission through audited backend paths.
 
-二花管理员可以用绑定的普通微信私聊“我是二花的管理员吗”核对身份，也可明确指令“现在往居民群发一条舒适区提醒”。企微回调提供发送人身份，操作员配置的管理员记录独立于提醒规则的授权名单。手动群提醒只向绑定的居民群投递。见[私聊管理与本次回执](../../workflows/comfort-reminder/cron-runbook.md#二花管理员手动发送)。
+普通微信通过 QiWe 私聊二花。启用[智能体业务管理](../../skills/person-foundation/README.md#二花私聊管理)后，普通私聊统一由模型理解，再选择本人查询、申请、预览或舒适区专用工具。管理员称呼、昵称、聊天记忆均不授予权限。问“我在你这儿能管哪些群”时只展示本人当前可见范围。指代不清先澄清，否定、假设、转述不办理变更。核验服务不可用要明确说明，不能猜测身份或承诺生效。
+
+关闭新入口时保留原有舒适区私聊路径。旧的“我是二花的管理员吗”仅核对[舒适区手动提醒](../../workflows/comfort-reminder/cron-runbook.md#二花管理员手动发送)的账号配置。它与提醒规则管理员、智能体主管理员及群发布许可分别核验。
 
 ## Scope
 

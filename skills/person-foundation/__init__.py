@@ -98,6 +98,44 @@ TOOL_PARAMETERS["candidates"] = _object({
 TOOL_DESCRIPTIONS["candidates"] = "查找本栋当前可选的人员、工作账号或群，名称用于辨认，引用用于办理。继续查询必须使用当前返回的游标；查询不授予联系或管理权限。"
 PRODUCTION_ERHUA_TOOLS = ("context", "workspace", "change_knowledge", "remember", "history", "task_status", "delegate_review", "candidates")
 
+# The current direct session is supplied by the gateway, never by tool arguments.
+MANAGEMENT_TOOLS = ("management_query", "management_request", "management_prepare")
+_management_mount = object()
+TOOL_PARAMETERS.update({
+    "management_query": _object({
+        "view": _text(16, enum=["self", "groups", "applications", "grants", "history", "plan", "receipt"]),
+        "group": _text(200), "receipt": UUID_FIELD,
+    }, ["view"]),
+    "management_request": _object({
+        "action": _text(16, enum=["request_owner", "request_access", "check_reply"]),
+    }, ["action"]),
+    "management_prepare": _object({
+        "action": _text(16, enum=["grant", "revoke", "plan", "check_reply"]),
+        "group": _text(200), "application": UUID_FIELD, "grant": UUID_FIELD,
+        "capability": _text(32, enum=["group_operations", "broadcast_plan"]),
+        "permissions": {"type": "array", "minItems": 1, "maxItems": 4, "uniqueItems": True,
+                        "items": _text(16, enum=["view", "history", "change_time", "pause", "resume"])},
+        "duration_days": {"type": "integer", "minimum": 1, "maximum": 3650},
+        "operation": _text(16, enum=["change_time", "pause", "resume"]), "time": _text(5),
+    }, ["action"]),
+})
+TOOL_DESCRIPTIONS.update({
+    "management_query": "二花私聊。查本人身份和申请 self、可管群 groups、已核验申请 applications、授权 grants、最近管理结果 history 或模拟计划 plan。group 只用用户给出的群名或有权候选。核对原操作用 view=receipt 和预览返回的 receipt，历史回执不能证明当前权限或投递成功。",
+    "management_request": "本人明确申请主管理员核验 request_owner 或同事权限 request_access。只生成预览。本人新消息回复申请确认时仅传 check_reply，由后台读取原消息核对，禁止代确认。",
+    "management_prepare": "二花私聊变更预览。grant 用已核实的申请引用、指定群、能力和明确的权限，可给期限。revoke 只用授权引用。plan 仅模拟。本人回复本次变更确认时仅传 check_reply。不得猜测对象、扩权或将讨论和否定视为指令。",
+})
+
+
+def _tools_for(agent_id: str) -> tuple[str, ...]:
+    tools = PRODUCTION_ERHUA_TOOLS if production_enabled() and agent_id == "erhua" else AGENT_TOOLS.get(agent_id, ())
+    if (agent_id != "erhua" or not enabled()
+            or os.environ.get("QINTOPIA_ERHUA_PRIVATE_MANAGEMENT") != "1"):
+        return tools
+    mounted = os.environ.get("QINTOPIA_ERHUA_MANAGEMENT_TOOLS", "").split(",")
+    if not set(mounted).issubset(MANAGEMENT_TOOLS):
+        return tools
+    return tools + tuple(tool for tool in MANAGEMENT_TOOLS if tool in mounted)
+
 AGENT_TOOLS = {
     "erhua": ("candidates", "context", "save_rule", "remember", "history", "task_status", "workspace", "change_knowledge", "delegate_review", "welcome_setting", "welcome_approve"),
     "anan": ("context", "task_status"),
@@ -115,6 +153,13 @@ def _validate(value: Any, schema: dict[str, Any]) -> None:
             raise ValueError("invalid_arguments")
         for key, child in value.items():
             _validate(child, schema["properties"][key])
+    elif kind == "array":
+        if not isinstance(value, list) or not schema["minItems"] <= len(value) <= schema["maxItems"]:
+            raise ValueError("invalid_arguments")
+        for child in value:
+            _validate(child, schema["items"])
+        if schema["uniqueItems"] and len(set(value)) != len(value):
+            raise ValueError("invalid_arguments")
     elif kind == "integer":
         if type(value) is not int or value < schema["minimum"] or ("maximum" in schema and value > schema["maximum"]):
             raise ValueError("invalid_arguments")
@@ -138,6 +183,25 @@ def validate_arguments(tool: str, arguments: Any) -> dict[str, Any]:
     if tool not in TOOL_PARAMETERS:
         raise ValueError("unknown_tool")
     _validate(arguments, TOOL_PARAMETERS[tool])
+    if tool == "management_query":
+        view = arguments["view"]
+        if (("receipt" in arguments) != (view == "receipt")
+                or ("group" in arguments) != (view in ("history", "plan"))):
+            raise ValueError("invalid_arguments")
+    if tool == "management_prepare":
+        action = arguments["action"]
+        fields = {
+            "grant": {"action", "application", "group", "capability", "permissions"},
+            "revoke": {"action", "grant"},
+            "plan": {"action", "group", "operation"},
+            "check_reply": {"action"},
+        }[action]
+        if action == "grant" and "duration_days" in arguments:
+            fields.add("duration_days")
+        if action == "plan" and arguments.get("operation") == "change_time":
+            fields.add("time")
+        if set(arguments) != fields:
+            raise ValueError("invalid_arguments")
     if tool == "remember":
         change = arguments["change"]
         if change["action"] == "set" and set(change) != {"action", "condition", "style"}:
@@ -268,11 +332,15 @@ def invoke(tool: str, arguments: dict[str, Any], *, agent_id: str,
     if not enabled():
         return {"ok": False, "error": {"code": "foundation_disabled"}}
     try:
-        allowed = PRODUCTION_ERHUA_TOOLS if production_enabled() and agent_id == "erhua" else AGENT_TOOLS.get(agent_id, ())
-        if tool not in allowed:
+        if tool not in _tools_for(agent_id):
             raise ValueError("agent_tool_denied")
         args = validate_arguments(tool, arguments)
         context = trusted_context(session_provider)
+        if tool in MANAGEMENT_TOOLS:
+            if context["chat_type"] != "direct" or context["chat_id"] != context["sender_id"]:
+                raise ValueError("trusted_context_unavailable")
+            if tool != "management_query" and os.environ.get("QINTOPIA_ERHUA_MANAGEMENT_PAUSED") == "1":
+                return {"ok": False, "error": {"code": "management_paused"}}
         return transport({"operation": "person_foundation_tool", "schema_version": 1,
                           "agent": agent_id, "tool": tool, "trusted_context": context, "arguments": args})
     except ValueError as exc:
@@ -284,6 +352,33 @@ def invoke(tool: str, arguments: dict[str, Any], *, agent_id: str,
         return {"ok": False, "error": {"code": "foundation_unavailable"}}
 
 
+def _management_error(code: str) -> dict[str, Any]:
+    """Give the model a safe next step. Never infer a denial from missing evidence."""
+    if code in ("management_denied", "management_scope_denied", "self_grant_denied"):
+        message = "本次操作不在你的授权范围内。只能查询本人当前可管的群和动作。"
+    elif code in ("management_group_ambiguous", "management_group_required"):
+        message = "请先查询本人可管群，只从有权候选中澄清目标。"
+    elif code in ("management_application_exists", "management_verification_required", "identity_changed_or_revoked"):
+        message = "请先查本人核验状态。未完成绑定或已撤销的入口需要重新核实。"
+    elif code == "outcome_unknown":
+        message = "本次结果未确认。只查原操作回执或本人状态，请勿重试变更。"
+    elif code == "management_paused":
+        message = "管理变更已暂停，仍可查询。"
+    elif code in ("management_not_supported", "agent_tool_denied", "foundation_disabled"):
+        message = "当前入口暂不支持这项操作。"
+    elif code in ("management_preview_conflict", "configuration_version_conflict", "management_reply_expired"):
+        message = "原预览已失效。请先查询最新状态，重新预览后再确认。"
+    elif code in ("explicit_reply_required", "management_reply_invalid", "management_reply_consumed"):
+        message = "本次确认无效。请核对原操作结果，不要重复提交。"
+    elif code in ("invalid_arguments", "management_verified_applicant_required", "management_grant_unavailable"):
+        message = "请先核对本次可用的对象、范围和动作，不猜测参数。"
+    elif code == "management_no_change":
+        message = "当前设置已符合要求，没有变更。"
+    else:
+        message = "暂时无法核验，不能推断身份、权限或办理结果。"
+    return {"ok": False, "error": {"code": code, "message": message}}
+
+
 def register(ctx: Any, *, agent_id: str = "erhua",
              session_provider: Callable[[], dict[str, str]] = _gateway_session,
              transport: Callable[[dict[str, Any]], dict[str, Any]] = socket_call) -> None:
@@ -293,15 +388,31 @@ def register(ctx: Any, *, agent_id: str = "erhua",
         return
     if production_enabled() and agent_id != "erhua":
         raise ValueError("agent_tool_denied")
-    tools = PRODUCTION_ERHUA_TOOLS if production_enabled() else AGENT_TOOLS[agent_id]
-    for tool in tools:
-        def handler(arguments: dict[str, Any], _tool: str = tool, **_: Any) -> str:
-            return json.dumps(invoke(_tool, arguments, agent_id=agent_id,
-                                     session_provider=session_provider, transport=transport), ensure_ascii=False)
+    global _management_mount
+    if agent_id == "erhua":
+        _management_mount = object()
+    mount = _management_mount
+
+    def register_one(tool: str) -> None:
+        def available() -> bool:
+            return enabled() and (tool not in MANAGEMENT_TOOLS or
+                                  (mount is _management_mount and tool in _tools_for(agent_id)))
+
+        def handler(arguments: dict[str, Any], **_: Any) -> str:
+            if tool in MANAGEMENT_TOOLS and not available():
+                return json.dumps(_management_error("agent_tool_denied"), ensure_ascii=False)
+            result = invoke(tool, arguments, agent_id=agent_id,
+                            session_provider=session_provider, transport=transport)
+            if tool in MANAGEMENT_TOOLS and not result.get("ok"):
+                result = _management_error(result.get("error", {}).get("code", "foundation_unavailable"))
+            return json.dumps(result, ensure_ascii=False)
         name = PREFIX + tool
         schema = {"name": name, "description": TOOL_DESCRIPTIONS[tool], "parameters": TOOL_PARAMETERS[tool]}
         ctx.register_tool(name=name, toolset="qintopia", schema=schema, handler=handler,
-                          check_fn=enabled, description=TOOL_DESCRIPTIONS[tool], emoji="🧭")
+                          check_fn=available, description=TOOL_DESCRIPTIONS[tool], emoji="🧭")
+
+    for tool in _tools_for(agent_id):
+        register_one(tool)
 
 
 async def interpret(ctx: Any, message: str) -> dict[str, Any]:
@@ -311,6 +422,10 @@ async def interpret(ctx: Any, message: str) -> dict[str, Any]:
     llm = getattr(ctx, "llm", None)
     if llm is None:
         return {"kind": "clarify", "reason": "model_unavailable"}
+    mounted = _tools_for("erhua")
+    # The local interpreter also serves the other agents' legacy schemas.
+    schemas = {tool: schema for tool, schema in TOOL_PARAMETERS.items()
+               if tool in mounted or (not production_enabled() and tool not in MANAGEMENT_TOOLS)}
     instructions = (
         "你是二花的结构化意图适配器。只返回JSON。明确当前本人请求且内容完整时返回 "
         '{"kind":"tool","tool":"工具短名","arguments":{业务参数}}；否则返回 '
@@ -318,7 +433,7 @@ async def interpret(ctx: Any, message: str) -> dict[str, Any]:
         "不猜身份、范围、版本、操作UUID或许可；缺少它们时要求服务端提供当前上下文。"
         "不得输出actor、person、tenant、scope、群ID、gateway、token或URL。"
         "保存、更正、停止记忆均需工具持久回执，模型文本不证明保存。允许工具schema："
-        + json.dumps({tool: TOOL_PARAMETERS[tool] for tool in PRODUCTION_ERHUA_TOOLS} if production_enabled() else TOOL_PARAMETERS, ensure_ascii=False)
+        + json.dumps(schemas, ensure_ascii=False)
     )
     try:
         response = await llm.acomplete(messages=[{"role": "system", "content": instructions},
@@ -332,6 +447,8 @@ async def interpret(ctx: Any, message: str) -> dict[str, Any]:
             return plan
         if set(plan) != {"kind", "tool", "arguments"} or plan["kind"] != "tool":
             raise ValueError("invalid_model_response")
+        if plan["tool"] not in schemas:
+            raise ValueError("agent_tool_denied")
         validate_arguments(plan["tool"], plan["arguments"])
         return plan
     except Exception:

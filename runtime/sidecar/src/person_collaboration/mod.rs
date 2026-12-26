@@ -274,6 +274,7 @@ pub async fn run_production_payment_events(port: u16) -> Result<()> {
     deny_unknown_fields
 )]
 enum ProductionConfiguration {
+    AgentManagement(store::agent_management::Review),
     Collaboration(model::Command),
     Business(store::business_config::BusinessConfigCommand),
     PersonDraft(ProductionPersonDraft),
@@ -327,6 +328,11 @@ pub async fn run_production_configuration(apply: bool, status: bool) -> Result<(
     )?;
     let command: ProductionConfiguration = serde_json::from_value(value)?;
     let result = match command {
+        ProductionConfiguration::AgentManagement(review) => {
+            store
+                .review_management_request(&actor, &review, apply)
+                .await?
+        }
         ProductionConfiguration::Collaboration(command) => {
             ensure!(
                 matches!(

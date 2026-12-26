@@ -8,6 +8,9 @@ description: >
   Qintopia Agent OS guardrails.
 author: Qintopia
 provides_tools:
+  - qintopia_person_management_query
+  - qintopia_person_management_request
+  - qintopia_person_management_prepare
   - qintopia_person_workspace
   - qintopia_person_candidates
   - qintopia_person_change_knowledge
