@@ -9,12 +9,14 @@ services:
       - "127.0.0.1::5432"
     volumes:
       - qintopia-test-data:/var/lib/postgresql/data
+    # The runner verifies qintopia_test separately before handing it to a
+    # scenario. Probe the server without racing a DROP/CREATE between cases.
     healthcheck:
       test:
         [
           "CMD-SHELL",
-          "PGPASSWORD=postgres psql -h 127.0.0.1 -U postgres -d qintopia_test -Atc
-          'SELECT 1' >/dev/null",
+          "PGPASSWORD=postgres psql -h 127.0.0.1 -U postgres -d postgres -Atc 'SELECT 1'
+          >/dev/null",
         ]
       interval: 2s
       timeout: 3s

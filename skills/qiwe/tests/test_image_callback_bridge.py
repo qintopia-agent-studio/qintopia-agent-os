@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import os
+import shlex
 import sys
 import tempfile
 import unittest
@@ -18,6 +19,15 @@ from image_callback_bridge import (
     QiWeImageCallbackBridge,
     is_async_image_callback,
 )
+
+
+def write_processor(path: Path, source: str) -> None:
+    # A shebang cannot quote a virtualenv path. Use the same interpreter
+    # as this test, without resolving Python in the bridge's restricted env.
+    path.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -c {shlex.quote(source)} "$@"\n',
+        encoding="utf-8",
+    )
 
 
 def callback_body(*, include_filename: bool = True) -> bytes:
@@ -79,8 +89,8 @@ class QiWeImageCallbackBridgeTests(unittest.TestCase):
         directory.chmod(0o700)
         path = directory / ("b" * 40) / "sidecar" / "qintopia-message-sidecar"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            f"#!{sys.executable}\n"
+        write_processor(
+            path,
             "import os, sys, time\n"
             f"time.sleep({delay!r})\n"
             "body = sys.stdin.buffer.read()\n"
@@ -93,7 +103,6 @@ class QiWeImageCallbackBridgeTests(unittest.TestCase):
             "    if 'QINTOPIA_UNRELATED_RUNTIME_SECRET' in os.environ:\n"
             "        raise SystemExit(9)\n"
             f"sys.stdout.write({output!r})\n",
-            encoding="utf-8",
         )
         path.chmod(0o700)
         return path.resolve()
@@ -115,8 +124,8 @@ class QiWeImageCallbackBridgeTests(unittest.TestCase):
             / "qintopia-message-sidecar"
         )
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            f"#!{sys.executable}\n"
+        write_processor(
+            path,
             "import os, sys\n"
             "body = sys.stdin.buffer.read()\n"
             "expected = ['process-qiwe-image-send-callback', '--apply']\n"
@@ -136,7 +145,6 @@ class QiWeImageCallbackBridgeTests(unittest.TestCase):
             f"    if os.environ.get('QINTOPIA_HUABAOSI_FEISHU_PRODUCTION_RELEASE_SHA') != {'c' * 40!r}:\n"
             "        raise SystemExit(13)\n"
             f"sys.stdout.write({output!r})\n",
-            encoding="utf-8",
         )
         path.chmod(0o755)
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -480,12 +488,11 @@ class QiWeImageCallbackBridgeTests(unittest.TestCase):
                 missing_content_hash = asyncio.run(
                     self.bridge(processor).process(callback_body())
                 )
-                processor.write_text(
-                    "#!/usr/bin/env python3\n"
+                write_processor(
+                    processor,
                     "import sys\n"
                     "sys.stdin.buffer.read()\n"
                     f"sys.stdout.write('x' * {MAX_REPORT_BYTES + 1})\n",
-                    encoding="utf-8",
                 )
                 processor.chmod(0o700)
                 oversized = asyncio.run(
