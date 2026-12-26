@@ -7,12 +7,20 @@ OS 群运营共享能力，由项目负责人管理。首位使用者为二花�
 
 - [管理入口](../person-foundation/README.md)复用人员、有效任职、群绑定、授权范围及一次性提案。首次身份核验保持原流程。新闻计划的日常确认不要求抄码。
 - [工作流](../../workflows/daily-news/README.md)定义时窗、停用、投递和追查。业务实现见
-  [Sidecar](../../runtime/sidecar/src/daily_news/mod.rs)，[编辑规则](news-editor/SKILL.md)随代码编译。模型只选择受限的来源片段，不接触群、凭据或投递工具。
+  [Sidecar](../../runtime/sidecar/src/daily_news/mod.rs)，[编辑要求](news-editor/SKILL.md)由
+  [Sidecar 的编辑器](../../runtime/sidecar/src/daily_news/editor.rs)实现，运行时提示词随 Rust 源码编译。模型只选择受限的来源片段，不接触群、凭据或投递工具。
 - 主管理员在有效范围内可直接管理并最终批准或撤销某个群的新闻发布，无需额外群角色。普通委派仍受动作、期限和群配置确认资格限制，不得审批发布。
 - 发布许可按群独立办理。私聊预览仅供有权本人查看，可能产生供应商和模型用量，绝不创建正式期次。正式执行使用群运营自动化工单。供应商、模型和群发送各自有开关与证据。
 - 一群可有多条计划。默认最近 24 小时，发送窗口 60 分钟，综合与 AI 均最多 15 条。不足可少发，无合格新闻时跳过。工作日为周一至周五，不计算调休。
 - 管理员可对话调整周期、时间、时区、主题偏好、排除、模板和条数，复制或恢复有权查看的模板。按计划从清单选择供应商和栏目，首期提供[聚合数据 850](https://www.juhe.cn/docs/api/id/850)，无自动换源。
 - 运行时数据、来源密钥、群号和私聊原文不入 Git。只保留结构化偏好，不要在偏好中填写私密信息。模型或供应商输入不得包含管理身份。真实供稿质量、使用条件、成本、生产身份和群可见性单独验收。
+
+## 变更检查
+
+在评审分支运行
+`node tools/deploy/resolve-restart-targets.mjs --base-ref origin/master --head-ref HEAD --mode preview`。仅登记用的
+`skills/daily-news/manifest.yaml` 和 `workflows/daily-news/workflow.yaml`
+不引起重启。编辑提示词或执行逻辑变更须命中 Sidecar 部署目标。未归类的运行时文件应阻断检查，处理见[验收报告](../../docs/reports/2026-12-26-daily-news-local.md)。
 
 ## 可以怎样调整
 
@@ -55,7 +63,7 @@ components:
   - { type: Tool, ref: qintopia_person_management_request, role: 仅本人申请 }
   - { type: Tool, ref: qintopia_person_management_query, role: 计划和执行证据 }
   - { type: Tool, ref: qintopia_person_management_prepare, role: 变更预览和本人确认 }
-  - { type: Skill, ref: skills/daily-news/news-editor, role: 内嵌编辑规则 }
+  - { type: Skill, ref: skills/daily-news/news-editor, role: 选题与摘编约束 }
   - {
       type: Scheduler,
       ref: runtime/sidecar/src/automation_dispatcher.rs,
