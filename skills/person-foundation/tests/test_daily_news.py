@@ -120,8 +120,25 @@ class DailyNewsTools(TestCase):
         plan = {"kind": "tool", "tool": "management_prepare", "arguments": args}
         llm = SimpleNamespace(acomplete=AsyncMock(return_value=SimpleNamespace(text=json.dumps(plan))))
         prompt = "把 AI 群改成每天都发，每条之间空一行。"
-        self.assertEqual(asyncio.run(self.p.interpret(Context(llm), prompt)), plan)
+        # Simulated plans exercise the interpreter boundary, not model comprehension.
+        for request in (prompt, "AI 群那版周末也别断，条目间松一行，其余别动。"):
+            with self.subTest(request=request):
+                result = asyncio.run(self.p.interpret(Context(llm), request))
+                self.assertEqual(result, plan)
+                self.assertEqual(llm.acomplete.call_args.kwargs["messages"][-1]["content"], request)
         self.assertIn("news_result", llm.acomplete.call_args.kwargs["messages"][0]["content"])
+        for invalid in [
+            {**plan, "arguments": {**args, "patch": {"days": [0, 8]}}},
+            {**plan, "arguments": {**args, "actor": "owner"}},
+            {**plan, "arguments": {"action": "check_reply", "reply": "同意"}},
+            {**plan, "tool": "send_to_group"},
+            {"kind": "success", "sent": True},
+        ]:
+            with self.subTest(invalid=invalid):
+                llm.acomplete.return_value = SimpleNamespace(text=json.dumps(invalid))
+                answer = asyncio.run(self.p.interpret(Context(llm), "上面只是举个例子，别改。"))
+                self.assertEqual(answer["kind"], "clarify")
+        llm.acomplete.return_value = SimpleNamespace(text=json.dumps(plan))
         del os.environ["QINTOPIA_ERHUA_DAILY_NEWS_MANAGEMENT"]
         self.assertEqual(asyncio.run(self.p.interpret(Context(llm), prompt))["kind"], "clarify")
         self.assertNotIn("news_result", llm.acomplete.call_args.kwargs["messages"][0]["content"])

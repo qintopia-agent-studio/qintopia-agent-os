@@ -156,10 +156,21 @@ def main():
         sample = turn(owner, "我先看个样稿。", query, {**listing, "view": "news_preview"})
         assert sample["preview_only"] and sample["text"].startswith("每日新闻") and "模拟资讯社" in sample["text"]
         plan = saved["plan"]["key"]
+        # Model choices are simulated. The actual broker must keep one-off
+        # settings out of the saved plan, even when the user refers back to it.
+        preference = "小团队可用的技术，融资消息仅限已开放试用的项目"
+        trial = turn(owner, "刚才这份先别动。假如只给小团队看，纯融资的除非已经能试用，挑四条看看？",
+                     query, {**listing, "view": "news_preview", "plan": plan,
+                             "settings": {"preference": preference, "limit": 4}})
+        assert trial["preview_only"] and not trial["external_send_executed"]
+        assert trial["settings"]["limit"] == 4 and trial["settings"]["preference"] == preference
+        assert turn(owner, "原定的还是照旧吧？", query, listing)["plans"] == [saved["plan"]]
         update = {"action": "news", "operation": "update", "group": "在地群", "plan": plan,
                   "with_sample": True, "patch": {"days": [1, 2, 3, 4, 5],
-                  "settings": {"limit": 12, "template": {"title": "在地资讯", "highlights": 3, "sentences": 2}}}}
-        proposed = turn(owner, "改成工作日发，十二条，前三条做重点，每条最多两句，改名在地资讯，先看样。", prepare, update)
+                  "settings": {"limit": 12, "preference": preference,
+                               "template": {"title": "在地资讯", "highlights": 3, "sentences": 2}}}}
+        proposed = turn(owner, "还是刚才的选题，周末歇着，七点半不动。改成十二条，头三条突出，每条最多两句，"
+                               "叫在地资讯。先看效果再定。", prepare, update)
         assert proposed["preview"]["before"] == saved["plan"]
         assert proposed["sample"]["preview_only"] and not proposed["sample"]["external_send_executed"]
         assert proposed["sample"]["text"].startswith("在地资讯") and "模拟资讯社" in proposed["sample"]["text"]
@@ -168,6 +179,9 @@ def main():
         changed = turn(owner, "嗯，这个可以，以后就这么发。", prepare, confirm, reply=quote)
         assert changed["plan"] == proposed["preview"]["after"] and changed["plan"]["version"] == 2
         assert "sample" not in changed and not changed["external_send_executed"]
+        assert changed["plan"]["settings"]["preference"] == preference
+        assert changed["plan"]["settings"]["exclude"] == ["娱乐"]
+        assert changed["plan"]["schedule"]["time"] == saved["plan"]["schedule"]["time"]
         applications = turn(owner, "已核验的同事有哪些？", query, {"view": "applications"})["applications"]
         assert len(applications) == 1
         grant = {"action": "grant", "application": applications[0]["application"],
@@ -183,6 +197,9 @@ def main():
         assert allowed["status"] == "granted"
         view = turn(peer, "在地群发什么？", query, listing)
         assert view["plans"] == [changed["plan"]] and not view["can_approve_publish"]
+        denied = turn(peer, "以后都按我的这份改吧。", prepare, update, ok=False)
+        assert denied["code"] == "management_scope_denied"
+        assert turn(owner, "这版还在用吗？", query, listing)["plans"] == [changed["plan"]]
         revoke = {**approve, "operation": "revoke_publish"}
         assert turn(peer, "撤销本群新闻发布。", prepare, revoke, ok=False)["code"] == "management_scope_denied"
         assert turn(peer, "我看看样稿。", query, {**listing, "view": "news_preview"})["preview_only"]

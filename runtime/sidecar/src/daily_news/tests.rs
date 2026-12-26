@@ -110,11 +110,21 @@ fn candidate_checks_time_origin_ai_and_exclusions() -> Result<()> {
     row["publish_date"] = json!("2026-12-26 08:00:00");
     assert!(valid(&row, &base.changed(&json!({"monday_hours":72}))?));
     let ai = base.changed(&json!({"category":"ai","exclude":["娱乐"]}))?;
+    // Simulate semantic selection over eligible articles. No topic keyword,
+    // fallback enumeration, or incidental substring should decide the edition.
+    let mut batch = [article(1), article(2), article(3)];
+    batch[0]["title"] = json!("模拟 railway 交通资讯");
+    batch[1]["title"] = json!("New reagent for water sampling");
+    batch[2]["title"] = json!("稀疏专家网络量化后可在手机上离线作答");
+    let choices = editor::select(&batch, &ai, now(), Shanghai, &HashSet::new())?;
+    let edited = editor::render(&ai, now(), Shanghai, &choices, json!({"items":[pick(3)]}))?;
+    assert!(edited.text.contains("稀疏专家网络"));
+    assert!(!edited.text.contains("railway") && !edited.text.contains("reagent"));
+    assert!(
+        matches!(editor::render(&ai,now(),Shanghai,&choices,json!({"items":[]})),
+             Err(e) if e.to_string()=="news_editor_empty")
+    );
     let mut row = article(1);
-    row["title"] = json!("模拟 railway 交通资讯");
-    assert!(!valid(&row, &ai));
-    row["title"] = json!("New reagent for water sampling");
-    assert!(!valid(&row, &ai));
     for headline in [
         "开源小模型公布端侧推理配置",
         "小语言模型发布本地运行指南",
