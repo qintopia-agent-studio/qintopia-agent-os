@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   validateCatalog,
@@ -9,10 +10,12 @@ import {
   safeEnvironment,
   runProcess,
   databaseSpec,
+  startDatabase,
   repoRoot,
   runDirectory,
   createAllureResult,
   commandForScenario,
+  prepareTemplate,
   resetDatabase,
 } from "../lib.mjs";
 
@@ -42,6 +45,9 @@ test("catalog resolves full, feature, alias and parameterized scenario without d
     .flatMap((x) => x.scenarios)
     .find((x) => x.executor === "cargo");
   cargoCase.target.args = ["--", "--ignored"];
+  assert.throws(() => validateCatalog(broad), /exact filter/);
+  cargoCase.target.args = ["--", "--exact"];
+  delete cargoCase.target.filter;
   assert.throws(() => validateCatalog(broad), /exact filter/);
 });
 
@@ -171,20 +177,234 @@ test("legacy QiWe tests get only their declared import directory", () => {
   assert.equal(command.cwd, path.join(repoRoot, "skills/qiwe"));
 });
 
+test("only a unique owned database container with one loopback port may receive SQL", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "database-client-"));
+  try {
+    const id = "a".repeat(64);
+    const stub = path.join(root, "docker");
+    fs.writeFileSync(
+      stub,
+      `#!/bin/sh
+case "$1" in
+  compose)
+    case "$6" in
+      up) exit 0 ;;
+      ps) printf '%s\\n' "$IDS" ;;
+      *) exit 92 ;;
+    esac ;;
+  inspect) printf '%s\\n' "$LABELS" ;;
+  port) [ "$2" = "$EXPECTED_ID" ] || exit 93
+        printf '%s\\n' "$BIND" ;;
+  exec) [ "$2" = "$EXPECTED_ID" ] || exit 94
+        echo query >> "$TRACE"
+        echo "9:5" ;;
+  *) exit 95 ;;
+esac
+`,
+      { mode: 0o700 }
+    );
+    const trace = path.join(root, "queries");
+    const start = (values = {}) => {
+      const db = databaseSpec({ runId: "trial", runDir: root });
+      Object.assign(db.composeEnv, {
+        PATH: root,
+        IDS: id,
+        EXPECTED_ID: id,
+        LABELS: "local-business-testing trial",
+        BIND: "127.0.0.1:54322",
+        TRACE: trace,
+        ...values,
+      });
+      return startDatabase(db);
+    };
+    await assert.rejects(start({ IDS: "" }), /Expected one/);
+    await assert.rejects(start({ IDS: id + "\n" + "b".repeat(64) }), /Expected one/);
+    await assert.rejects(
+      start({ LABELS: "local-business-testing other" }),
+      /ownership mismatch/
+    );
+    await assert.rejects(start({ BIND: "0.0.0.0:54322" }), /loopback port/);
+    await assert.rejects(
+      start({ BIND: "0.0.0.0:54322\n127.0.0.1:54322" }),
+      /loopback port/
+    );
+    assert.ok(!fs.existsSync(trace));
+    assert.equal((await start()).port, 54322);
+    assert.equal(fs.readFileSync(trace, "utf8"), "query\n");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a foreign database ownership marker prevents reset before any mutation", async () => {
   const database = {
     runId: "this-run",
     composeEnv: safeEnvironment(),
-    base: [
+    psql: [
       process.execPath,
       "-e",
       `
       const sql = process.argv.at(-1);
       if (sql !== "SELECT run_id FROM public.harness_run") process.exit(91);
-      process.stdout.write("foreign-run");
+      process.stdout.write("[]\\nforeign-run");
     `,
       "--",
     ],
   };
   await assert.rejects(resetDatabase(database), /marker mismatch; refusing reset/);
+});
+
+test("exact database scenarios retain the native Cargo command and environment", () => {
+  const { catalog } = validateCatalog();
+  const cases = selectScenarios(catalog).filter(
+    ({ scenario }) =>
+      scenario.executor === "cargo" && scenario.requires.includes("postgres")
+  );
+  assert.ok(cases.length > 0);
+  for (const { feature, scenario } of cases) {
+    const { argv, env, cwd } = commandForScenario(feature, scenario, {
+      runId: "trial",
+      runDir: "/tmp/trial",
+    });
+    const { target } = scenario;
+    assert.deepEqual(argv, [
+      "cargo",
+      "test",
+      "--locked",
+      "--manifest-path",
+      target.manifest,
+      "--features",
+      (target.features ?? []).join(","),
+      target.filter,
+      ...target.args,
+    ]);
+    assert.equal(env.QINTOPIA_TEST_SCENARIO_ID, scenario.id);
+    assert.equal(env.QINTOPIA_TEST_RUN_ID, "trial");
+    for (const key of ["TMPDIR", "TEMP", "TMP"])
+      assert.equal(env[key], process.env[key]);
+    assert.equal(cwd, target.cwd ? path.resolve(repoRoot, target.cwd) : repoRoot);
+  }
+});
+
+test("database metadata that cannot be cloned requires migration, unknown metadata blocks reuse", async () => {
+  for (const answer of ["f", ""]) {
+    const database = {
+      runId: "owner",
+      migrationsDir: import.meta.dirname,
+      composeEnv: safeEnvironment(),
+      psql: [
+        process.execPath,
+        "-e",
+        `
+          const sql = process.argv.at(-1);
+          if (sql === "SELECT run_id FROM public.harness_run") process.stdout.write("[]\\nowner");
+          else if (sql.startsWith("SELECT")) process.stdout.write(${JSON.stringify(answer)});
+          else process.exit(91);
+        `,
+        "--",
+      ],
+    };
+    if (answer === "") {
+      await assert.rejects(prepareTemplate(database), /template compatibility/);
+    } else {
+      await prepareTemplate(database);
+      assert.equal(database.remigrate, true);
+      assert.equal(database.schemaReset, false);
+    }
+  }
+});
+
+test("a change in shared catalog versions prevents cloning a migrated database", async () => {
+  const makeDatabase = (versions) => ({
+    runId: "owner",
+    initialVersions: "9:5\n12:5",
+    migrationsDir: import.meta.dirname,
+    composeEnv: safeEnvironment(),
+    psql: [
+      process.execPath,
+      "-e",
+      `
+       const sql=process.argv.at(-1);
+       if (sql === "SELECT run_id FROM public.harness_run") process.stdout.write("[]\\nowner");
+       else if (sql.includes("pg_catalog.pg_authid")) process.stdout.write(${JSON.stringify(versions)});
+       else if (sql.startsWith("SELECT")) process.stdout.write("t");
+       else if (!sql.startsWith("CREATE DATABASE qintopia_seed") || ${JSON.stringify(versions)} !== "9:5\\n12:5") process.exit(91);
+      `,
+      "--",
+    ],
+  });
+  for (const changed of ["9:5\n12:6", "9:5", "9:5\n12:5\n12:5"]) {
+    const db = makeDatabase(changed);
+    await prepareTemplate(db);
+    assert.equal(db.remigrate, true);
+  }
+  const unchanged = makeDatabase("9:5\n12:5");
+  await prepareTemplate(unchanged);
+  assert.equal(unchanged.remigrate, false);
+  await assert.rejects(prepareTemplate(makeDatabase("")), /shared database metadata/);
+});
+
+test("template reset checks both the old and the new ownership marker", async () => {
+  const database = {
+    replication: "[]",
+    runId: "owner",
+    composeEnv: safeEnvironment(),
+    psql: [
+      process.execPath,
+      "-e",
+      `
+      const sql = process.argv.slice(1);
+      if(!sql.includes("DROP DATABASE qintopia_test")) process.stdout.write("[]\\nowner");
+      else if(sql.includes("CREATE DATABASE qintopia_test TEMPLATE qintopia_seed") && sql.at(-1) === "SELECT run_id FROM public.harness_run") process.stdout.write("[]\\nforeign");
+      else process.exit(91);
+    `,
+      "--",
+    ],
+  };
+  await assert.rejects(resetDatabase(database), /marker mismatch; refusing reset/);
+});
+
+test("interrupt stops both active process groups without waiting for their timeouts", async () => {
+  const result = await runProcess(
+    [
+      process.execPath,
+      "--input-type=module",
+      "-e",
+      `
+    import { resetDatabase, runProcess, safeEnvironment } from "./tools/testing/lib.mjs";
+    const reset = resetDatabase({
+      runId: "owned",
+      composeEnv: safeEnvironment(),
+      psql: [process.execPath, "-e", "setInterval(() => {}, 60000)", "--"],
+    }).then(() => 0, err => err.code);
+    const pending = [1, 2].map(() => runProcess(
+      [process.execPath, "-e", "setInterval(() => {}, 60000)"],
+      { display: false, timeoutMs: 4000 }
+    ));
+    const cleanup = runProcess([process.execPath, "-e", "process.stdout.write('complete')"],
+      {display:false,cleanup:true,timeoutMs:4000});
+    process.emit("SIGTERM");
+    const proof = await cleanup;
+    if (proof.code !== 0 || proof.stdout !== "complete" || !proof.interrupted) process.exit(4);
+    const results = await Promise.all(pending);
+    if (await reset !== 130) process.exit(3);
+    if (!results.every(r => r.interrupted && !r.timedOut && !r.launchError && r.code !== 0)) process.exit(2);
+  `,
+    ],
+    { timeoutMs: 10000, display: false }
+  );
+  assert.equal(result.code, 0, result.stderr);
+});
+
+test("a scenario without PostgreSQL cannot use a previous scenario's database", () => {
+  const { catalog } = validateCatalog();
+  const { feature, scenario } = selectScenarios(catalog).find(
+    ({ scenario: s }) => !s.requires.includes("postgres")
+  );
+  const cmd = commandForScenario(feature, scenario, {
+    runId: "one",
+    runDir: "/tmp/test",
+    databaseUrl: "postgres://127.0.0.1:3333/qintopia_test",
+  });
+  assert.equal(cmd.env.QINTOPIA_SIDECAR_DATABASE_URL, undefined);
 });

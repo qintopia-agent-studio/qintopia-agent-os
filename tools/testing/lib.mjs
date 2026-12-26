@@ -18,6 +18,7 @@ export const catalogSchemaPath = path.join(
 );
 export const requirementsPath = path.join(repoRoot, "tools/testing/requirements.lock");
 export const composePath = path.join(repoRoot, "tools/testing/compose.yml");
+const migrationsDir = path.join(repoRoot, "runtime/postgres/migrations");
 export const venvPath = path.join(testingRoot, "venv");
 export const venvPython = path.join(
   venvPath,
@@ -60,8 +61,7 @@ const passthroughEnv = [
 ];
 
 let interrupted = false;
-let activeChild = null;
-let activeStop = null;
+const activeStops = new Set();
 
 function killTree(child, signal = "SIGTERM") {
   if (!child?.pid) return;
@@ -77,16 +77,12 @@ function killTree(child, signal = "SIGTERM") {
   }
 }
 
-process.on("SIGINT", () => {
+function interrupt() {
   interrupted = true;
-  if (activeStop) activeStop();
-  else killTree(activeChild);
-});
-process.on("SIGTERM", () => {
-  interrupted = true;
-  if (activeStop) activeStop();
-  else killTree(activeChild);
-});
+  for (const stop of activeStops) stop();
+}
+process.on("SIGINT", interrupt);
+process.on("SIGTERM", interrupt);
 
 export function wasInterrupted() {
   return interrupted;
@@ -334,6 +330,7 @@ export function runProcess(
     timeoutMs = 120_000,
     display = true,
     outputLimit = MAX_OUTPUT,
+    cleanup = false,
   } = {}
 ) {
   if (
@@ -365,8 +362,9 @@ export function runProcess(
       detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
     });
-    activeChild = child;
-    activeStop = stop;
+    // Let bounded teardown finish on SIGINT/SIGTERM. Its own timeout and
+    // output limit still apply, and the overall exit code remains 130.
+    if (!cleanup) activeStops.add(stop);
     const append = (name, chunk) => {
       const text = chunk.toString();
       if (name === "stdout") stdout += text;
@@ -388,8 +386,7 @@ export function runProcess(
       settled = true;
       if (timer) clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
-      activeChild = null;
-      activeStop = null;
+      activeStops.delete(stop);
       resolve({
         argv,
         code: null,
@@ -408,8 +405,7 @@ export function runProcess(
       settled = true;
       if (timer) clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
-      activeChild = null;
-      activeStop = null;
+      activeStops.delete(stop);
       resolve({
         argv,
         code,
@@ -531,7 +527,74 @@ export function databaseSpec({ runId, runDir }) {
     QINTOPIA_TEST_VOLUME_NAME: volume,
   });
   const base = ["docker", "compose", "--project-name", project, "--file", composePath];
-  return { project, volume, composeEnv, base, runDir, runId };
+  return { project, volume, composeEnv, base, runDir, runId, migrationsDir };
+}
+
+// Resolve the Compose service once. A replacement container must never
+// inherit the authority to run commands for this test session.
+async function databaseContainer({ base, composeEnv, runId }) {
+  const options = { env: composeEnv, timeoutMs: 15_000, display: false };
+  const ps = await runProcess(
+    [...base, "ps", "--no-trunc", "--quiet", "postgres"],
+    options
+  );
+  const id = ps.stdout.trim();
+  if (
+    ps.code !== 0 ||
+    ps.timedOut ||
+    ps.outputTooLarge ||
+    ps.interrupted ||
+    !/^[0-9a-f]{64}$/.test(id)
+  )
+    throw new HarnessError("Expected one disposable PostgreSQL container");
+  const labels = await runProcess(
+    [
+      "docker",
+      "inspect",
+      "--type=container",
+      "--format",
+      '{{index .Config.Labels "com.qintopia.local-testing.owner"}} {{index .Config.Labels "com.qintopia.local-testing.run-id"}}',
+      id,
+    ],
+    options
+  );
+  if (
+    labels.code !== 0 ||
+    labels.timedOut ||
+    labels.outputTooLarge ||
+    labels.interrupted ||
+    labels.stdout.trim() !== "local-business-testing " + runId
+  )
+    throw new HarnessError("Database container ownership mismatch");
+  return id;
+}
+
+// A template copies one database. Detect instance-wide changes, including
+// grants and ALTER ROLE, without fetching any account or configuration data.
+// Compare all row versions (including duplicates) only within this fresh PG16
+// instance, immediately before and after its first migration.
+const sharedVersionsQuery =
+  [
+    "pg_auth_members",
+    "pg_authid",
+    "pg_database",
+    "pg_db_role_setting",
+    "pg_parameter_acl",
+    "pg_replication_origin",
+    "pg_shdepend",
+    "pg_shdescription",
+    "pg_shseclabel",
+    "pg_subscription",
+    "pg_tablespace",
+  ]
+    .map((name) => `SELECT tableoid::text || ':' || xmin::text FROM pg_catalog.${name}`)
+    .join(" UNION ALL ") + " ORDER BY 1";
+
+async function sharedVersions(database) {
+  const rows = await databaseSql(database, "qintopia_test", sharedVersionsQuery);
+  if (!/^\d+:\d+(?:\n\d+:\d+)*$/.test(rows))
+    throw new HarnessError("Could not verify shared database metadata");
+  return rows;
 }
 
 export async function startDatabase(database) {
@@ -540,13 +603,24 @@ export async function startDatabase(database) {
     env: composeEnv,
     timeoutMs: 180_000,
   });
-  if (up.code !== 0) throw new HarnessError("PostgreSQL container failed to start");
-  const portResult = await runProcess([...base, "port", "postgres", "5432"], {
+  if (up.code !== 0 || up.timedOut || up.outputTooLarge || up.interrupted)
+    throw new HarnessError("PostgreSQL container failed to start");
+  const id = await databaseContainer(database);
+  database.psql = ["docker", "exec", id, "psql"];
+  const portResult = await runProcess(["docker", "port", id, "5432/tcp"], {
     env: composeEnv,
     timeoutMs: 15_000,
   });
-  const port = Number(portResult.stdout.trim().match(/:(\d+)\s*$/m)?.[1] ?? 0);
-  if (portResult.code !== 0 || !Number.isInteger(port) || port < 1 || port > 65535) {
+  const port = Number(portResult.stdout.trim().match(/^127\.0\.0\.1:(\d+)$/)?.[1] ?? 0);
+  if (
+    portResult.code !== 0 ||
+    portResult.timedOut ||
+    portResult.outputTooLarge ||
+    portResult.interrupted ||
+    !Number.isInteger(port) ||
+    port < 1 ||
+    port > 65535
+  ) {
     throw new HarnessError("could not resolve the PostgreSQL loopback port");
   }
   const databaseUrl = `postgres://postgres:postgres@127.0.0.1:${port}/qintopia_test?sslmode=disable`;
@@ -562,13 +636,14 @@ export async function startDatabase(database) {
   };
   writeJson(path.join(runDir, "context.json"), context);
   Object.assign(database, { databaseUrl, port, context });
+  database.initialVersions = await sharedVersions(database);
   return database;
 }
 
 export async function migrateDatabase(database, runContext) {
   const env = pythonEnvironment({
     QINTOPIA_SIDECAR_DATABASE_URL: database.databaseUrl,
-    QINTOPIA_SIDECAR_MIGRATIONS_DIR: path.join(repoRoot, "runtime/postgres/migrations"),
+    QINTOPIA_SIDECAR_MIGRATIONS_DIR: database.migrationsDir,
     QINTOPIA_TEST_MODE: "1",
     QINTOPIA_TEST_RUN_ID: runContext.runId,
     QINTOPIA_TEST_RUN_DIR: runContext.runDir,
@@ -590,59 +665,166 @@ export async function migrateDatabase(database, runContext) {
   return result;
 }
 
-export async function databaseSql(database, name, sql) {
+export async function databaseSql(database, name, ...sql) {
   const result = await runProcess(
     [
-      ...database.base,
-      "exec",
-      "-T",
-      "postgres",
-      "psql",
+      ...database.psql,
       "-U",
       "postgres",
       "-d",
       name,
       "-v",
       "ON_ERROR_STOP=1",
-      "-Atc",
-      sql,
+      "-XqAt",
+      ...sql.flatMap((statement) => ["-c", statement]),
     ],
     { env: database.composeEnv, timeoutMs: 30_000, display: false }
   );
-  if (result.code !== 0)
+  if (result.interrupted) throw new HarnessError("Interrupted", 130);
+  if (result.code !== 0 || result.timedOut || result.outputTooLarge)
     throw new HarnessError(
       "Disposable database operation failed: " + sanitizeText(result.stderr)
     );
   return result.stdout.trim();
 }
 
-export async function resetDatabase(database) {
-  const marker = await databaseSql(
-    database,
-    "qintopia_test",
-    "SELECT run_id FROM public.harness_run"
-  );
-  if (marker !== database.runId)
+const markerQuery = "SELECT run_id FROM public.harness_run";
+
+function verifyOwner(database, marker) {
+  if (!database.runId || marker !== database.runId)
     throw new HarnessError("Database run marker mismatch; refusing reset");
+}
+
+// Slot names are cluster-wide. Subscriptions are scoped to a database.
+// Keep only identity and activation metadata, never the connection strings.
+const replicationQuery = `SELECT coalesce(json_agg(item ORDER BY item COLLATE "C"), '[]')
+ FROM (
+    SELECT json_build_array('slot', slot_type, datoid, slot_name)::text AS item
+    FROM pg_catalog.pg_replication_slots
+    UNION ALL
+    SELECT json_build_array('sub', subdbid, subname, subenabled, subslotname)::text
+    FROM pg_catalog.pg_subscription
+ ) AS inventory`;
+
+// Read both values in the same psql invocation as the ownership check.
+// A second marker row is never part of the replication inventory.
+function verifiedInventory(database, output) {
+  const [inventory, ...marker] = output.split("\n");
+  verifyOwner(database, marker.join("\n"));
+  if (!Array.isArray(JSON.parse(inventory)))
+    throw new HarnessError("Invalid replication inventory");
+  return inventory;
+}
+
+async function currentInventory(database) {
+  return verifiedInventory(
+    database,
+    await databaseSql(database, "qintopia_test", replicationQuery, markerQuery)
+  );
+}
+
+function checkRestored(database, inventory) {
+  if (database.replication !== inventory)
+    throw new HarnessError("Replication state changed between scenarios");
+}
+
+// SQLx 0.8.6 opts out of a migration transaction by this exact prefix.
+// Such a migration may affect more than the database (e.g. ALTER SYSTEM).
+function needsInPlaceMigration(directory) {
+  return fs
+    .readdirSync(directory, { withFileTypes: true })
+    .some(
+      (file) =>
+        file.name.endsWith(".sql") &&
+        (!file.isFile() ||
+          fs
+            .readFileSync(path.join(directory, file.name), "utf8")
+            .startsWith("-- no-transaction"))
+    );
+}
+
+export async function prepareTemplate(database) {
+  database.replication = await currentInventory(database);
+  // CREATE DATABASE ... TEMPLATE copies objects but not database ACLs,
+  // per-database defaults or ownership. Global role settings would also
+  // survive a database reset, so replay migrations that establish them.
+  const copyable = await databaseSql(
+    database,
+    "postgres",
+    `SELECT d.datacl IS NULL AND d.datconnlimit = -1 AND NOT d.datistemplate
+        AND d.datdba = current_user::regrole
+        AND shobj_description(d.oid, 'pg_database') IS NULL
+        AND NOT EXISTS (SELECT FROM pg_db_role_setting WHERE setdatabase IN (0, d.oid))
+      FROM pg_database d WHERE d.datname = 'qintopia_test'`
+  );
+  if (copyable !== "t" && copyable !== "f")
+    throw new HarnessError("Could not verify database template compatibility");
+  database.schemaReset =
+    database.replication !== "[]" || needsInPlaceMigration(database.migrationsDir);
+  database.remigrate =
+    database.schemaReset ||
+    copyable === "f" ||
+    database.initialVersions !== (await sharedVersions(database));
+  if (database.remigrate) return;
   await databaseSql(
     database,
-    "qintopia_test",
-    `
-    DO $reset$ DECLARE item record; BEGIN
-      FOR item IN SELECT nspname FROM pg_namespace WHERE nspname LIKE 'qintopia_%' LOOP
-        EXECUTE format('DROP SCHEMA %I CASCADE', item.nspname);
-      END LOOP;
-    END $reset$;
-    DROP TABLE IF EXISTS public._sqlx_migrations;
-    DROP TABLE public.harness_run;
-  `
+    "postgres",
+    "CREATE DATABASE qintopia_seed TEMPLATE qintopia_test ALLOW_CONNECTIONS false"
   );
-  await migrateDatabase(database, { runId: database.runId, runDir: database.runDir });
+}
+
+export async function resetDatabase(database) {
+  const current = await currentInventory(database);
+  // A scenario cannot authorize carrying new subscriptions into other tests.
+  // A migration may restore a missing pre-existing slot, then must match again.
+  if (database.replication === "[]" || !database.schemaReset)
+    checkRestored(database, current);
+  // Separate -c arguments keep DROP/CREATE out of a transaction. Never
+  // terminate other sessions to force a reset on a database still in use.
+  if (database.schemaReset) {
+    // Preserve the previous in-place migration path when replacing the
+    // database would drop replication state or miss instance-wide changes.
+    await databaseSql(
+      database,
+      "qintopia_test",
+      `DO $reset$ DECLARE item record; BEGIN
+        FOR item IN SELECT nspname FROM pg_namespace WHERE starts_with(nspname, 'qintopia_') LOOP
+          EXECUTE format('DROP SCHEMA %I CASCADE', item.nspname);
+        END LOOP;
+      END $reset$;
+      DROP TABLE IF EXISTS public._sqlx_migrations;
+      DROP TABLE public.harness_run;`
+    );
+  } else if (database.remigrate) {
+    await databaseSql(
+      database,
+      "postgres",
+      "ALTER DATABASE qintopia_test IS_TEMPLATE false",
+      "DROP DATABASE qintopia_test",
+      "CREATE DATABASE qintopia_test"
+    );
+  }
+  if (database.remigrate) {
+    await migrateDatabase(database, database);
+    checkRestored(database, await currentInventory(database));
+    return;
+  }
+  const restored = await databaseSql(
+    database,
+    "postgres",
+    "DROP DATABASE qintopia_test",
+    "CREATE DATABASE qintopia_test TEMPLATE qintopia_seed",
+    "\\connect qintopia_test",
+    replicationQuery,
+    markerQuery
+  );
+  checkRestored(database, verifiedInventory(database, restored));
 }
 
 export async function stopDatabase(database) {
   if (!database) return { skipped: true };
   const inspect = await runProcess(["docker", "volume", "inspect", database.volume], {
+    cleanup: true,
     env: database.composeEnv,
     timeoutMs: 15_000,
     display: false,
@@ -672,25 +854,30 @@ export async function stopDatabase(database) {
     [...database.base, "down", "--volumes", "--remove-orphans"],
     {
       env: database.composeEnv,
+      cleanup: true,
       timeoutMs: 60_000,
       display: false,
     }
   );
-  const remains =
-    spawnSync("docker", ["volume", "inspect", database.volume], {
-      cwd: repoRoot,
-      env: database.composeEnv,
-      stdio: "ignore",
-      timeout: 15000,
-    }).status === 0;
+  const volumes = await runProcess(
+    ["docker", "volume", "ls", "--quiet", "--filter", "name=" + database.volume],
+    { env: database.composeEnv, timeoutMs: 15000, display: false, cleanup: true }
+  );
+  const removed =
+    volumes.code === 0 &&
+    !volumes.timedOut &&
+    !volumes.outputTooLarge &&
+    !volumes.stdout.trim().split(/\s+/).includes(database.volume);
   return {
     owned: true,
     downCode: down.code,
-    volumeRemoved: !remains,
+    volumeRemoved: removed,
     error:
       down.code !== 0 || down.timedOut || down.launchError
         ? "Compose teardown did not complete successfully"
-        : undefined,
+        : !removed
+          ? "Could not verify volume removal"
+          : undefined,
   };
 }
 
@@ -712,7 +899,7 @@ export function commandForScenario(feature, scenario, runContext, junitFile) {
     env.PYTHONPATH = target.pythonpath
       .map((entry) => assertRelativePath(entry, "pythonpath"))
       .join(path.delimiter);
-  if (runContext.databaseUrl) {
+  if (runContext.databaseUrl && scenario.requires.includes("postgres")) {
     env.QINTOPIA_SIDECAR_DATABASE_URL = runContext.databaseUrl;
     env.QINTOPIA_SIDECAR_MIGRATIONS_DIR = path.join(
       repoRoot,
