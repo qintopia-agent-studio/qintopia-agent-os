@@ -399,4 +399,14 @@ class ArrivalService:
         current = self.context(case_ref, grant, phase, selection=selection)
         parts = current["parts"]
         status = "complete" if all(parts.get(p) == "sent" for p in ("image", "text")) else "awaiting_card"
-        return {"phase": phase, "status": status, "parts": parts, "formal_due": phase == "preview" and current.get("formal_due", False)}
+        formal_due = phase == "preview" and current.get("formal_due", False)
+        if formal_due and status == "complete" and not grant.worker:
+            # A manual caller may only have the preview route. Keep its
+            # confirmed receipt instead of attempting an unauthorized second
+            # phase. Never convert a later send failure into preview success.
+            try:
+                self.authorize(grant, {**current, "phase": "formal"})
+            except RouteNotAuthorized:
+                self.authorize(grant, current)
+                formal_due = False
+        return {"phase": phase, "status": status, "parts": parts, "formal_due": formal_due}

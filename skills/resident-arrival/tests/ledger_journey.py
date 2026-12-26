@@ -342,6 +342,25 @@ def main():
                 save()
                 remounted = Registry()
                 plugin.register(remounted)
+                # A manual completion in the correct room must report the
+                # late preview receipt even without a formal route. Another
+                # call is a new request, now for the unauthorized formal phase.
+                second_chat = contexts[1]["conversation"]
+                config["profiles"]["erhua"]["operators"].append(dict(turn, chat_id=second_chat))
+                save()
+                variables["HERMES_SESSION_CHAT_ID"].set(second_chat)
+                variables["HERMES_SESSION_MESSAGE_ID"].set("simulated-late-preview")
+                run = remounted.tools["qintopia_resident_arrival"]
+                args = {"case_ref": contexts[1]["case_ref"]}
+                preview = json.loads(run(args))
+                assert [call[1] for call in sender.calls] == ["text", "text", "image"]
+                assert preview == {"ok": True, "result": {"phase": "preview", "status": "complete",
+                    "parts": {"text": "sent", "image": "sent"}}}, preview
+                variables["HERMES_SESSION_MESSAGE_ID"].set("simulated-formal-without-grant")
+                blocked = json.loads(run(args))
+                assert blocked == {"ok": False, "error": "not_authorized"}, blocked
+                variables["HERMES_SESSION_CHAT_ID"].set(turn["chat_id"])
+                variables["HERMES_SESSION_MESSAGE_ID"].set("simulated-other-room")
                 tick(expected=3)
                 tick(expected=3)
                 assert [call[:2] for call in sender.calls] == [(contexts[1]['target'], 'text'),
@@ -360,9 +379,6 @@ def main():
                 # must not even learn the status of the other building.
                 other = json.loads(remounted.tools["qintopia_resident_arrival"]({"case_ref": contexts[1]["case_ref"]}))
                 assert other == {"ok": False, "error": "not_authorized"}, other
-                second_chat = contexts[1]["conversation"]
-                config["profiles"]["erhua"]["operators"].append(dict(turn, chat_id=second_chat))
-                save()
                 variables["HERMES_SESSION_CHAT_ID"].set(second_chat)
                 variables["HERMES_SESSION_MESSAGE_ID"].set("simulated-second-request")
                 done = json.loads(remounted.tools["qintopia_resident_arrival"]({"case_ref": contexts[1]["case_ref"]}))

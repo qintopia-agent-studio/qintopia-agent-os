@@ -120,6 +120,8 @@ class ServiceTests(unittest.TestCase):
         return ArrivalService(ledger, self.provider, self.sender, self.temp.name), ledger
 
     class BackgroundGrant:
+        worker = True
+
         def operator_route(self, sender):
             return None
 
@@ -281,6 +283,33 @@ class ProfileTests(unittest.TestCase):
     def save(self):
         self.grants_path.write_text(json.dumps(self.config))
         self.grants_path.chmod(0o600)
+
+    def test_late_preview_cannot_replace_a_formal_unknown_or_worker_denial(self):
+        before = context({"text": "sent"}, True)
+        done = dict(context({"text": "sent", "image": "sent"}, True), phase="preview", formal_due=True)
+        uncertain = dict(context({"image": "unknown"}, True), phase="formal")
+        for worker in (True, False):
+            with self.subTest(worker=worker):
+                ledger = ScriptedLedger([("context", before), ("context", before),
+                    ("begin", {"status": "started", "attempt": ATTEMPT}),
+                    ("context", context({"text": "sent", "image": "sending"}, True)),
+                    ("finish", {"status": "sent"}), ("context", done), ("context", done),
+                    ("context", uncertain)])
+                provider, sender = Source(), Sender()
+                provider.attachments = [digest(TOKEN.encode())]
+                service = ArrivalService(ledger, provider, sender, self.root)
+                if worker:
+                    grant = Grant(self.grants_path, "erhua", worker=True)
+                    with self.assertRaises(PermissionError):
+                        service.process(CASE, grant)
+                else:
+                    self.config["profiles"]["erhua"]["formal_routes"] = {"一栋": TARGET}
+                    self.save()
+                    grant = Grant(self.grants_path, "erhua", os.geteuid(), self.token, TURN)
+                    self.assertEqual(service.process(CASE, grant),
+                                     {"phase": "formal", "status": "unknown", "parts": {"image": "unknown"}})
+                self.assertEqual([x[1] for x in sender.calls], ["image"])
+                self.assertFalse(ledger.responses)
 
     def test_scoped_profile_revocation_and_other_profile_survives(self):
         grant = Grant(self.grants_path, "erhua", os.geteuid(), self.token, TURN)
