@@ -1,6 +1,6 @@
 //! News-specific private previews and scheduled delivery across real plan streams.
 use super::*;
-use crate::daily_news::fixtures;
+use crate::daily_news::{fixtures, AFTER_EDIT};
 use crate::space_automation_execution::news::EDITION_TIME;
 
 const STORY: &str =
@@ -22,7 +22,109 @@ fn dispatch_source() -> Value {
     json!({"error_code":0, "result":{"list":rows}})
 }
 
+// Pause the simulated editor while the management transaction is released.
+async fn while_editing(
+    preview: impl std::future::Future<Output = Result<Value>>,
+    concurrent: impl std::future::Future<Output = Result<()>>,
+) -> Result<Value> {
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let editing = AFTER_EDIT.scope(barrier.clone(), preview);
+    let other = async {
+        barrier.wait().await;
+        let result = concurrent.await;
+        barrier.wait().await;
+        result
+    };
+    let (result, changed) = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+        tokio::join!(editing, other)
+    })
+    .await?;
+    changed?;
+    result
+}
+
 impl News {
+    async fn preview_across_dispatch(&self, plan: &Value) -> Result<Value> {
+        let pool = &self.s.store.pool;
+        let cursor = || {
+            sqlx::query_scalar::<_, DateTime<Utc>>(
+                "SELECT next_run_at FROM qintopia_agent_os.automation_definition_versions
+             WHERE space_id=$1 AND definition_key=$2 AND status='active'",
+            )
+            .bind(self.space)
+            .bind(plan["key"].as_str().unwrap())
+            .fetch_one(pool)
+        };
+        let next = cursor().await?;
+        let view = json!({"view":"news_preview","group":"在地群","plan":plan["key"]});
+        let sample =
+            while_editing(self.s.ask(OWNER, QUERY, view.clone()), self.dispatch(next)).await?;
+        assert_eq!(sample["preview_only"], true);
+        assert!(sample["text"].as_str().unwrap().starts_with("在地要闻"));
+        let advanced = cursor().await?;
+        assert!(advanced > next);
+
+        // An edition reserved after the proposal moves the proposed next
+        // delivery. Even though the plan is unchanged, require a fresh preview.
+        let work = serde_json::from_value(
+            self.evidence("在地群", plan, next).await?["work_item"].clone(),
+        )?;
+        let requested = json!({"action":"news","operation":"update","group":"在地群","plan":plan["key"],
+            "with_sample":true,"patch":{"settings":{"limit":14}}});
+        let stale = self.presented(OWNER, requested.clone()).await?;
+        assert_eq!(
+            stale["preview"]["after"]["next_run_at"],
+            plan["next_run_at"]
+        );
+        let mut source = article("n1");
+        source["result"]["list"][0]["publish_date"] = json!((next - Duration::minutes(5))
+            .with_timezone(&Shanghai)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string());
+        let run = run_fixture(pool, work, |_, _| Some(true));
+        let status = EDITION_TIME
+            .scope(next, fixtures(source, pick("n1"), run))
+            .await?;
+        assert_eq!(status, "news_platform_confirmed");
+        assert_eq!(
+            self.reply(OWNER, "确认修改").await.unwrap_err().to_string(),
+            "management_preview_conflict"
+        );
+
+        // Keep the version and cursor fixed but change a real schedule exception.
+        let changed = while_editing(self.s.ask(OWNER, QUERY, view), async {
+            let rows = sqlx::query(
+                "UPDATE qintopia_agent_os.automation_definition_versions
+                 SET trigger_config=jsonb_set(trigger_config,'{skip_date}',to_jsonb((current_date+8)::text))
+                 WHERE space_id=$1 AND definition_key=$2 AND status='active'")
+                .bind(self.space).bind(plan["key"].as_str().unwrap()).execute(pool).await?;
+            assert_eq!(rows.rows_affected(), 1);
+            Ok(())
+        }).await;
+        assert_eq!(
+            changed.unwrap_err().to_string(),
+            "management_preview_conflict"
+        );
+
+        // The old cursor can also move while preparing a change and again
+        // before the reply. The proposed next delivery must still match.
+        let proposed =
+            while_editing(self.presented(OWNER, requested), self.dispatch(advanced)).await?;
+        assert_ne!(
+            proposed["preview"]["after"]["next_run_at"],
+            plan["next_run_at"]
+        );
+        let later = cursor().await?;
+        assert!(later > advanced);
+        self.dispatch(later).await?;
+        assert!(cursor().await? > later);
+        let saved = self.reply(OWNER, "确认修改").await?;
+        assert_eq!(saved["plan"], proposed["preview"]["after"]);
+        assert_eq!(saved["plan"]["settings"]["limit"], 14);
+        assert_eq!(self.count().await?, 1);
+        Ok(saved)
+    }
+
     async fn sample_and_confirm(self: Arc<Self>) -> Result<()> {
         let s = &self.s;
         let pool = &s.store.pool;
@@ -119,6 +221,7 @@ impl News {
         assert_eq!(saved["receipt"], proposed["receipt"]);
         assert_eq!(self.count().await?, 0);
 
+        let saved = self.preview_across_dispatch(&saved["plan"]).await?;
         let update = json!({"action":"news","operation":"update","group":"在地群","with_sample":true,
             "plan":saved["plan"]["key"],"patch":{"settings":{"limit":12}}});
         self.presented(OWNER, update).await?;

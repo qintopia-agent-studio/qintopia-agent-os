@@ -200,12 +200,11 @@ pub(super) async fn resolve(
         );
         let allow = operation == "approve_publish";
         let old = space::publication_change(tx, &manager, allow).await?;
-        let mut plans = plans::list(tx, g.space, g.binding, g.version).await?;
-        // This snapshot covers the scope of the permission, not a dispatch cursor.
-        // Only normalize the local copy. An actual plan change must still conflict.
-        for plan in &mut plans {
-            plan.next_run_at = None;
-        }
+        let plans: Vec<_> = plans::list(tx, g.space, g.binding, g.version)
+            .await?
+            .into_iter()
+            .map(Plan::configuration)
+            .collect();
         let active = plans.iter().filter(|p| !p.paused).count();
         let mut p = Proposal::new(
             action,
@@ -259,6 +258,11 @@ pub(super) async fn resolve(
     );
     let auth = space::authorize(tx, &manager, &after).await?;
     let mut p = Proposal::new(action, Some((access, g)), json!(before), json!(after))?;
+    // Compare the existing configuration while keeping the complete preview
+    // and the exact proposed next delivery the administrator will approve.
+    if let Some(previous) = before {
+        p.change["before"] = json!(previous.clone().configuration());
+    }
     p.change["authority"] = json!(authority(access, g));
     p.change["approval"] = auth;
     p.change["space"] = json!(g.space);
@@ -434,6 +438,8 @@ pub(super) async fn sample<'s>(
             && current.allowed(group, "daily_news", "preview")
             && authority(&current, group) == authority(access, g)
             && group.space == g.space
+            && group.name == g.name
+            && group.scope == g.scope
             && group.binding == g.binding
             && group.version == g.version,
         "management_scope_denied"
@@ -484,19 +490,27 @@ pub(super) async fn query(
             Ok(json!({"plan":plan,"execution":outcome,"simulated":access.simulated}))
         }
         "news_preview" => {
-            let draft = plans.is_empty() && q.plan.is_none();
-            let (mut s, zone) = if draft {
-                (daily_news::Settings::default(), chrono_tz::Asia::Shanghai)
-            } else {
-                let plan = lookup()?;
+            let target = |current: &[Plan]| -> Result<Option<Plan>> {
+                if current.is_empty() && q.plan.is_none() {
+                    return Ok(None);
+                }
+                let plan = plans::find(current, q.plan.as_deref())?;
+                Ok(Some(plan.clone().configuration()))
+            };
+            let selected = target(&plans)?;
+            let draft = selected.is_none();
+            let (mut s, zone) = if let Some(plan) = &selected {
                 (plan.settings.clone(), plan.schedule.zone()?)
+            } else {
+                (daily_news::Settings::default(), chrono_tz::Asia::Shanghai)
             };
             if let Some(patch) = &q.settings {
                 s = s.changed(patch)?;
             }
             let (mut tx, _, _, text) = sample(store, tx, access, turn, g, &s, zone).await?;
+            let current = plans::list(&mut tx, g.space, g.binding, g.version).await?;
             ensure!(
-                plans::list(&mut tx, g.space, g.binding, g.version).await? == plans,
+                target(&current).is_ok_and(|now| now == selected),
                 "management_preview_conflict"
             );
             Ok(

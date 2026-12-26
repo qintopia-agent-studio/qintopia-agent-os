@@ -625,7 +625,8 @@ impl News {
     }
 
     async fn interruptions(self: Arc<Self>) -> Result<()> {
-        use crate::space_automation_execution::news::{abandoned_after_commit, AFTER_EDIT};
+        use crate::daily_news::AFTER_EDIT;
+        use crate::space_automation_execution::news::abandoned_after_commit;
         let pool = &self.s.store.pool;
         let (abandoned, work) = self.prepare_due(2).await?;
         abandoned_after_commit(pool, work).await?;

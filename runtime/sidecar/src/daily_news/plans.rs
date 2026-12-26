@@ -16,6 +16,16 @@ pub(crate) struct Plan {
     pub skip_date: Option<NaiveDate>,
 }
 
+impl Plan {
+    // The dispatcher advances this field without creating a plan revision.
+    // Exclude it only from snapshots of existing configuration, never from
+    // the proposed next delivery or a readback of the saved plan.
+    pub(crate) fn configuration(mut self) -> Self {
+        self.next_run_at = None;
+        self
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Patch {

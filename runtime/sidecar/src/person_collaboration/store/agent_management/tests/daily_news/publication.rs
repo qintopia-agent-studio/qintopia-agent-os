@@ -1,6 +1,6 @@
 //! Explicit publication decisions, live scope and revocation at both worker gates.
 use super::*;
-use crate::space_automation_execution::news::AFTER_EDIT;
+use crate::daily_news::AFTER_EDIT;
 
 fn permission(group: &str, grant: bool) -> Value {
     json!({"action":"news","operation":if grant{"approve_publish"}else{"revoke_publish"},"group":group})

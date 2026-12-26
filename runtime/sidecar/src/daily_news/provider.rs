@@ -187,6 +187,7 @@ fn list(data: &Value) -> Result<&[Value]> {
 #[cfg(all(test, feature = "postgres-integration-tests"))]
 tokio::task_local! {
     pub(crate) static SIMULATED:(Value,Value);
+    pub(crate) static AFTER_EDIT:std::sync::Arc<tokio::sync::Barrier>;
 }
 #[cfg(all(test, feature = "postgres-integration-tests"))]
 pub(crate) async fn fixtures<T>(
@@ -225,7 +226,12 @@ pub(crate) async fn produce(
     #[cfg(all(test, feature = "postgres-integration-tests"))]
     if let Ok((source, selection)) = SIMULATED.try_with(Clone::clone) {
         let candidates = editor::select(list(&source)?, &s, now, zone, &history)?;
-        return editor::render(&s, now, zone, &candidates, selection);
+        let edition = editor::render(&s, now, zone, &candidates, selection)?;
+        if let Ok(barrier) = AFTER_EDIT.try_with(Clone::clone) {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
+        return Ok(edition);
     }
     let client = Client::load(resolve(&s)?)?;
     produce_with(client, s, now, zone, history, preview).await

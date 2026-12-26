@@ -226,5 +226,5 @@ pub(crate) fn cutoff(s: &Settings, now: DateTime<Utc>, zone: Tz) -> DateTime<Utc
 }
 
 #[cfg(all(test, feature = "postgres-integration-tests"))]
-pub(crate) use provider::fixtures;
+pub(crate) use provider::{fixtures, AFTER_EDIT};
 pub(crate) use provider::{produce, ready, simulated, CATALOG};

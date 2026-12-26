@@ -160,11 +160,6 @@ async fn prepare(pool: &PgPool, claim: &ExecutionClaim, input: &Input) -> Result
     tx.commit().await?;
     let edition =
         daily_news::produce(input.settings.clone(), slot.now, slot.zone, prior, false).await?;
-    #[cfg(all(test, feature = "postgres-integration-tests"))]
-    if let Ok(barrier) = AFTER_EDIT.try_with(Clone::clone) {
-        barrier.wait().await;
-        barrier.wait().await;
-    }
     let mut tx = pool.begin().await?;
     let current = gate(&mut tx, claim, input, true).await?;
     ensure!(
@@ -217,7 +212,6 @@ tokio::task_local! {
     static SENDER:TestSender;
     // Simulate local news slots only. Leases, grants and approvals use DB time.
     pub(crate) static EDITION_TIME:DateTime<Utc>;
-    pub(crate) static AFTER_EDIT:std::sync::Arc<tokio::sync::Barrier>;
 }
 
 #[cfg(all(test, feature = "postgres-integration-tests"))]
