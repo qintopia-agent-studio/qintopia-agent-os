@@ -69,26 +69,32 @@ async fn current_archive(
         if saved["status"] == "prepared" && saved["source"] != source && existing != current {
             continue;
         }
-        // A positively reconciled older upload belongs to its original
-        // permission version. Retain it without authorizing reuse or
-        // preventing the producer from registering the current version.
-        if saved["status"] == "registered"
+        // The pre-version writer recorded the completed attachment under
+        // the exact base key. It is readable only at the initial revision
+        // and consent, never proof of authorization after either changes.
+        let now = (
+            application.get::<i64, _>("revision"),
+            application.get::<i64, _>("consent_version"),
+        );
+        let legacy = existing == base && saved.get("source").is_none();
+        let completed = saved["status"] == "registered"
             && row.get::<&str, _>("status") == "completed"
+            && saved["binding"] == json!(scope.binding)
+            && saved["application"] == json!(app)
+            && saved["resource"] == r.resource
             && saved["token_hash"].as_str().is_some_and(sha)
-            && saved["digest"].as_str().is_some_and(sha)
-            && existing != current
-        {
+            && saved["digest"].as_str().is_some_and(sha);
+        if completed && existing != current {
+            if legacy && now != (1, 1) {
+                continue;
+            }
             let prior = &saved["source"];
             if let (Some(revision), Some(consent)) = (
                 prior["revision"].as_i64(),
                 prior["consent_version"].as_i64(),
             ) {
-                let now = (
-                    application.get::<i64, _>("revision"),
-                    application.get::<i64, _>("consent_version"),
-                );
-                if revision <= now.0
-                    && consent <= now.1
+                if (1..=now.0).contains(&revision)
+                    && (1..=now.1).contains(&consent)
                     && (revision, consent) != now
                     && (existing == base || existing == format!("{base}/{revision}/{consent}"))
                 {
@@ -96,14 +102,10 @@ async fn current_archive(
                 }
             }
         }
-        let legacy = saved["source"].is_null()
-            && saved["status"] == "registered"
-            && source["revision"] == 1
-            && source["consent_version"] == 1;
         ensure!(
             matched.is_none()
                 && (existing == base || existing == current)
-                && (saved["source"] == source || legacy),
+                && (saved["source"] == source || (legacy && completed && now == (1, 1))),
             "source_changed"
         );
         matched = Some(existing);

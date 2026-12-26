@@ -1,7 +1,7 @@
 """Socket requests and bounded worker ticks share the same Profile authorization."""
 import argparse
 from collections import Counter
-from arrival_access import PUBLIC_ERRORS, TOKEN, host_frame
+from arrival_access import PUBLIC_ERRORS, TOKEN, bind_listener, host_frame, remove_listener
 import json
 import os
 from pathlib import Path
@@ -100,15 +100,9 @@ class Server(socketserver.UnixStreamServer):
         self.host, self.path = host, Path(path)
         if not self.path.is_absolute():
             raise ValueError("absolute_socket_required")
-        parent = self.path.parent.stat()
-        if parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
-            raise ValueError("service_owned_directory_required")
         super().__init__(str(self.path), Handler, bind_and_activate=False)
         try:
-            self.server_bind()
-            self.identity = self.path.lstat()
-            os.chmod(self.path, 0o660)
-            self.server_activate()
+            self.identity = bind_listener(self.socket, self.path, self.request_queue_size)
         except BaseException:
             self.server_close()
             raise
@@ -116,11 +110,8 @@ class Server(socketserver.UnixStreamServer):
     def server_close(self):
         super().server_close()
         if hasattr(self, "identity"):
-            try:
-                if os.path.samestat(self.identity, self.path.lstat()):
-                    self.path.unlink()
-            except FileNotFoundError:
-                pass
+            remove_listener(self.path, self.identity)
+            del self.identity
 
 
 def main():

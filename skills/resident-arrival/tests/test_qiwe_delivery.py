@@ -3,12 +3,14 @@ import asyncio
 from contextlib import ExitStack
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from simulated_qiwe import PNG, SimulatedQiWe, service
+from simulated_qiwe import PNG, SimulatedQiWe, plugin, service
 
 
 class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
@@ -64,6 +66,95 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
             await self.deliver(self.image)
         self.assertEqual(len(self.uploads), 2)
         self.assertEqual(self.calls, [])
+
+    async def test_reconnect_after_abrupt_exit_preserves_live_or_non_socket_paths(self):
+        path = Path(self.path)
+        # A second owner must not detach an active listener.
+        async def restart():
+            return await plugin.ArrivalGateway.connect(self.adapter, self.file)
+
+        with self.assertRaises(OSError):
+            await restart()
+        self.assertEqual(await self.deliver("原通道仍然可用"), "simulated-message")
+        await self.gateway.stop()
+        path.write_text("unrelated")
+        with self.assertRaises(OSError):
+            await restart()
+        self.assertEqual(path.read_text(), "unrelated")
+        path.unlink()
+        # Exit with a listening socket, skipping all shutdown handlers.
+        await asyncio.to_thread(subprocess.run, [sys.executable, "-c",
+            "import socket,sys,os; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(); os._exit(0)",
+            self.path], check=True, timeout=5)
+        self.assertTrue(path.is_socket())
+        replacement = await restart()
+        self.addAsyncCleanup(replacement.stop)
+        await self.gateway.stop()
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(await self.deliver("恢复后新请求"), "simulated-message")
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_final_member_query_cannot_outlive_consent_or_attachment(self):
+        from test_arrival import Source, context, TOKEN, CASE
+
+        for part, change in (("image", "withdraw"), ("text", "remove")):
+            with self.subTest(part=part):
+                self.calls.clear()
+                source = Source()
+                source.attachments = [service.sha(TOKEN.encode())]
+                prior = {} if part == "image" else {"image": "sent"}
+                state = dict(context(prior, card=True), target=self.target, conversation="building-1",
+                             phase="formal", member={"hash": service.sha(b"synthetic-resident")})
+                outcomes = []
+                attempt = str(uuid4())
+
+                def step(operation, **data):
+                    if operation == "context":
+                        return state
+                    if operation == "prepare_formal":
+                        return {"status": "ready", "proof_hash": "1"*64, "text": "欢迎 小禾"}
+                    if operation == "begin":
+                        state["parts"] = {**prior, part: "sending"}
+                        return {"status": "started", "attempt": attempt}
+                    self.assertEqual(operation, "finish")
+                    self.assertEqual((data["attempt"], data["part"]), (attempt, part))
+                    outcomes.append(data["outcome"])
+                    state["parts"][part] = data["outcome"]
+
+                grant = Mock(return_value="erhua")
+                grant.operator_route.return_value = None
+                worker = service.ArrivalService(Mock(step=step), source, self.sender, self.root)
+                ready = asyncio.Event()
+                changed = asyncio.Event()
+                send = self.adapter.send_resident_arrival
+                present = self.adapter.arrival_member_present
+
+                async def sending(*args):
+                    ready.set()
+                    return await send(*args)
+
+                async def checking(*args):
+                    verified = await present(*args)
+                    if ready.is_set():
+                        if change == "withdraw":
+                            source.consent = False
+                        else:
+                            source.attachments = []
+                        changed.set()
+                    return verified
+
+                with patch.object(self.adapter, "send_resident_arrival", sending), \
+                        patch.object(self.adapter, "arrival_member_present", checking):
+                    failure = None
+                    try:
+                        await asyncio.wait_for(asyncio.to_thread(worker.process, CASE, grant), timeout=5)
+                    except service.ArrivalError as error:
+                        failure = error.code
+                self.assertTrue(changed.is_set())
+                self.assertEqual([c["method"] for c in self.calls], [])
+                self.assertEqual(outcomes, ["not_sent"])
+                self.assertEqual(failure, "channel_not_committed")
+        self.assertEqual(len(self.uploads), 1)
 
     async def test_wrong_profile_or_peer_blocks_even_before_upload(self):
         with patch.dict(os.environ, {"HERMES_HOME": str(self.root / "other")}):

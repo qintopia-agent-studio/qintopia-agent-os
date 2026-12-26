@@ -63,6 +63,13 @@ pub(super) async fn manual_history() -> Result<()> {
 }
 
 pub(super) async fn registered_before_renewal() -> Result<()> {
+    for legacy in [false, true] {
+        renew_completed_archive(legacy).await?;
+    }
+    Ok(())
+}
+
+async fn renew_completed_archive(legacy: bool) -> Result<()> {
     let f = configured(true).await?;
     scenarios::application(&f, 0).await?;
     let material = digest(b"same material");
@@ -70,6 +77,24 @@ pub(super) async fn registered_before_renewal() -> Result<()> {
     scenarios::original(&f, 0, &material, &bytes).await?;
     let prior = context(&f, 0).await?;
     let old = id(&prior["card"]["archive_work"]);
+    if legacy {
+        // The previous writer used a six-part key and no source marker.
+        let changed = sqlx::query(
+            "UPDATE qintopia_agent_os.work_items
+             SET metadata=metadata #- '{internal_card,source}', idempotency_key=left(idempotency_key,-4)
+             WHERE id=$1 AND right(idempotency_key,4)='/1/1'",
+        )
+        .bind(old)
+        .execute(&f.welcome.pool)
+        .await?;
+        assert_eq!(changed.rows_affected(), 1);
+        assert_eq!(context(&f, 0).await?["card"], prior["card"]);
+    }
+    let history = "SELECT metadata->'internal_card' FROM qintopia_agent_os.work_items WHERE id=$1 AND status='completed'";
+    let before: Value = sqlx::query_scalar(history)
+        .bind(old)
+        .fetch_one(&f.welcome.pool)
+        .await?;
     for active in [false, true] {
         sqlx::query("UPDATE qintopia_agent_os.welcome_applications SET consent_active=$2, consent_version=consent_version+1 WHERE id=$1")
             .bind(id(&prior["destination"]["application"])).bind(active).execute(&f.welcome.pool).await?;
@@ -79,9 +104,12 @@ pub(super) async fn registered_before_renewal() -> Result<()> {
     let new = context(&f, 0).await?;
     assert_ne!(id(&new["card"]["archive_work"]), old);
     assert_eq!(new["card"]["token_hash"], digest(b"renewed"));
-    let old_state:Value=sqlx::query_scalar("SELECT metadata->'internal_card' FROM qintopia_agent_os.work_items WHERE id=$1 AND status='completed'")
-        .bind(old).fetch_one(&f.welcome.pool).await?;
-    assert_eq!(old_state["source"]["consent_version"], 1);
+    let old_state: Value = sqlx::query_scalar(history)
+        .bind(old)
+        .fetch_one(&f.welcome.pool)
+        .await?;
+    assert_eq!(old_state, before);
+    assert_eq!(old_state.get("source").is_none(), legacy);
     assert_eq!(old_state["token_hash"], prior["card"]["token_hash"]);
     Ok(())
 }

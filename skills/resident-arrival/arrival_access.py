@@ -1,4 +1,7 @@
 """Independent arrival grants. Card production grants are never consulted or changed."""
+from contextlib import contextmanager
+import errno
+import fcntl
 import hashlib
 import hmac
 import importlib.util
@@ -6,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import stat
 from uuid import UUID
 
 _SOURCE = Path(__file__).resolve().parents[1] / "resident-welcome-card" / "profile_access.py"
@@ -31,6 +35,55 @@ class ArrivalError(ValueError):
 
 class RouteNotAuthorized(PermissionError):
     pass
+
+
+@contextmanager
+def socket_directory(path):
+    # Protect the gap between a bind and listen, and replacement vs. shutdown.
+    # The lock is held only for local filesystem and nonblocking socket calls.
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        entry = os.fstat(fd)
+        if entry.st_uid != os.geteuid() or entry.st_mode & 0o022:
+            raise PermissionError("service_owned_directory_required")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def bind_listener(listener, path, backlog):
+    with socket_directory(path):
+        try:
+            listener.bind(str(path))
+        except OSError as error:
+            if error.errno != errno.EADDRINUSE:
+                raise
+            prior = path.lstat()
+            if not stat.S_ISSOCK(prior.st_mode) or prior.st_uid != os.geteuid() or prior.st_nlink != 1:
+                raise
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                probe.setblocking(False)
+                if probe.connect_ex(str(path)) != errno.ECONNREFUSED:
+                    raise
+            if not os.path.samestat(prior, path.lstat()):
+                raise
+            path.unlink()
+            listener.bind(str(path))
+        identity = path.lstat()
+        os.chmod(path, 0o660)
+        listener.listen(backlog)
+        return identity
+
+
+def remove_listener(path, identity):
+    try:
+        with socket_directory(path):
+            if os.path.samestat(identity, path.lstat()):
+                path.unlink()
+    except (FileNotFoundError, BlockingIOError):
+        # A competing start may already have reclaimed the closed socket.
+        pass
 
 
 def arguments(value):

@@ -97,20 +97,18 @@ class ArrivalGateway:
         gateway = cls(adapter, config_path)
         gateway.check()
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-            # Bind explicitly so startup cannot unlink another live service.
-            listener.bind(str(gateway.path))
-            os.chmod(gateway.path, 0o660)
-            gateway.identity = gateway.path.lstat()
+            gateway.identity = access.bind_listener(listener, gateway.path, 100)
             gateway.server = await asyncio.start_unix_server(gateway.receive, sock=listener.dup(), limit=2048)
         gateway.active = True
         return gateway
 
     async def stop(self):
+        if not self.active:
+            return
         self.active = False
         self.server.close()
         await self.server.wait_closed()
-        if self.path.exists() and os.path.samestat(self.identity, self.path.lstat()):
-            self.path.unlink()
+        access.remove_listener(self.path, self.identity)
 
     def check(self):
         config = access.unique_json(access.private_file(self.config_path))

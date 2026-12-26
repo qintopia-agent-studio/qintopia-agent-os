@@ -243,6 +243,10 @@ class ArrivalService:
         if isinstance(self.sender, QiWeSender):
             self.authorize(grant, current)
             observed = self.sender.member_observation(current["target"], current["member"]["hash"])
+        # Membership may take a network round trip. Re-read the original
+        # before the final local checks of rules, approvals and authority.
+        if self.source(current) != source:
+            raise ArrivalError("source_changed")
         result = self.scoped_step(grant, "prepare_formal", profile=self.authorize(grant, current), case_ref=current["case_ref"],
                                   phase="formal", basis_hash=current["basis_hash"], display_name=name, member_observed_at=observed,
                                   verification_fields=source["verification_fields"], archive_selection=current.get("archive_selection"))
@@ -344,11 +348,14 @@ class ArrivalService:
 
                 def validate():
                     fresh = self.context(case_ref, grant, phase, part=part, attempt=attempt, selection=selection)
-                    if fresh["basis_hash"] != current["basis_hash"] or self.source(fresh) != source:
+                    if fresh["basis_hash"] != current["basis_hash"]:
                         raise ArrivalError("source_changed")
-                    if formal and self.prepare_formal(fresh, grant, source) != formal:
+                    if formal:
+                        if self.prepare_formal(fresh, grant, source) != formal:
+                            raise ArrivalError("source_changed")
+                    elif self.source(fresh) != source:
                         raise ArrivalError("source_changed")
-                    self.authorize(grant, current)
+                    self.authorize(grant, fresh)
 
                 try:
                     validate()

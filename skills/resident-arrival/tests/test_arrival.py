@@ -1,11 +1,13 @@
 import base64
 from collections import deque
 from contextvars import ContextVar
+import errno
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import socket
 import sys
 import tempfile
 import threading
@@ -16,7 +18,7 @@ from uuid import UUID
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from arrival_access import ArrivalError, Grant, arguments, request_host
+from arrival_access import ArrivalError, Grant, arguments, request_host, socket_directory
 from arrival_host import ArrivalHost, Server
 from arrival_service import ArrivalService, compose
 
@@ -421,6 +423,31 @@ class ProfileTests(unittest.TestCase):
                     request_host({"case_ref": CASE}, "erhua", TURN, socket_path="unused",
                                  server_uid=os.geteuid(), credential_file=self.credential)
                 transport.assert_called_once()
+
+    def test_host_recovers_own_dead_listener_but_not_an_active_one(self):
+        path = self.root / "host.sock"
+        with socket.socket(socket.AF_UNIX) as previous:
+            previous.bind(str(path))
+            previous.listen()
+        residual = path.lstat()
+        # No stale inference when another bind is in progress or the probe
+        # is inconclusive (for instance, a full accept queue).
+        with socket_directory(path), self.assertRaises(BlockingIOError):
+            Server(path, None)
+        with patch.object(socket.socket, "connect_ex", return_value=errno.EAGAIN), self.assertRaises(OSError):
+            Server(path, None)
+        link = self.root / "alias.sock"
+        link.symlink_to(path)
+        with self.assertRaises(OSError):
+            Server(link, None)
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(os.path.samestat(residual, path.lstat()))
+        with Server(path, None):
+            original = path.lstat()
+            with self.assertRaises(OSError):
+                Server(path, None)
+            self.assertTrue(os.path.samestat(original, path.lstat()))
+        self.assertFalse(path.exists())
 
     def test_same_profile_mount_unmount_remount_through_socket(self):
         spec = importlib.util.spec_from_file_location("arrival_plugin_test", ROOT / "__init__.py")
