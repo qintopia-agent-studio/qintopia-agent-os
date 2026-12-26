@@ -81,7 +81,8 @@ workflows retain native tests, workflow checks and QiWe tests. Test-only changes
 multiple registered packages run the union of those suites. Mixed implementation changes
 keep the broader fallback. Unknown code and shared contracts get full validation. An
 ordinary suite failure preserves the failure status and lets independent suites run.
-Cancellation stops the step. Business and recovery jobs remain separately visible.
+Cancellation interrupts the waiting step and signals its active test harness for
+cleanup. Business and recovery jobs remain separately visible.
 
 Heavy checks are risk-tiered separately. Sidecar, Postgres, deploy sidecar script, or CI
 workflow changes run `rust-quality-baseline` with Rust 1.96 and the

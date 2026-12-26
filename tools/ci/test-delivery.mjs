@@ -282,12 +282,15 @@ for (const [tier, full, runtime, exit] of [
 const runSelection = ci.jobs.business.steps.find(
   (s) => s.name === "Run selected business tests"
 ).run;
+const scripts = JSON.parse(fs.readFileSync("package.json", "utf8")).scripts;
+const businessCommand = "tools/testing/run.mjs business";
+assert.equal(scripts["test:business"], "node " + businessCommand);
 function runSuites(feature, fail = "", code = "2") {
   return spawnSync(
     "bash",
     [
       "-ec",
-      'pnpm() { echo "$*"; if [[ "$*" == "$FAIL" ]]; then return "$CODE"; fi; }\n' +
+      'node() { echo "$*"; if [[ "$*" == "$FAIL" ]]; then return "$CODE"; fi; }\n' +
         runSelection,
     ],
     { encoding: "utf8", env: { FEATURE: feature, FAIL: fail, CODE: code } }
@@ -295,9 +298,9 @@ function runSuites(feature, fail = "", code = "2") {
 }
 const suites = testUnion
   .split(" ")
-  .map((feature) => "test:business -- --feature " + feature);
+  .map((feature) => businessCommand + " --feature " + feature);
 for (const [input, expected] of [
-  ["all", ["test:business"]],
+  ["all", [businessCommand]],
   ["comfort-reminder", suites.slice(0, 1)],
   [testUnion, suites],
 ]) {
@@ -320,21 +323,43 @@ for (const code of [130, 137, 143]) {
   assert.equal(cancelled.status, code);
   assert.equal(cancelled.stdout.trim(), suites[0]);
 }
-// The runner may signal the step shell while its child still exits normally.
+// A child that stays alive until notified catches a deferred foreground trap.
+const blockingHarness = `
+  if (process.ppid !== Number(process.env.STEP_PID)) process.exit(8);
+  console.log(process.argv.slice(1).join(" "));
+  process.on("SIGTERM", () => { console.log("cleaned"); process.exit(130); });
+  setTimeout(() => { console.log("expired"); process.exit(1); }, 3000);
+  process.kill(process.ppid, process.env.SIGNAL);
+`;
 for (const [signal, code] of [
-  ["INT", 130],
-  ["TERM", 143],
+  ["SIGINT", 130],
+  ["SIGTERM", 143],
 ]) {
-  const step = spawnSync(
-    "bash",
-    [
-      "-ec",
-      `pnpm() { echo "$*"; bash -c 'kill -s "$SIGNAL" "$PPID"'; :; }\n` + runSelection,
-    ],
-    { encoding: "utf8", env: { FEATURE: testUnion, SIGNAL: signal } }
-  );
-  assert.equal(step.status, code, step.stderr);
-  assert.equal(step.stdout.trim(), suites[0]);
+  for (const feature of ["all", testUnion]) {
+    const step = spawnSync(
+      "bash",
+      [
+        "-ec",
+        'export STEP_PID=$$; node() { exec "$NODE" -e "$PROBE" "$@"; }\n' +
+          runSelection,
+      ],
+      {
+        encoding: "utf8",
+        timeout: 6000,
+        env: {
+          FEATURE: feature,
+          SIGNAL: signal,
+          NODE: process.execPath,
+          PROBE: blockingHarness,
+        },
+      }
+    );
+    assert.equal(step.status, code, step.stderr);
+    assert.deepEqual(step.stdout.trim().split("\n"), [
+      feature === "all" ? businessCommand : suites[0],
+      "cleaned",
+    ]);
+  }
 }
 for (const bad of ["", " ", "none", "unknown\nall", "all *"])
   assert.notEqual(runSuites(bad).status, 0);
