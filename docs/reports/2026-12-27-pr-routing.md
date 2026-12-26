@@ -16,6 +16,15 @@
 - [评审清单 #819][review]
   指出本机 Git 忽略子模块的配置可能漏列路径，以及评审列表尾的分隔符必须终止读取。当前基线没有子模块，实际帮助段以详情块开始。作为共用路径处理的一部分补上两项边界验证。
 
+## 评审后的中断复验
+
+[首轮评审](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/821#discussion_r5062862525)指出首项退出 128 时后续套件未启动。用工作流真实命令复现。再对照
+[GitHub 取消步骤][cancel]，让子进程仅向本次模拟步骤的 Bash 发送中断信号，子进程自身正常结束。原命令收到 SIGINT 后仍执行下一项并返回 0。
+
+失败要保留退出状态并继续其他独立测试。运行器中断或进程被终止时停止。步骤本身收到 SIGINT 或 SIGTERM 也应停止，保留非零状态。
+
+用实际步骤逐一模拟首项退出码 1 到 255，验证每次均返回非零且保留对应状态。130、137、143 不启动下一项，其他失败继续执行并保留失败。单独发送 SIGINT 或 SIGTERM 给步骤时，分别返回 130、143，第二项未启动。复验仅在临时进程进行。
+
 ## 隔离验证
 
 - 对照 `9612379d`、`9c73c038` 和 `4a14da8e`
@@ -31,6 +40,11 @@
 - Git 临时仓库覆盖忽略子模块、删除、跨目录移动、超过 1
   MiB 的文件清单、无效文件名、空差异和缺起点。实际评审报告与本地清单只提供补查线索。
 
+本地 `check:pr:auto`
+首次复验在本文的链接行触发 MD013。使用引用链接后重跑，保留原有行长校验。
+
+[cancel]:
+  https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-cancellation
 [first]:
   https://github.com/qintopia-agent-studio/qintopia-agent-os/actions/runs/51990151121
 [second]:

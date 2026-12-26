@@ -310,9 +310,32 @@ for (const [input, expected] of [
     assert.deepEqual(failed.stdout.trim().split("\n"), expected);
   }
 }
-const cancelled = runSuites(testUnion, suites[0], "130");
-assert.equal(cancelled.status, 130);
-assert.equal(cancelled.stdout.trim(), suites[0]);
+for (const code of [1, 128, 139, 255]) {
+  const failed = runSuites(testUnion, suites[0], String(code));
+  assert.equal(failed.status, code);
+  assert.deepEqual(failed.stdout.trim().split("\n"), suites);
+}
+for (const code of [130, 137, 143]) {
+  const cancelled = runSuites(testUnion, suites[0], String(code));
+  assert.equal(cancelled.status, code);
+  assert.equal(cancelled.stdout.trim(), suites[0]);
+}
+// The runner may signal the step shell while its child still exits normally.
+for (const [signal, code] of [
+  ["INT", 130],
+  ["TERM", 143],
+]) {
+  const step = spawnSync(
+    "bash",
+    [
+      "-ec",
+      `pnpm() { echo "$*"; bash -c 'kill -s "$SIGNAL" "$PPID"'; :; }\n` + runSelection,
+    ],
+    { encoding: "utf8", env: { FEATURE: testUnion, SIGNAL: signal } }
+  );
+  assert.equal(step.status, code, step.stderr);
+  assert.equal(step.stdout.trim(), suites[0]);
+}
 for (const bad of ["", " ", "none", "unknown\nall", "all *"])
   assert.notEqual(runSuites(bad).status, 0);
 const light = ci.jobs["check-light"].steps.find((s) => s.name === "Light check").run;

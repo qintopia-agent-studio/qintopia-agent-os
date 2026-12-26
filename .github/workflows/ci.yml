@@ -785,6 +785,8 @@ jobs:
           FEATURE: ${{ needs.changes.outputs.business }}
         run: |
           set -euo pipefail
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
           if [[ "$FEATURE" == all ]]; then
             pnpm test:business
             exit 0
@@ -792,11 +794,12 @@ jobs:
           [[ "$FEATURE" =~ ^[a-z0-9-]+(\ [a-z0-9-]+)*$ ]] || exit 2
           read -ra features <<< "$FEATURE"
           status=0
-          for feature in "${features[@]}"; do
-            case "$feature" in none|all|-*) exit 2 ;; esac
-            pnpm test:business -- --feature "$feature" || {
+          for suite in "${features[@]}"; do
+            case "$suite" in none|all|-*) exit 2 ;; esac
+            pnpm test:business -- --feature "$suite" || {
               code=$?
-              if (( code >= 128 )); then exit "$code"; fi
+              # The harness reports 130 on interruption. Also stop for SIGKILL and SIGTERM.
+              case "$code" in 130|137|143) exit "$code" ;; esac
               if (( code > status )); then status=$code; fi
             }
           done

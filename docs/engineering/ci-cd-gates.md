@@ -79,8 +79,9 @@ checks. Markdown samples in test and fixture directories need their owning tests
 Reviewed instructions in those directories keep documentation checks. Reviewed Python
 workflows retain native tests, workflow checks and QiWe tests. Test-only changes in
 multiple registered packages run the union of those suites. Mixed implementation changes
-keep the broader fallback. Unknown code and shared contracts get full validation.
-Business and recovery jobs remain separately visible.
+keep the broader fallback. Unknown code and shared contracts get full validation. An
+ordinary suite failure preserves the failure status and lets independent suites run.
+Cancellation stops the step. Business and recovery jobs remain separately visible.
 
 Heavy checks are risk-tiered separately. Sidecar, Postgres, deploy sidecar script, or CI
 workflow changes run `rust-quality-baseline` with Rust 1.96 and the
