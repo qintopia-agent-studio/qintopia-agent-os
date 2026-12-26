@@ -158,14 +158,21 @@ fn plan_fields(plan: &Plan) -> Result<Vec<String>> {
         "紧凑"
     };
     let preference = if settings.preference.is_empty() {
-        "无特别偏好"
+        "无特别偏好".to_owned()
     } else {
-        &settings.preference
+        serde_json::to_string(&settings.preference)?
     };
+    // Quote and escape individual literals. A delimiter or a literal "无"
+    // in the owner's input must remain distinguishable from the list format.
     let excluded = if settings.exclude.is_empty() {
         "无".to_owned()
     } else {
-        settings.exclude.join("、")
+        settings
+            .exclude
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .join("、")
     };
     Ok(vec![
         format!("{}，{days} {}（{at}）", template.title, schedule.time),
@@ -177,7 +184,8 @@ fn plan_fields(plan: &Plan) -> Result<Vec<String>> {
             "最近 {} 小时{monday}，发送窗口 {} 分钟，{skip}",
             settings.lookback_hours, settings.window_minutes
         ),
-        format!("选题偏好「{preference}」，排除「{excluded}」"),
+        format!("选题偏好{preference}"),
+        format!("排除词（任一命中）{excluded}"),
         format!(
             "{}，每条最多 {} 句摘要，重点 {} 条，{sources}，{layout}",
             template.style, template.sentences, template.highlights

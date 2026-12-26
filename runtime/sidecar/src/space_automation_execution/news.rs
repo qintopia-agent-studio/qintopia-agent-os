@@ -13,6 +13,13 @@ struct Slot {
     day: NaiveDate,
     zone: Tz,
     due: DateTime<Utc>,
+    authority_until: Option<DateTime<Utc>>,
+}
+
+enum Phase {
+    Fetch,
+    Reserve,
+    Handoff(Uuid),
 }
 
 fn check_window(input: &Input, due: DateTime<Utc>, now: DateTime<Utc>) -> Result<()> {
@@ -27,14 +34,14 @@ async fn gate(
     tx: &mut Transaction<'_, Postgres>,
     claim: &ExecutionClaim,
     input: &Input,
-    send: bool,
+    phase: Phase,
 ) -> Result<Slot> {
     let due: DateTime<Utc> =
         serde_json::from_value(claim.payload["trigger"]["scheduled_for_utc"].clone())?;
     let idempotency =
         crate::automation_dispatcher::schedule_idempotency_key(claim.automation_id, due);
     // Respect the same tenant-before-definition lock order as a private
-    // confirmation. Neither gate holds any of these locks over network I/O.
+    // confirmation. No transaction stays open over external network I/O.
     sqlx::query(
         "SELECT t.tenant_key FROM qintopia_agent_os.collaboration_tenants t
         JOIN qintopia_messages.conversations c ON c.tenant_id=t.tenant_key
@@ -78,7 +85,7 @@ async fn gate(
               WHERE other.tenant_key=g.tenant_key AND other.conversation_id=c.id AND other.revoked_at IS NULL AND other.id<>g.id)
            AND NOT EXISTS (SELECT 1 FROM qintopia_agent_os.collaboration_ledger l WHERE l.tenant_key=c.tenant_id
               AND ((l.kind='group' AND l.object_ref=c.id::text) OR (l.kind='agent' AND l.object_ref='erhua'))
-              AND l.status<>'active') FOR SHARE OF a,b,c,g,s,p,cap,exec,cfg,d")
+              AND l.status<>'active') FOR SHARE OF a,b,c,g,s,p,cap,exec,cfg,d FOR UPDATE OF w")
         .bind(claim.automation_id).bind(claim.space_id).bind(&claim.automation_key)
         .bind(input.binding).bind(input.binding_version).bind(claim.work_item_id).bind(idempotency)
         .bind(claim.policy_id).bind(&claim.payload).bind(&claim.business_definition)
@@ -86,7 +93,7 @@ async fn gate(
     let tenant: String = row.get("tenant_id");
     let trigger: Value = row.get("trigger_config");
     let decision: Value = row.get("decision");
-    crate::person_collaboration::authorize_news_execution(
+    let authority_until = crate::person_collaboration::authorize_news_execution(
         tx,
         &tenant,
         claim.space_id,
@@ -113,18 +120,35 @@ async fn gate(
     let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&mut **tx)
         .await?;
+    ensure!(
+        authority_until.is_none_or(|end| now < end),
+        "news_authorization_revoked"
+    );
     #[cfg(all(test, feature = "postgres-integration-tests"))]
     let now = EDITION_TIME.try_with(|at| *at).unwrap_or(now);
     ensure!(trigger["skip_date"] != json!(day), "news_skipped_date");
     check_window(input, due, now)?;
-    let reserved:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM qintopia_agent_os.daily_news_editions WHERE space_id=$1 AND plan_key=$2 AND business_date=$3)")
-        .bind(claim.space_id).bind(&claim.automation_key).bind(day).fetch_one(&mut **tx).await?;
-    ensure!(!reserved, "news_already_reserved");
+    let reserved: Option<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+        "SELECT id,work_item_id,attempt_id FROM qintopia_agent_os.daily_news_editions
+          WHERE space_id=$1 AND plan_key=$2 AND business_date=$3 FOR SHARE",
+    )
+    .bind(claim.space_id)
+    .bind(&claim.automation_key)
+    .bind(day)
+    .fetch_optional(&mut **tx)
+    .await?;
+    match phase {
+        Phase::Handoff(id) => ensure!(
+            reserved == Some((id, claim.work_item_id, required_attempt_id(claim)?)),
+            "news_authorization_revoked"
+        ),
+        _ => ensure!(reserved.is_none(), "news_already_reserved"),
+    }
     ensure!(daily_news::ready(&input.settings), "news_not_ready");
     authorize_live_claim_in_tx(
         tx,
         claim,
-        if send {
+        if matches!(phase, Phase::Handoff(_)) {
             LiveAuthorizationGate::QiweSend
         } else {
             LiveAuthorizationGate::NewsFetch
@@ -138,6 +162,7 @@ async fn gate(
         day,
         zone,
         due,
+        authority_until,
     })
 }
 
@@ -158,7 +183,7 @@ async fn history(
 
 async fn prepare(pool: &PgPool, claim: &ExecutionClaim, input: &Input) -> Result<Edition> {
     let mut tx = pool.begin().await?;
-    let slot = gate(&mut tx, claim, input, false).await?;
+    let slot = gate(&mut tx, claim, input, Phase::Fetch).await?;
     let prior = history(&mut tx, claim).await?;
     append_event_in_tx(&mut tx,claim.work_item_id,"news_fetch_started","Authorized single-source news read",
         json!({"attempt_id":required_attempt_id(claim)?,"scheduled_for":slot.due,"provider":input.settings.provider})).await?;
@@ -166,7 +191,7 @@ async fn prepare(pool: &PgPool, claim: &ExecutionClaim, input: &Input) -> Result
     let edition =
         daily_news::produce(input.settings.clone(), slot.now, slot.day, prior, None).await?;
     let mut tx = pool.begin().await?;
-    let current = gate(&mut tx, claim, input, true).await?;
+    let current = gate(&mut tx, claim, input, Phase::Reserve).await?;
     ensure!(
         current.day == slot.day && current.zone == slot.zone && current.tenant == slot.tenant,
         "news_authorization_revoked"
@@ -203,27 +228,71 @@ async fn prepare(pool: &PgPool, claim: &ExecutionClaim, input: &Input) -> Result
     .fetch_optional(&mut *tx)
     .await?
     .context("news_already_reserved")?;
-    append_event_in_tx(&mut tx,claim.work_item_id,"space_automation_send_committed","News edition reserved before send",
-        json!({"edition":id,"artifact":artifact,"attempt_id":attempt,"target_derived_from_space":true,
-            "external_send_executed":null,"external_send_outcome":"sending","automatic_retry_allowed":false})).await?;
+    append_event_in_tx(
+        &mut tx,
+        claim.work_item_id,
+        "news_edition_reserved",
+        "News edition reserved before handoff",
+        json!({"edition":id,"artifact":artifact,"attempt_id":attempt,"external_send_executed":false,
+            "automatic_retry_allowed":false}),
+    )
+    .await?;
     tx.commit().await?;
 
-    // A successful reservation fences replays, even if the commit itself
-    // consumed the remaining window. No other I/O before transport handoff.
-    let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
-        .fetch_one(pool)
-        .await
-        .context("news_clock_unavailable")?;
+    #[cfg(all(test, feature = "postgres-integration-tests"))]
+    if let Ok(barrier) = AFTER_RESERVE.try_with(Clone::clone) {
+        barrier.wait().await;
+        barrier.wait().await;
+    }
+
+    // Reservation prevents replay. Only this second commit hands the attempt
+    // to the sender. It serializes with revocation under the same tenant lock.
+    let mut tx = pool.begin().await?;
+    let live = gate(&mut tx, claim, input, Phase::Handoff(id)).await?;
+    ensure!(
+        live.day == slot.day && live.zone == slot.zone && live.tenant == slot.tenant,
+        "news_authorization_revoked"
+    );
+    append_event_in_tx(&mut tx,claim.work_item_id,"space_automation_send_committed","News handoff authorized before send",
+        json!({"edition":id,"artifact":artifact,"attempt_id":attempt,"target_derived_from_space":true,
+            "external_send_executed":null,"external_send_outcome":"sending","automatic_retry_allowed":false})).await?;
+
+    // now() is fixed at transaction start and may predate a wait for locks.
+    // Bound the final DB round trip and commit conservatively using elapsed time.
+    let started = std::time::Instant::now();
+    let (db_now, lease): (DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
+        "SELECT clock_timestamp(),claim_expires_at FROM qintopia_agent_os.work_items WHERE id=$1",
+    )
+    .bind(claim.work_item_id)
+    .fetch_one(&mut *tx)
+    .await
+    .context("news_clock_unavailable")?;
     #[cfg(all(test, feature = "postgres-integration-tests"))]
     let now = HANDOFF_TIME
         .try_with(|at| *at)
         .or_else(|_| EDITION_TIME.try_with(|at| *at))
-        .unwrap_or(now);
-    check_window(input, slot.due, now)?;
-    ensure!(
-        edition.oldest >= daily_news::cutoff(&input.settings, now, slot.day),
-        "news_expired_content"
-    );
+        .unwrap_or(db_now);
+    #[cfg(not(all(test, feature = "postgres-integration-tests")))]
+    let now = db_now;
+    let check = || -> Result<()> {
+        let elapsed = chrono::Duration::from_std(started.elapsed())?;
+        ensure!(
+            db_now + elapsed < lease
+                && live
+                    .authority_until
+                    .is_none_or(|end| db_now + elapsed < end),
+            "news_authorization_revoked"
+        );
+        check_window(input, slot.due, now + elapsed)?;
+        ensure!(
+            edition.oldest >= daily_news::cutoff(&input.settings, now + elapsed, slot.day),
+            "news_expired_content"
+        );
+        Ok(())
+    };
+    check()?;
+    tx.commit().await?;
+    check()?;
     Ok(edition)
 }
 
@@ -235,6 +304,7 @@ tokio::task_local! {
     // Simulate local news slots only. Leases, grants and approvals use DB time.
     pub(crate) static EDITION_TIME:DateTime<Utc>;
     pub(crate) static HANDOFF_TIME:DateTime<Utc>;
+    pub(crate) static AFTER_RESERVE:std::sync::Arc<tokio::sync::Barrier>;
 }
 
 #[cfg(all(test, feature = "postgres-integration-tests"))]

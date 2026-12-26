@@ -424,6 +424,29 @@ impl News {
                 .await?["plans"],
             json!([ai])
         );
+        let exclusions = |terms: Value| {
+            json!({"action":"news","operation":"update","group":"AI 群",
+             "plan":ai["key"],"patch":{"settings":{"exclude":terms}}})
+        };
+        let phrase = self.save(exclusions(json!(["科技、生活"]))).await?;
+        assert_eq!(phrase["settings"]["exclude"], json!(["科技、生活"]));
+        let split = self
+            .presented(OWNER, exclusions(json!(["科技", "生活"])))
+            .await?;
+        let difference = split["reply"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .find(|line| line.contains("排除") && line.contains('→'))
+            .context("missing exclusion change")?;
+        let (old, new) = difference.split_once('→').unwrap();
+        assert!(old.contains(r#""科技、生活""#));
+        assert!(new.contains(r#""科技"、"生活""#));
+        let saved = self.reply(OWNER, "确认修改").await?;
+        assert_eq!(
+            saved["plan"]["settings"]["exclude"],
+            json!(["科技", "生活"])
+        );
         sqlx::query("UPDATE qintopia_messages.conversations SET display_name='在地群' WHERE id=$1")
             .bind(self.ai)
             .execute(&s.store.pool)

@@ -257,7 +257,7 @@ pub(super) async fn readback_publication(
 }
 
 // Use the original confirmed configuration, never a role supplied by the
-// scheduler. Re-run the same grant, membership and scope checks at both gates.
+// scheduler. Recheck grants, membership and scope at fetch, reservation and handoff.
 #[cfg(any(
     feature = "qiwe-staging-adapter",
     feature = "qiwe-production-adapter",
@@ -271,7 +271,7 @@ pub(crate) async fn authorize_news_execution(
     decision: &Value,
     policy_id: Uuid,
     configured_by: Uuid,
-) -> Result<()> {
+) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
     let member: Uuid = serde_json::from_value(decision["member"].clone())?;
     let access = Access::for_news_execution(tx, tenant, member).await?;
     let group = access
@@ -293,7 +293,29 @@ pub(crate) async fn authorize_news_execution(
         state.allowed && state.basis["policy"] == json!(policy_id),
         "news_publish_not_authorized"
     );
-    Ok(())
+
+    // Locks serialize changes, but cannot prevent a timed permission from
+    // expiring during the final transaction. Return the earliest valid end.
+    let grant_end = group
+        .grants
+        .iter()
+        .find(|grant| Some(grant.id) == manager.delegation)
+        .and_then(|grant| grant.expires);
+    let membership: Option<Uuid> = serde_json::from_value(current["membership"].clone())?;
+    Ok(sqlx::query_scalar(
+        "SELECT LEAST(a.valid_until,m.ended_at,$4::timestamptz)
+         FROM qintopia_agent_os.agent_management_requests r
+         JOIN qintopia_agent_os.collaboration_appointments a
+           ON a.tenant_key=r.tenant_key AND a.id=r.owner_appointment AND a.status='active'
+         LEFT JOIN qintopia_identity.person_memberships m ON m.id=$3
+         WHERE r.tenant_key=$1 AND r.id=$2 AND ($3 IS NULL OR m.id IS NOT NULL) FOR SHARE OF a",
+    )
+    .bind(tenant)
+    .bind(manager.issuer)
+    .bind(membership)
+    .bind(grant_end)
+    .fetch_one(&mut **tx)
+    .await?)
 }
 
 #[derive(Deserialize)]

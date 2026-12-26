@@ -44,6 +44,33 @@ fn key(kind: &str, s: &str) -> String {
     format!("{kind}:{:x}", Sha256::digest(s.as_bytes()))
 }
 
+// Ignore decoration when comparing headlines, but do not collapse distinct
+// quantities, including corrections written with full-width punctuation.
+fn title_key(title: &str) -> Option<String> {
+    let lower = title.to_lowercase();
+    let mut chars = lower.chars().filter(|c| !c.is_whitespace()).peekable();
+    let mut value = String::new();
+    while let Some(c) = chars.next() {
+        if c.is_alphanumeric() {
+            value.push(c);
+            continue;
+        }
+        let number = chars.peek().is_some_and(|ch| ch.is_numeric());
+        let previous = value.ends_with(char::is_numeric);
+        match c {
+            '+' | '＋' if number => value.push('+'),
+            '-' | '－' | '−' if number => value.push('-'),
+            '.' | '．' if number => value.push('.'),
+            '/' | '／' if previous && number => value.push('/'),
+            ':' | '：' if previous && number => value.push(':'),
+            '%' | '％' if previous => value.push('%'),
+            '‰' if previous => value.push(c),
+            _ => {}
+        }
+    }
+    value.chars().any(char::is_alphanumeric).then_some(value)
+}
+
 fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> Option<Candidate> {
     let mut a: Article = serde_json::from_value(raw.clone()).ok()?;
     a.summary = a.summary.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -94,14 +121,7 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
         return None;
     }
     let title = a.title.trim().to_owned();
-    let norm: String = title
-        .to_lowercase()
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect();
-    if norm.is_empty() {
-        return None;
-    }
+    let norm = title_key(&title)?;
     // Ignore tracking parameters for article identity, keep the source link in the edition.
     let parameters: Vec<_> = url
         .query_pairs()

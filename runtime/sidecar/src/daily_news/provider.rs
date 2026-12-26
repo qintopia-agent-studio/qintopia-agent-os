@@ -55,6 +55,34 @@ fn form_body(key: &str, s: &Settings, page: u8) -> Zeroizing<String> {
     Zeroizing::new(form.finish())
 }
 
+// The budget includes time spent waiting for a blocking worker. A dropped
+// caller closes the result channel. Check it again before every HTTP request,
+// including a potential second supplier page. Never retry in-flight requests.
+async fn within<T: Send + 'static>(
+    budget: Timeout,
+    failure: &'static str,
+    run: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    use tokio::time::{timeout_at, Instant};
+    let deadline = Instant::now() + budget;
+    let (reply, response) = tokio::sync::oneshot::channel();
+    let task = tokio::task::spawn_blocking(move || {
+        let check = || -> Result<()> {
+            ensure!(!reply.is_closed() && Instant::now() < deadline, failure);
+            Ok(())
+        };
+        let result = check().and_then(|()| run(&check));
+        let _ = reply.send(result);
+    });
+    match timeout_at(deadline, response).await {
+        Ok(Ok(result)) if Instant::now() < deadline => result,
+        _ => {
+            task.abort();
+            anyhow::bail!(failure)
+        }
+    }
+}
+
 struct Client {
     transport: fn(Timeout) -> HttpClient,
     source: Url,
@@ -102,12 +130,18 @@ impl Client {
         })
     }
 
-    fn fetch(&self, s: &Settings, preview: bool) -> Result<Vec<Value>> {
+    fn fetch(
+        &self,
+        s: &Settings,
+        preview: bool,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Vec<Value>> {
         let mut result = vec![];
         let client = (self.transport)(Timeout::from_secs(if preview { 2 } else { 5 }));
         let pages = if s.category == "ai" && !preview { 2 } else { 1 };
         for page in 1..=pages {
             let body = form_body(&self.key, s, page);
+            check()?;
             let response = client
                 .request(
                     "POST",
@@ -130,13 +164,21 @@ impl Client {
         Ok(result)
     }
 
-    fn edit(&self, s: &Settings, items: &[editor::Candidate], preview: bool) -> Result<Value> {
+    fn edit(
+        &self,
+        s: &Settings,
+        items: &[editor::Candidate],
+        preview: bool,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Value> {
         let client = (self.transport)(Timeout::from_secs(if preview { 5 } else { 30 }));
         let data = json!({"category":s.category,"preference":s.preference,"exclude":s.exclude,
             "limit":s.limit,"template":s.template,"candidates":items});
         let body = json!({"model":self.model,"messages":[{"role":"system","content":editor::RULES},
             {"role":"user","content":data.to_string()}],"response_format":{"type":"json_object"}});
         let auth = Zeroizing::new(format!("Bearer {}", self.model_key.as_str()));
+        let body = serde_json::to_vec(&body)?;
+        check()?;
         let response = client
             .request(
                 "POST",
@@ -145,7 +187,7 @@ impl Client {
                     ("Content-Type", "application/json".into()),
                     ("Authorization", auth.to_string()),
                 ],
-                &serde_json::to_vec(&body)?,
+                &body,
                 64 * 1024,
             )
             .map_err(|_| anyhow::anyhow!("news_editor_failed"))?;
@@ -255,63 +297,168 @@ async fn produce_with(
 ) -> Result<Edition> {
     let preview = preview_chars.is_some();
     let read = s.clone();
-    let (client, raw) = tokio::time::timeout(
+    let (client, raw) = within(
         Timeout::from_secs(if preview { 2 } else { 12 }),
-        tokio::task::spawn_blocking(move || client.fetch(&read, preview).map(|r| (client, r))),
+        "news_source_failed",
+        move |check| client.fetch(&read, preview, check).map(|r| (client, r)),
     )
-    .await
-    .context("news_source_failed")?
-    .context("news_source_failed")??;
+    .await?;
     let candidates = editor::select(&raw, &s, now, day, &history)?;
-    tokio::time::timeout(
+    within(
         Timeout::from_secs(if preview { 5 } else { 35 }),
-        tokio::task::spawn_blocking(move || {
-            let selection = client.edit(&s, &candidates, preview)?;
+        "news_editor_failed",
+        move |check| {
+            let selection = client.edit(&s, &candidates, preview, check)?;
             editor::render(preview_chars, &s, day, &candidates, selection)
-        }),
+        },
     )
     .await
-    .context("news_editor_failed")?
-    .context("news_editor_failed")?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn source_and_editor_round_trip_over_loopback() -> Result<()> {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let client = Client {
+    fn loopback(addr: std::net::SocketAddr) -> Result<Client> {
+        Ok(Client {
             source: Url::parse(&format!("http://{addr}/news"))?,
             endpoint: Url::parse(&format!("http://{addr}/chat/completions"))?,
             transport: HttpClient::test_only_with_timeout,
             key: Zeroizing::new("sim-supplier".into()),
             model_key: Zeroizing::new("sim-editor".into()),
             model: "fixture".into(),
-        };
+        })
+    }
+
+    #[test]
+    fn queued_request_cannot_start_after_timeout() -> Result<()> {
+        use std::sync::mpsc;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let client = loopback(listener.local_addr()?)?;
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, hold) = mpsc::channel();
+        runtime.block_on(async {
+            let busy = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                hold.recv_timeout(Timeout::from_secs(12))
+            });
+            ready.await?;
+            let result = produce_with(
+                client,
+                Settings::default(),
+                "2026-12-26T00:00:00Z".parse()?,
+                "2026-12-26".parse()?,
+                HashSet::new(),
+                Some(3500),
+            )
+            .await;
+            assert!(matches!(result,Err(err) if err.to_string()=="news_source_failed"));
+            let editor = loopback(listener.local_addr()?)?;
+            let result = within(
+                Timeout::from_millis(25),
+                "news_editor_failed",
+                move |check| editor.edit(&Settings::default(), &[], true, check),
+            )
+            .await;
+            assert!(matches!(result,Err(err) if err.to_string()=="news_editor_failed"));
+            release.send(())?;
+            busy.await??;
+            // A sentinel queued last drains the single worker, also on a busy runner.
+            tokio::task::spawn_blocking(|| ()).await?;
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            Ok(())
+        })
+    }
+
+    async fn request(
+        stream: &mut tokio::io::BufReader<tokio::net::TcpStream>,
+    ) -> Result<(String, String)> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            ensure!(
+                head.len() < 4096 && stream.read_line(&mut head).await? > 0,
+                "missing HTTP headers"
+            );
+        }
+        let length: usize = head
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Length: "))
+            .context("missing length")?
+            .parse()?;
+        ensure!(length < 16384, "unexpected request size");
+        let mut body = vec![0u8; length];
+        stream.read_exact(&mut body).await?;
+        let data = String::from_utf8(body)?;
+        Ok((head, data))
+    }
+
+    #[tokio::test]
+    async fn cancelling_in_flight_stops_pagination() -> Result<()> {
+        use tokio::io::{AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let client = loopback(listener.local_addr()?)?;
+        let ai = Settings::default().changed(&json!({"category":"ai"}))?;
+        let (done, completed) = tokio::sync::oneshot::channel();
+        let caller = tokio::spawn(within(
+            Timeout::from_secs(12),
+            "news_source_failed",
+            move |check| {
+                let checks = std::cell::Cell::new(0);
+                let result = client.fetch(&ai, false, &|| {
+                    checks.set(checks.get() + 1);
+                    check()
+                });
+                let _ = done.send((checks.get(), result));
+                Ok(())
+            },
+        ));
+        let (stream, _) = tokio::time::timeout(Timeout::from_secs(4), listener.accept()).await??;
+        let mut stream = BufReader::new(stream);
+        let (_, data) = request(&mut stream).await?;
+        assert!(data.contains("&page=1&"));
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        // Complete page one only after the calling task has gone away.
+        let page = json!({"error_code":0,"result":{"list":vec![json!({});20]}}).to_string();
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+            page.len()
+        );
+        stream.get_mut().write_all(reply.as_bytes()).await?;
+        drop(stream); // The HTTP client reads a Connection: close response to EOF.
+        let (checks, result) = tokio::time::timeout(Timeout::from_secs(4), completed).await??;
+        assert_eq!(
+            checks, 2,
+            "first page must parse and reach the second request gate"
+        );
+        assert_eq!(result.unwrap_err().to_string(), "news_source_failed");
+        assert_eq!(
+            listener.into_std()?.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn source_and_editor_round_trip_over_loopback() -> Result<()> {
+        use tokio::io::{AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let client = loopback(addr)?;
         let server = async {
             for stage in ["source", "editor"] {
                 let (stream, _) = listener.accept().await?;
                 let mut stream = BufReader::new(stream);
-                let mut head = String::new();
-                while !head.ends_with("\r\n\r\n") {
-                    ensure!(
-                        head.len() < 4096 && stream.read_line(&mut head).await? > 0,
-                        "missing HTTP headers"
-                    );
-                }
-                let length: usize = head
-                    .lines()
-                    .find_map(|l| l.strip_prefix("Content-Length: "))
-                    .context("missing length")?
-                    .parse()?;
-                ensure!(length < 16384, "unexpected request size");
-                let mut body = vec![0u8; length];
-                stream.read_exact(&mut body).await?;
-                let data = String::from_utf8(body)?;
+                let (head, data) = request(&mut stream).await?;
                 let response=if stage=="source"{
                     assert!(head.starts_with("POST /news HTTP/1.1"));
                     assert!(!head.contains("Authorization") && !head.contains("sim-editor"));

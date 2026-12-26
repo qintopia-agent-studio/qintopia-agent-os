@@ -224,6 +224,29 @@ fn syndicated_articles_match_across_titles_and_editions_without_merging_correcti
         matches!(editor::select(&[reprint], &s, now(), day(), &history), Err(e) if e.to_string()=="news_edition_duplicate")
     );
     assert!(editor::select(&[corrected], &s, now(), day(), &history).is_ok());
+
+    let numeric = |index, value: &str| {
+        let mut row = article(index);
+        row["title"] = json!(format!("模拟本月变化 {value}"));
+        row["summary"] = json!(format!("本次修订为 {value}。"));
+        row
+    };
+    let revisions = [
+        numeric(1, "+5%"),
+        numeric(2, "-5%"),
+        numeric(3, "＋5％"),
+        numeric(4, "−5%"),
+        numeric(5, "1.5%"),
+        numeric(6, "15%"),
+    ];
+    let same = editor::select(&revisions, &s, now(), day(), &HashSet::new())?;
+    assert_eq!(same.len(), 4);
+    let first = editor::render(None, &s, day(), &same, json!({"items":[pick(1),pick(5)]}))?;
+    let history = first.keys.into_iter().collect();
+    let next = editor::select(&revisions[1..], &s, now(), day(), &history)?;
+    assert_eq!(next.len(), 2);
+    let next = editor::render(None, &s, day(), &next, json!({"items":[pick(2),pick(6)]}))?;
+    assert!(next.text.contains("-5%") && next.text.contains("15%"));
     Ok(())
 }
 

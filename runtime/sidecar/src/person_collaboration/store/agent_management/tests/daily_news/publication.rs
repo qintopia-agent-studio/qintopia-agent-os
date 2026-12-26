@@ -568,6 +568,67 @@ impl News {
         Ok(())
     }
 
+    async fn check_handoff(&self) -> Result<()> {
+        use crate::space_automation_execution::news::AFTER_RESERVE;
+        let pool = &self.s.store.pool;
+        for (minutes, action) in [(3, "revoke"), (4, "pause"), (5, "expire")] {
+            let (plan, work) = self.prepare_due(minutes).await?;
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let execution = AFTER_RESERVE.scope(
+                barrier.clone(),
+                run_fixture(pool, work, |_, _| panic!("unauthorized handoff")),
+            );
+            let change = async {
+                barrier.wait().await;
+                // Read from a different connection before changing authority.
+                let reserved:bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM qintopia_agent_os.daily_news_editions WHERE work_item_id=$1)")
+                    .bind(work).fetch_one(pool).await?;
+                assert!(reserved);
+                match action {
+                    "revoke" => {
+                        assert_eq!(
+                            self.publish("在地群", false).await?["publication_allowed"],
+                            false
+                        );
+                    }
+                    "pause" => {
+                        let saved = self.save(json!({"action":"news","group":"在地群","operation":"pause","plan":plan["key"]})).await?;
+                        assert_eq!(saved["paused"], true);
+                    }
+                    _ => {
+                        let changed = sqlx::query("UPDATE qintopia_agent_os.work_items
+                        SET claim_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1 AND status='processing'")
+                        .bind(work).execute(pool).await?;
+                        assert_eq!(changed.rows_affected(), 1);
+                    }
+                }
+                barrier.wait().await;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (reason, ()) = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+                tokio::try_join!(execution, change)
+            })
+            .await??;
+            assert_eq!(reason, "news_authorization_revoked");
+            if action == "revoke" {
+                self.publish("在地群", true).await?;
+            }
+            let receipt = self
+                .evidence("在地群", &plan, self.time_before(minutes))
+                .await?;
+            assert_eq!(receipt["work_item"], json!(work));
+            assert!(receipt["edition"].is_string() && receipt["receipt_event"].is_string());
+            assert_eq!(receipt["platform"], "not_sent");
+            assert_eq!(receipt["reason"], "news_authorization_revoked");
+            assert_eq!(
+                run_fixture(pool, work, |_, _| panic!("replayed stopped handoff")).await?,
+                "no_claimable_space_automation_run"
+            );
+        }
+        Ok(())
+    }
+
     async fn revoke_in_flight(self: Arc<Self>) -> Result<()> {
         let pool = &self.s.store.pool;
         let (first, work) = self.prepare_due(2).await?;
@@ -606,6 +667,8 @@ impl News {
             run_fixture(pool, work, |_, _| panic!("replayed on approval")).await?,
             "no_claimable_space_automation_run"
         );
+        self.check_handoff().await?;
+        assert_eq!(self.count().await?, 3);
         // Revoke the actual appointment between selection and reservation.
         let (_, work) = self.prepare_due(6).await?;
         let edit = AFTER_EDIT.scope(
@@ -625,7 +688,7 @@ impl News {
         .await?;
         assert_eq!(changed?.rows_affected(), 1);
         assert_eq!(status?, "news_authorization_revoked");
-        assert_eq!(self.count().await?, 0);
+        assert_eq!(self.count().await?, 3);
         Ok(())
     }
 }
