@@ -206,6 +206,9 @@ class FeishuWelcomeStore:
             photos = attachment_cells(fields.get(self.photo_field))
             revision = self.intake.fingerprint({"consent": True, "material": {key: material[key] for key in CARD_FIELDS},
                                                 "photo_token": photos[0][0] if photos else None})
+        # Match the full archived input above, but never offer the registered
+        # name as a public greeting fallback.
+        material.pop("姓名", None)
         result = {"consent": consent, "material": material, "field_hash": observed["field_hash"],
                   "resource_sha256": self.resource_sha256, "card_material": revision}
         if formal and consent:

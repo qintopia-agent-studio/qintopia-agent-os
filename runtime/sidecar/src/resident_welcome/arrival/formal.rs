@@ -223,10 +223,9 @@ fn verified_name<'a>(req: &'a Request, current: &Value) -> Result<&'a str> {
         .display_name
         .as_deref()
         .ok_or_else(|| anyhow!("invalid_request"))?;
-    let expected = ["nickname", "name"]
-        .iter()
-        .filter_map(|key| fields[*key].as_str())
-        .find(|s| !s.trim().is_empty())
+    let expected = fields["nickname"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
         .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "));
     ensure!(
         name == "新伙伴"

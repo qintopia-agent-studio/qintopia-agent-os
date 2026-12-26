@@ -26,7 +26,7 @@ def safe_text(value, limit=180):
 
 def public_name(material):
     # Never fall back from an unsafe nickname to a private full name.
-    raw = material.get("花名") or material.get("姓名")
+    raw = material.get("花名")
     return safe_text(raw) if isinstance(raw, str) and len(raw) <= 180 else ""
 
 

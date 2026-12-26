@@ -78,6 +78,7 @@ class AdapterTests(unittest.TestCase):
             first = self.store.read("recTest")
             self.assertEqual(set(first["material"]), set(CARD_FIELDS))
             self.assertEqual(first["material"]["姓名"], "模拟住客")
+            self.assertEqual(self.store.arrival_material("recTest")["card_material"], first["revision"])
             self.assertNotIn("仅摘要", repr(first))
             self.assertEqual(first["photo_token"], "photoToken")
             self.raw["data"]["record"]["fields"]["照片"].append({"file_token": "secondPhoto", "size": 12})
@@ -104,6 +105,12 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(value["material"]["兴趣爱好是"], "")
             self.assertNotIn("private-note", repr(value))
             self.assertNotIn("private-phone", repr(value))
+            self.assertNotIn("模拟住客", repr(value))
+            self.assertNotIn("姓名", value["material"])
+            formal = self.store.arrival_material("recTest", formal=True)
+            self.assertEqual(formal["material"], value["material"])
+            self.assertEqual(formal["verification_fields"]["name"], "模拟住客")
+            self.assertEqual(formal["card_material"], value["card_material"])
             fields["模拟同意"] = "撤回"
             self.assertEqual(self.store.arrival_material("recTest")["material"], {})
 

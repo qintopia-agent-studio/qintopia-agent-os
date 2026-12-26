@@ -192,8 +192,8 @@ class ServiceTests(unittest.TestCase):
 
     def test_formal_waits_for_card_and_for_both_approvals(self):
         grant = lambda *args, **kwargs: "erhua"
-        self.provider.material.update({"花名": "微信123456789", "姓名": "模拟登记名"})
-        for has_card in (False, True):
+        for has_card, alias in ((False, ""), (True, "微信123456789"), (True, "")):
+            self.provider.material.update({"花名": alias, "姓名": "模拟登记名"})
             c = {**context(card=has_card), "phase": "formal"}
             calls = [("context", c)]
             if has_card:
@@ -247,7 +247,8 @@ class ServiceTests(unittest.TestCase):
         private = compose({"花名": "微信123456789", "姓名": "模拟登记名"}, "2026-12-03")
         self.assertIn("一位新伙伴", private)
         self.assertNotIn("模拟登记名", private)
-        self.assertIn("小林预计", compose({"花名": "", "姓名": "小林"}, "2026-12-03"))
+        for raw in ({"姓名": "模拟登记名"}, {"花名": "", "姓名": "模拟登记名"}):
+            self.assertEqual(compose(raw, "2026-12-03"), compose({}, "2026-12-03"))
         with self.assertRaises(ValueError):
             compose({}, "2026-02-31")
 

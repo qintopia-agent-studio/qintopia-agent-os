@@ -105,7 +105,40 @@ pub(super) async fn formal_receipts(f: &Fixture) -> Result<()> {
     Ok(())
 }
 
+async fn missing_public_alias() -> Result<()> {
+    let f = configured(false).await?;
+    setting(&f, 1, "direct", &["image", "text"], None, 0).await?;
+    event(
+        &f,
+        1,
+        "pms.stay.checked_in",
+        "live",
+        StayState::InHouse,
+        None,
+    )
+    .await?;
+    let mut fields = verification_fields("recArrival1");
+    fields["nickname"] = json!("");
+    let hash = digest(&serde_json::to_vec(&json!({"fields":fields,
+        "valid":true,"consent_active":true}))?);
+    sqlx::query("UPDATE qintopia_agent_os.welcome_applications a SET field_hash=$2 FROM qintopia_agent_os.welcome_cases c WHERE c.id=$1 AND a.id=c.application_id")
+        .bind(case(&f,1)).bind(hash).execute(&f.welcome.pool).await?;
+    card(&f, 1, false).await?;
+    let c = context(&f, 1).await?;
+    let mut args = json!({"operation":"prepare_formal","phase":"formal","basis_hash":c["basis_hash"],
+        "display_name":"模拟登记名","verification_fields":fields});
+    assert_eq!(
+        request(&f, 1, args.clone()).await.unwrap_err().to_string(),
+        "source_changed"
+    );
+    args["display_name"] = json!("新伙伴");
+    let good = request(&f, 1, args).await?;
+    assert_eq!(good["text"], "欢迎 新伙伴 来到社区，一起从容生活。");
+    Ok(())
+}
+
 pub(super) async fn approval_and_membership() -> Result<()> {
+    missing_public_alias().await?;
     let f = configured(false).await?;
     setting(&f, 0, "review", &["image", "text"], None, 0).await?;
     event(
