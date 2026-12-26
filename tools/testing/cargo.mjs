@@ -37,9 +37,8 @@ function buildKey({ executor, target, requires }) {
   return JSON.stringify([target.manifest, target.features ?? []]);
 }
 
-// Run the first exact selection alone, so a second cold build isn't waiting
-// on Cargo's lock. Cargo owns compilation, freshness, launch and the timeout
-// remains attached to each original command.
+// Keep the first selection on its own. Only adjacent matching tests
+// may use the second disposable database for advance preparation.
 export function batches(selected, configured) {
   const plan = [];
   const seen = new Set();
@@ -59,4 +58,24 @@ export function batches(selected, configured) {
     plan.push(batch);
   }
   return plan;
+}
+
+// Preparation may overlap a command on the other database. Never launch
+// simultaneous Cargo commands: even an exact test can trigger a rebuild.
+export async function runBatches(plan, prepare, execute) {
+  const steps = plan.flatMap((batch) =>
+    batch.map((item, lane) => ({ item, lane, paired: batch.length > 1 }))
+  );
+  let ready = false;
+  for (const [i, { item, lane, paired }] of steps.entries()) {
+    if (!ready) await prepare(item, lane);
+    const next = steps[i + 1];
+    ready = paired && next?.paired && next.lane !== lane;
+    const pending = [execute(item, lane, i + 1)];
+    if (ready) pending.push(prepare(next.item, next.lane));
+    // Wait for both before reporting a failure or tearing down resources.
+    const results = await Promise.allSettled(pending);
+    const failure = results.find((r) => r.status === "rejected");
+    if (failure) throw failure.reason;
+  }
 }

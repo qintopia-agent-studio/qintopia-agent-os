@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { batches, hasCargoConfig } from "./cargo.mjs";
+import { batches, hasCargoConfig, runBatches } from "./cargo.mjs";
 import {
   HarnessError,
   repoRoot,
@@ -141,14 +141,18 @@ async function business(selected) {
       if (count > 1) await prepareTemplate(database);
       worker.databaseUrl = database.databaseUrl;
     }
-    async function execute({ feature, scenario }, worker, number) {
+    async function prepare({ scenario }, lane) {
       if (wasInterrupted()) throw new HarnessError("Interrupted", 130);
+      if (!scenario.requires.includes("postgres")) return;
+      const worker = workers[lane];
+      if (worker.used) await resetDatabase(worker.database);
+      worker.used = true;
+    }
+    async function execute({ feature, scenario }, lane, number) {
+      const worker = workers[lane];
       console.log(
         `\n[${number}/${selected.length}] ${feature.name} · ${scenario.name}`
       );
-      const usesDatabase = scenario.requires.includes("postgres");
-      if (usesDatabase && worker.used) await resetDatabase(worker.database);
-      if (usesDatabase) worker.used = true;
       if (wasInterrupted()) throw new HarnessError("Interrupted", 130);
       const junitFile = path.join(
         worker.runDir,
@@ -211,20 +215,10 @@ async function business(selected) {
       console.log(
         `${status.toUpperCase()} ${scenario.name} (${counts.executed} executed, ${counts.skipped} skipped)`
       );
-      return record;
-    }
-    for (const batch of plan) {
-      const offset = summary.results.length;
-      const results = await Promise.allSettled(
-        batch.map((item, i) => execute(item, workers[i], offset + i + 1))
-      );
-      // Promise.allSettled preserves input order even when the second worker finishes first.
-      for (const result of results)
-        if (result.status === "fulfilled") summary.results.push(result.value);
-      const failure = results.find((r) => r.status === "rejected");
-      if (failure) throw failure.reason;
+      summary.results.push(record);
       writeSummary(context, summary);
     }
+    await runBatches(plan, prepare, execute);
   } catch (error) {
     exitCode = wasInterrupted() || error.code === 130 ? 130 : 2;
     summary.errors.push(error.message);
@@ -271,7 +265,7 @@ async function business(selected) {
       }
     }
     // Complete the inventory in catalog order, after database cleanup. An
-    // interrupted reset may have no result even when its batch peer does.
+    // interrupted reset can leave the following test without a result.
     const completed = new Map(
       summary.results.map((record) => [record.scenario_id, record])
     );

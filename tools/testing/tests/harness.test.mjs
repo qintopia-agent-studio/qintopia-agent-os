@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { batches, hasCargoConfig } from "../cargo.mjs";
+import { batches, hasCargoConfig, runBatches } from "../cargo.mjs";
 import test from "node:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -15,6 +15,7 @@ import {
   runDirectory,
   createAllureResult,
   commandForScenario,
+  prepareTemplate,
   resetDatabase,
 } from "../lib.mjs";
 
@@ -275,6 +276,87 @@ test("local and inherited Cargo settings retain Cargo's own launcher", () => {
     assert.ok(hasCargoConfig(sub, { ...env, CARGO_HOME: "other" }));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("pairing overlaps database preparation but never two rebuilds, even after a failing build", async () => {
+  for (const failFirst of [false, true]) {
+    const prepared = new Set();
+    const launches = [];
+    const overlap = [];
+    let active;
+    await runBatches(
+      [["a"], ["b", "c"], ["d", "e"], ["f"]],
+      async (id, lane) => {
+        if (active) {
+          assert.notEqual(active.lane, lane);
+          overlap.push([active.id, id]);
+        }
+        prepared.add(id);
+      },
+      async (id, lane) => {
+        assert.equal(active, undefined);
+        assert.ok(prepared.delete(id));
+        active = { id, lane };
+        await new Promise((resolve) => setImmediate(resolve));
+        // Normal compilation failures produce a result, not a runner error.
+        launches.push([id, failFirst && id === "a" ? 101 : 0]);
+        active = undefined;
+      }
+    );
+    assert.deepEqual(overlap, [
+      ["b", "c"],
+      ["c", "d"],
+      ["d", "e"],
+    ]);
+    assert.deepEqual(
+      launches,
+      [..."abcdef"].map((id) => [id, failFirst && id === "a" ? 101 : 0])
+    );
+  }
+});
+
+test("failed advance reset waits for the active test and stops the next launch", async () => {
+  const completed = [];
+  await assert.rejects(
+    runBatches(
+      [["a", "b"]],
+      async (id) => {
+        if (id === "b") throw new Error("foreign marker");
+      },
+      async (id) => {
+        await new Promise((resolve) => setImmediate(resolve));
+        completed.push(id);
+      }
+    ),
+    /foreign marker/
+  );
+  assert.deepEqual(completed, ["a"]);
+});
+
+test("database metadata that cannot be cloned requires migration, unknown metadata blocks reuse", async () => {
+  for (const answer of ["f", ""]) {
+    const database = {
+      runId: "owner",
+      composeEnv: safeEnvironment(),
+      base: [
+        process.execPath,
+        "-e",
+        `
+          const sql = process.argv.at(-1);
+          if (sql === "SELECT run_id FROM public.harness_run") process.stdout.write("owner");
+          else if (sql.startsWith("SELECT")) process.stdout.write(${JSON.stringify(answer)});
+          else process.exit(91);
+        `,
+        "--",
+      ],
+    };
+    if (answer === "") {
+      await assert.rejects(prepareTemplate(database), /template compatibility/);
+    } else {
+      await prepareTemplate(database);
+      assert.equal(database.remigrate, true);
+    }
   }
 });
 

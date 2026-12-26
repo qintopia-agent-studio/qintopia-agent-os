@@ -623,6 +623,21 @@ function verifyOwner(database, marker) {
 
 export async function prepareTemplate(database) {
   verifyOwner(database, await databaseSql(database, "qintopia_test", markerQuery));
+  // CREATE DATABASE ... TEMPLATE copies objects but not database ACLs,
+  // per-database defaults (including role overrides) or ownership.
+  const copyable = await databaseSql(
+    database,
+    "postgres",
+    `SELECT d.datacl IS NULL AND d.datconnlimit = -1 AND NOT d.datistemplate
+        AND d.datdba = current_user::regrole
+        AND shobj_description(d.oid, 'pg_database') IS NULL
+        AND NOT EXISTS (SELECT FROM pg_db_role_setting WHERE setdatabase = d.oid)
+      FROM pg_database d WHERE d.datname = 'qintopia_test'`
+  );
+  if (copyable !== "t" && copyable !== "f")
+    throw new HarnessError("Could not verify database template compatibility");
+  database.remigrate = copyable === "f";
+  if (database.remigrate) return;
   await databaseSql(
     database,
     "postgres",
@@ -634,6 +649,17 @@ export async function resetDatabase(database) {
   verifyOwner(database, await databaseSql(database, "qintopia_test", markerQuery));
   // Separate -c arguments keep DROP/CREATE out of a transaction. Never
   // terminate other sessions to force a reset on a database still in use.
+  if (database.remigrate) {
+    await databaseSql(
+      database,
+      "postgres",
+      "DROP DATABASE qintopia_test",
+      "CREATE DATABASE qintopia_test"
+    );
+    await migrateDatabase(database, database);
+    verifyOwner(database, await databaseSql(database, "qintopia_test", markerQuery));
+    return;
+  }
   const marker = await databaseSql(
     database,
     "postgres",
