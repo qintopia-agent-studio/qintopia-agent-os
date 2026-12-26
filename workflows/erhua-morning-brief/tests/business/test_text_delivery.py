@@ -266,6 +266,13 @@ def _nested_report(report: dict[str, Any], key: str, name: str) -> dict[str, Any
 
 
 def _brief_command(sidecar: str) -> list[str]:
+    # Use the workflow's actual selection logic before launching any subprocess.
+    import runpy
+
+    fixture = FIXTURES / "qunmind-ai-report.md"
+    extract = runpy.run_path(str(SCRIPT))["_extract_ai_news_items"]
+    if len(extract(fixture.read_text(encoding="utf-8"), 5)) != 5:
+        raise AssertionError("delivery fixture must supply five AI news items")
     return [
         sys.executable,
         str(SCRIPT),
@@ -274,13 +281,13 @@ def _brief_command(sidecar: str) -> list[str]:
         "--activity-fixture",
         str(FIXTURES / "activity-one.json"),
         "--news-fixture",
-        str(FIXTURES / "qunmind-ai-report.md"),
-        # This delivery fixture contains five items. Disable live RSS even
-        # if it becomes incomplete. A separate test exercises mocked top-up.
+        str(fixture),
+        # A separate test covers mocked RSS top-up. A non-URL fails parsing
+        # before Sidecar constructs a client, even if the fixture changes.
         "--news-limit",
         "5",
         "--news-feed-url",
-        "https://offline.invalid/feed",
+        "offline-no-feed",
         "--weather-fixture",
         str(FIXTURES / "weather.json"),
         "--sidecar-bin",

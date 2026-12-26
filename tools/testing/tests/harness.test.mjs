@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { hasCargoConfig } from "../cargo.mjs";
 import test from "node:test";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   validateCatalog,
@@ -213,7 +215,7 @@ test("compile each repeated exact target once and execute individual filters", a
     executable: binary,
   });
   let calls = 0;
-  const binaries = await buildTests(selected, async (argv) => {
+  const { binaries } = await buildTests(selected, async (argv) => {
     calls++;
     assert.ok(argv.includes("--locked") && argv.includes("--no-run"));
     assert.ok(argv.includes("postgres-integration-tests"));
@@ -239,22 +241,76 @@ test("compile each repeated exact target once and execute individual filters", a
   }
   const mixed = structuredClone(selected);
   mixed[1].scenario.target.features = [];
-  const separate = await buildTests(mixed, async () => ({ code: 0, stdout: artifact }));
+  const { binaries: separate } = await buildTests(mixed, async () => ({
+    code: 0,
+    stdout: artifact,
+  }));
   assert.equal(separate.has(mixed[1].scenario.id), false);
   assert.deepEqual(
     batches(mixed, separate).map((x) => x.length),
     [1, 1, 1]
   );
-  const fallback = await buildTests(selected, async () => ({
-    code: 0,
-    stdout: artifact + "\n" + artifact,
-  }));
-  assert.equal(fallback.size, 0);
-  assert.deepEqual(batches(selected, fallback).flat(), selected);
-  await assert.rejects(
-    buildTests(selected, async () => ({ code: 101 })),
-    /compilation failed/
+  for (const stdout of [
+    artifact + "\n" + artifact,
+    artifact + "\nmacro diagnostic",
+    "null\n" + artifact,
+  ]) {
+    const fallback = await buildTests(selected, async () => ({ code: 0, stdout }));
+    assert.equal(fallback.binaries.size, 0);
+    assert.equal(fallback.failures.size, 0);
+    assert.deepEqual(batches(selected, fallback.binaries).flat(), selected);
+  }
+  const other = structuredClone(selected.slice(0, 2));
+  for (const { scenario } of other) {
+    scenario.target.features = [];
+    scenario.id += "-other";
+  }
+  const python = selectScenarios(catalog).find(
+    ({ scenario }) => scenario.executor === "unittest"
   );
+  const partial = await buildTests([...selected, python, ...other], async (argv) =>
+    argv.includes("postgres-integration-tests")
+      ? { code: 101, stderr: "test build error" }
+      : { code: 0, stdout: artifact }
+  );
+  assert.deepEqual(
+    [...partial.binaries.keys()],
+    other.map((x) => x.scenario.id)
+  );
+  assert.deepEqual(
+    [...partial.failures.keys()],
+    selected.map((x) => x.scenario.id)
+  );
+  for (const failure of partial.failures.values())
+    assert.match(failure.stderr, /test build error/);
+  await assert.rejects(
+    buildTests(selected, async () => ({ code: null, interrupted: true })),
+    { code: 130 }
+  );
+});
+
+test("local and inherited Cargo settings retain Cargo's own launcher", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cargo-test-config-"));
+  try {
+    fs.mkdirSync(path.join(root, "project", "src"), { recursive: true });
+    const sub = path.join(root, "project", "src");
+    const env = { HOME: path.join(root, "home") };
+    const inherited = hasCargoConfig(sub, env);
+    const link = path.join(root, "project", ".cargo");
+    fs.mkdirSync(link);
+    fs.writeFileSync(path.join(link, "config"), "[env]\n");
+    assert.ok(hasCargoConfig(sub, env));
+    fs.unlinkSync(path.join(link, "config"));
+    fs.mkdirSync(path.join(env.HOME, ".cargo"), { recursive: true });
+    fs.writeFileSync(path.join(env.HOME, ".cargo", "config.toml"), "[env]\n");
+    assert.ok(hasCargoConfig(sub, env));
+    assert.equal(hasCargoConfig(sub, { ...env, CARGO_HOME: "other" }), inherited);
+    fs.mkdirSync(path.join(sub, "other"));
+    fs.writeFileSync(path.join(sub, "other", "config.toml"), "[env]\n");
+    assert.ok(hasCargoConfig(sub, { ...env, CARGO_HOME: "other" }));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("template reset checks both the old and the new ownership marker", async () => {
@@ -283,13 +339,19 @@ test("interrupt stops both active process groups without waiting for their timeo
       "--input-type=module",
       "-e",
       `
-    import { runProcess } from "./tools/testing/lib.mjs";
+    import { resetDatabase, runProcess, safeEnvironment } from "./tools/testing/lib.mjs";
+    const reset = resetDatabase({
+      runId: "owned",
+      composeEnv: safeEnvironment(),
+      base: [process.execPath, "-e", "setInterval(() => {}, 60000)", "--"],
+    }).then(() => 0, err => err.code);
     const pending = [1, 2].map(() => runProcess(
       [process.execPath, "-e", "setInterval(() => {}, 60000)"],
       { display: false, timeoutMs: 4000 }
     ));
     process.emit("SIGTERM");
     const results = await Promise.all(pending);
+    if (await reset !== 130) process.exit(3);
     if (!results.every(r => r.interrupted && !r.timedOut && !r.launchError && r.code !== 0)) process.exit(2);
   `,
     ],

@@ -603,12 +603,8 @@ export async function databaseSql(database, name, ...sql) {
     ],
     { env: database.composeEnv, timeoutMs: 30_000, display: false }
   );
-  if (
-    result.code !== 0 ||
-    result.timedOut ||
-    result.outputTooLarge ||
-    result.interrupted
-  )
+  if (result.interrupted) throw new HarnessError("Interrupted", 130);
+  if (result.code !== 0 || result.timedOut || result.outputTooLarge)
     throw new HarnessError(
       "Disposable database operation failed: " + sanitizeText(result.stderr)
     );

@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { batches, buildTests } from "./cargo.mjs";
+import { batches, buildTests, hasCargoConfig } from "./cargo.mjs";
 import {
   HarnessError,
   repoRoot,
@@ -113,7 +113,9 @@ async function business(selected) {
         { timeoutMs: 900000 }
       );
     }
-    const binaries = await buildTests(selected);
+    const { binaries, failures } = await buildTests(
+      hasCargoConfig(repoRoot, pythonEnvironment()) ? [] : selected
+    );
     const plan = batches(selected, binaries);
     if (plan.some((batch) => batch.length > 1)) {
       const second = {
@@ -132,8 +134,10 @@ async function business(selected) {
       worker.binaries = binaries;
       if (workers.length > 1)
         worker.tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "qt-"));
-      const count = plan.filter((batch) =>
-        batch[index]?.scenario.requires.includes("postgres")
+      const count = plan.filter(
+        (batch) =>
+          batch[index]?.scenario.requires.includes("postgres") &&
+          !failures.has(batch[index].scenario.id)
       ).length;
       if (!count) continue;
       const database = databaseSpec(worker);
@@ -148,7 +152,8 @@ async function business(selected) {
       console.log(
         `\n[${number}/${selected.length}] ${feature.name} · ${scenario.name}`
       );
-      const usesDatabase = scenario.requires.includes("postgres");
+      const compileFailure = failures.get(scenario.id);
+      const usesDatabase = !compileFailure && scenario.requires.includes("postgres");
       if (usesDatabase && worker.used) await resetDatabase(worker.database);
       if (usesDatabase) worker.used = true;
       if (wasInterrupted()) throw new HarnessError("Interrupted", 130);
@@ -157,12 +162,16 @@ async function business(selected) {
         scenario.id.replaceAll("/", "-") + ".xml"
       );
       const command = commandForScenario(feature, scenario, worker, junitFile);
-      const result = await runProcess(command.argv, {
-        env: command.env,
-        cwd: command.cwd,
-        timeoutMs: scenario.timeout_seconds * 1000,
-      });
-      const counts = runCount(result, scenario.target.count_strategy, junitFile) ?? {
+      const result =
+        compileFailure ??
+        (await runProcess(command.argv, {
+          env: command.env,
+          cwd: command.cwd,
+          timeoutMs: scenario.timeout_seconds * 1000,
+        }));
+      const counts = (!compileFailure
+        ? runCount(result, scenario.target.count_strategy, junitFile)
+        : null) ?? {
         total: 0,
         executed: 0,
         skipped: 0,
@@ -203,6 +212,7 @@ async function business(selected) {
       const record = {
         scenario_id: scenario.id,
         requires_postgres: scenario.requires.includes("postgres"),
+        ...(compileFailure ? { reason: compileFailure.launchError } : {}),
         name: scenario.name,
         status,
         counts,
@@ -223,39 +233,15 @@ async function business(selected) {
       // Promise.allSettled preserves input order even when the second worker finishes first.
       for (const result of results)
         if (result.status === "fulfilled") summary.results.push(result.value);
-      writeSummary(context, summary);
       const failure = results.find((r) => r.status === "rejected");
       if (failure) throw failure.reason;
+      writeSummary(context, summary);
     }
   } catch (error) {
-    exitCode = error.code === 130 ? 130 : 2;
+    exitCode = wasInterrupted() || error.code === 130 ? 130 : 2;
     summary.errors.push(error.message);
     console.error(error.message);
   } finally {
-    for (const { feature, scenario } of selected.filter(
-      (x) => !summary.results.some((r) => r.scenario_id === x.scenario.id)
-    )) {
-      createAllureResult({
-        feature,
-        scenario,
-        counts: { total: 0, executed: 0, skipped: 0, failed: 0 },
-        result: {
-          durationMs: 0,
-          code: null,
-          launchError: summary.errors.join("; ") || "Not executed",
-          stdout: "",
-          stderr: summary.errors.join("; ") || "Not executed",
-        },
-        runContext: context,
-      });
-      summary.results.push({
-        scenario_id: scenario.id,
-        name: scenario.name,
-        status: "broken",
-        reason: "Not executed",
-        counts: { total: 0, executed: 0, skipped: 0, failed: 0 },
-      });
-    }
     for (const worker of workers) {
       const { database } = worker;
       try {
@@ -296,6 +282,40 @@ async function business(selected) {
         if (exitCode !== 130) exitCode = 2;
       }
     }
+    // Complete the inventory in catalog order, after database cleanup. An
+    // interrupted reset may have no result even when its batch peer does.
+    const completed = new Map(
+      summary.results.map((record) => [record.scenario_id, record])
+    );
+    summary.results = selected.map(({ feature, scenario }) => {
+      if (completed.has(scenario.id)) return completed.get(scenario.id);
+      try {
+        createAllureResult({
+          feature,
+          scenario,
+          counts: { total: 0, executed: 0, skipped: 0, failed: 0 },
+          result: {
+            durationMs: 0,
+            code: null,
+            launchError: summary.errors.join("; ") || "Not executed",
+            stdout: "",
+            stderr: summary.errors.join("; ") || "Not executed",
+          },
+          runContext: context,
+        });
+      } catch (error) {
+        summary.errors.push("Unexecuted scenario report: " + error.message);
+      }
+      if (exitCode !== 130) exitCode = 2;
+      return {
+        scenario_id: scenario.id,
+        requires_postgres: scenario.requires.includes("postgres"),
+        name: scenario.name,
+        status: "broken",
+        reason: "Not executed",
+        counts: { total: 0, executed: 0, skipped: 0, failed: 0 },
+      };
+    });
     try {
       summary.report = await generateAllureReport(runDir);
     } catch (error) {
