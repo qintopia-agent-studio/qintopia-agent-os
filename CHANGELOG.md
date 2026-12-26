@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 repository uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) when packages
 become versioned.
 
+## [0.3.29](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.28...v0.3.29) (2026-12-26)
+
+
+### Features
+
+* **erhua:** add verified private management through QiWe ([#814](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/814)) ([a1e6b6b](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/a1e6b6bade755fcd654cdb21579097603a8f49cd))
+* **welcome:** 修复四老师企微连接争用并支持内部自动发卡和人工索卡 ([#813](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/813)) ([1cdc55d](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/1cdc55d07d224c8a95c5de71022df4cd09c71fdb))
+
+
+### Documentation
+
+* **engineering:** establish capability development standard v1 ([#811](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/811)) ([5d840eb](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/5d840ebe5a9f713a59df821b37731555848b6fd2))
+* **engineering:** 明确主管理员统一管理原则 ([#816](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/816)) ([6bf1d47](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/6bf1d472a8eb944cd93d53272fa353e1454b339e))
+
+
+### Maintenance
+
+* **pr-agent:** use compatible sampling for GPT-6.2 Sol reviews ([#815](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/815)) ([c928b36](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/c928b360dfd3d2c9b7954cb93b700989c120e902))
+
 ## [0.3.28](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.27...v0.3.28) (2026-12-25)
 
 
