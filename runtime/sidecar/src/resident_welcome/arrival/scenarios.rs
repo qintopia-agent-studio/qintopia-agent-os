@@ -142,38 +142,59 @@ pub(super) async fn approval_and_membership() -> Result<()> {
     formal_without_preview(&f).await
 }
 
-// A member departure cannot commit between the final eligibility decision
-// and the durable send claim. Use a second connection without timing sleeps.
-async fn membership_lock(f: &Fixture, args: &Value) -> Result<()> {
+// A departure and a capability revocation must both serialize with the
+// actual claim. NO KEY UPDATE models changing a flag, not deleting the row.
+async fn claim_locks(f: &Fixture, args: &Value) -> Result<()> {
+    use crate::resident_welcome::arrival::fixture_formal_begin;
     let pool = &f.welcome.pool;
+    let mut req = args.clone();
+    req["case_ref"] = json!(case(f, 1));
+    req["profile"] = json!("erhua");
     let mut tx = pool.begin().await?;
-    crate::resident_welcome::foundation::decision_for_eligible_case(
-        pool,
-        &mut tx,
-        case(f, 1),
-        target(f, 1),
-        "formal",
-        id(&args["artifact"]),
-        "synthetic",
-    )
-    .await?;
+    let claim = fixture_formal_begin(pool, &mut tx, &f.tenant, &req).await?;
+    assert_eq!(claim["status"], "started");
     let departure = "SELECT identity_link_id FROM qintopia_agent_os.welcome_members
-        WHERE target_id=$1 AND current FOR UPDATE NOWAIT";
-    let err = sqlx::query(departure)
-        .bind(target(f, 1))
-        .fetch_all(pool)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        err.as_database_error().and_then(|db| db.code()).as_deref(),
-        Some("55P03")
-    );
+        WHERE target_id=$1 AND current FOR NO KEY UPDATE NOWAIT";
+    let revoke = "SELECT capability_key FROM qintopia_agent_os.capabilities
+        WHERE capability_key='resident_arrival.forward' FOR NO KEY UPDATE NOWAIT";
+    for err in [
+        sqlx::query(departure)
+            .bind(target(f, 1))
+            .fetch_all(pool)
+            .await
+            .unwrap_err(),
+        sqlx::query(revoke).fetch_one(pool).await.unwrap_err(),
+    ] {
+        assert_eq!(
+            err.as_database_error().and_then(|db| db.code()).as_deref(),
+            Some("55P03")
+        );
+    }
     tx.rollback().await?;
-    assert!(!sqlx::query(departure)
+    sqlx::query(departure)
         .bind(target(f, 1))
-        .fetch_all(pool)
-        .await?
-        .is_empty());
+        .fetch_one(pool)
+        .await?;
+    sqlx::query(revoke).fetch_one(pool).await?;
+
+    // Keep the negative fixtures transaction-local. No other scenario
+    // should observe the capability being switched off or its caller removed.
+    let changes = [
+        "UPDATE qintopia_agent_os.capabilities SET enabled=false
+         WHERE capability_key='resident_arrival.forward'",
+        "UPDATE qintopia_agent_os.capabilities SET allowed_callers=array_remove(allowed_callers,'erhua')
+         WHERE capability_key='resident_arrival.forward'",
+    ];
+    for change in changes {
+        let mut tx = pool.begin().await?;
+        let result = sqlx::query(change).execute(&mut *tx).await?;
+        assert_eq!(result.rows_affected(), 1);
+        let err = fixture_formal_begin(pool, &mut tx, &f.tenant, &req)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "case_or_route_not_ready");
+        tx.rollback().await?;
+    }
     Ok(())
 }
 
@@ -192,7 +213,7 @@ async fn formal_without_preview(f: &Fixture) -> Result<()> {
     // A pre-commit cancellation can be retried. Its stale result cannot
     // finish the new attempt or overwrite its confirmed receipt.
     let args = image_request(f, 1).await?;
-    membership_lock(f, &args).await?;
+    claim_locks(f, &args).await?;
     let first = request(f, 1, args.clone()).await?;
     let mut cancelled = json!({"operation":"finish","phase":"formal","part":"image",
         "attempt":first["attempt"],"outcome":"not_sent"});

@@ -67,10 +67,11 @@ pub(super) async fn resolve(
         JOIN qintopia_agent_os.welcome_foundation_targets f ON f.target_id=t.id AND f.tenant_key=r.tenant_key
         JOIN qintopia_agent_os.collaboration_scopes sc ON sc.id=f.scope_id AND sc.tenant_key=f.tenant_key AND sc.status='active'
         JOIN qintopia_agent_os.collaboration_tenants ten ON ten.tenant_key=r.tenant_key AND ten.initialized AND ten.mode=$4
+        JOIN qintopia_agent_os.capabilities cap ON cap.capability_key='resident_arrival.forward'
+            AND cap.enabled AND $3=ANY(cap.allowed_callers)
         {EVENTS}
         WHERE c.id=$1 AND NOT c.manual_hold
-        AND EXISTS(SELECT 1 FROM qintopia_agent_os.capabilities cap WHERE cap.capability_key='resident_arrival.forward' AND cap.enabled AND $3=ANY(cap.allowed_callers))
-        ORDER BY r.id LIMIT 2 FOR SHARE OF c,a,l,p,ids,v,s,t,r,f,sc,ten"))
+        ORDER BY r.id LIMIT 2 FOR SHARE OF c,a,l,p,ids,v,s,t,r,f,sc,ten,cap"))
         .bind(case).bind(&scope.tenant).bind(&req.profile).bind(&scope.mode).fetch_all(&mut **tx).await?;
     ensure!(rows.len() == 1, "case_or_route_not_ready");
     let row = &rows[0];

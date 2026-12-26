@@ -24,6 +24,23 @@ pub(super) async fn fixture_request(
     )
     .await
 }
+
+// Leave the test transaction open so another connection can exercise
+// revocation against the actual uncommitted formal send claim.
+#[cfg(all(test, feature = "postgres-integration-tests"))]
+pub(super) async fn fixture_formal_begin(
+    pool: &PgPool,
+    tx: &mut Transaction<'_, Postgres>,
+    tenant: &str,
+    value: &Value,
+) -> Result<Value> {
+    let scope = Scope {
+        tenant: tenant.into(),
+        mode: "synthetic".into(),
+    };
+    formal::begin(pool, tx, &scope, &serde_json::from_value(value.clone())?).await
+}
+
 #[cfg(all(test, feature = "postgres-integration-tests"))]
 pub(super) async fn fixture_refresh<F>(
     pool: &PgPool,
