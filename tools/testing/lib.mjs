@@ -18,6 +18,7 @@ export const catalogSchemaPath = path.join(
 );
 export const requirementsPath = path.join(repoRoot, "tools/testing/requirements.lock");
 export const composePath = path.join(repoRoot, "tools/testing/compose.yml");
+const migrationsDir = path.join(repoRoot, "runtime/postgres/migrations");
 export const venvPath = path.join(testingRoot, "venv");
 export const venvPython = path.join(
   venvPath,
@@ -526,7 +527,7 @@ export function databaseSpec({ runId, runDir }) {
     QINTOPIA_TEST_VOLUME_NAME: volume,
   });
   const base = ["docker", "compose", "--project-name", project, "--file", composePath];
-  return { project, volume, composeEnv, base, runDir, runId };
+  return { project, volume, composeEnv, base, runDir, runId, migrationsDir };
 }
 
 // Resolve the Compose service once. A replacement container must never
@@ -642,7 +643,7 @@ export async function startDatabase(database) {
 export async function migrateDatabase(database, runContext) {
   const env = pythonEnvironment({
     QINTOPIA_SIDECAR_DATABASE_URL: database.databaseUrl,
-    QINTOPIA_SIDECAR_MIGRATIONS_DIR: path.join(repoRoot, "runtime/postgres/migrations"),
+    QINTOPIA_SIDECAR_MIGRATIONS_DIR: database.migrationsDir,
     QINTOPIA_TEST_MODE: "1",
     QINTOPIA_TEST_RUN_ID: runContext.runId,
     QINTOPIA_TEST_RUN_DIR: runContext.runDir,
@@ -694,6 +695,21 @@ function verifyOwner(database, marker) {
     throw new HarnessError("Database run marker mismatch; refusing reset");
 }
 
+// SQLx 0.8.6 opts out of a migration transaction by this exact prefix.
+// Such a migration may affect more than the database (e.g. ALTER SYSTEM).
+function needsInPlaceMigration(directory) {
+  return fs
+    .readdirSync(directory, { withFileTypes: true })
+    .some(
+      (file) =>
+        file.name.endsWith(".sql") &&
+        (!file.isFile() ||
+          fs
+            .readFileSync(path.join(directory, file.name), "utf8")
+            .startsWith("-- no-transaction"))
+    );
+}
+
 export async function prepareTemplate(database) {
   verifyOwner(database, await databaseSql(database, "qintopia_test", markerQuery));
   // CREATE DATABASE ... TEMPLATE copies objects but not database ACLs,
@@ -702,16 +718,24 @@ export async function prepareTemplate(database) {
   const copyable = await databaseSql(
     database,
     "postgres",
-    `SELECT d.datacl IS NULL AND d.datconnlimit = -1 AND NOT d.datistemplate
-        AND d.datdba = current_user::regrole
-        AND shobj_description(d.oid, 'pg_database') IS NULL
-        AND NOT EXISTS (SELECT FROM pg_db_role_setting WHERE setdatabase IN (0, d.oid))
+    `SELECT CASE WHEN EXISTS (SELECT FROM pg_subscription WHERE subdbid = d.oid)
+               OR EXISTS (SELECT FROM pg_replication_slots WHERE datoid = d.oid)
+             THEN 'schema'
+             WHEN d.datacl IS NULL AND d.datconnlimit = -1 AND NOT d.datistemplate
+              AND d.datdba = current_user::regrole
+              AND shobj_description(d.oid, 'pg_database') IS NULL
+              AND NOT EXISTS (SELECT FROM pg_db_role_setting WHERE setdatabase IN (0, d.oid))
+             THEN 't' ELSE 'f' END
       FROM pg_database d WHERE d.datname = 'qintopia_test'`
   );
-  if (copyable !== "t" && copyable !== "f")
+  if (!["schema", "t", "f"].includes(copyable))
     throw new HarnessError("Could not verify database template compatibility");
+  database.schemaReset =
+    copyable === "schema" || needsInPlaceMigration(database.migrationsDir);
   database.remigrate =
-    copyable === "f" || database.initialVersions !== (await sharedVersions(database));
+    database.schemaReset ||
+    copyable === "f" ||
+    database.initialVersions !== (await sharedVersions(database));
   if (database.remigrate) return;
   await databaseSql(
     database,
@@ -724,7 +748,21 @@ export async function resetDatabase(database) {
   verifyOwner(database, await databaseSql(database, "qintopia_test", markerQuery));
   // Separate -c arguments keep DROP/CREATE out of a transaction. Never
   // terminate other sessions to force a reset on a database still in use.
-  if (database.remigrate) {
+  if (database.schemaReset) {
+    // Preserve the previous in-place migration path when replacing the
+    // database would drop replication state or miss instance-wide changes.
+    await databaseSql(
+      database,
+      "qintopia_test",
+      `DO $reset$ DECLARE item record; BEGIN
+        FOR item IN SELECT nspname FROM pg_namespace WHERE starts_with(nspname, 'qintopia_') LOOP
+          EXECUTE format('DROP SCHEMA %I CASCADE', item.nspname);
+        END LOOP;
+      END $reset$;
+      DROP TABLE IF EXISTS public._sqlx_migrations;
+      DROP TABLE public.harness_run;`
+    );
+  } else if (database.remigrate) {
     await databaseSql(
       database,
       "postgres",
@@ -732,6 +770,8 @@ export async function resetDatabase(database) {
       "DROP DATABASE qintopia_test",
       "CREATE DATABASE qintopia_test"
     );
+  }
+  if (database.remigrate) {
     await migrateDatabase(database, database);
     verifyOwner(database, await databaseSql(database, "qintopia_test", markerQuery));
     return;

@@ -93,6 +93,35 @@
   https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/820#discussion_r5062690136
 [xmin]: https://www.postgresql.org/docs/16/ddl-system-columns.html
 
+### 无法安全删库的迁移
+
+原有 51 条迁移均使用 SQLx 默认事务。项目目前没有创建逻辑复制订阅或修改实例配置的迁移。在本机专用测试实例验证额外边界。
+
+- [未连接的订阅][sub]。模拟迁移只登记停用且无复制槽的本地订阅，不建立发布端连接。在
+  `20261226205046-703be589f5` 选择重跑迁移，仍因订阅阻止删库而退出。
+- [实例设置][auto]。用 SQLx 允许的非事务迁移将当前临时实例语句超时设为 37 秒，下一条迁移重载配置。场景改为 1 秒。
+  `20261226205052-92eaae2493`
+  未识别实例配置变化，重建遇到超时。该问题无法通过检查共享系统表字段解决。
+
+保留原先在同一库内清理业务 schema 并执行迁移的路径。按 SQLx
+0.8.6 的事务选择规则识别非事务迁移。遇到这种迁移、该库的订阅或逻辑复制槽，避免用模板和删库，保留运行标记验证。测试运行器不注销订阅、不删除复制槽、不改写实例配置。
+
+原版 `6bf1d472` 在同样输入下，`20261226205249-16b4729dd7`
+保留了停用的订阅，`20261226205257-50a54eb589` 恢复了 37 秒。
+
+修复后 `20261226205336-d07625258f` 和 `20261226205349-ee4878a16b`
+同样通过。再验前述 10 组系统表、库设置和普通迁移，合计 12 个卷均已确认清理。
+
+[可复跑的专项](../../tools/testing/tests/postgres-reset.mjs)独立使用临时迁移，检查模板隔离、角色有效期、未连接订阅和非事务设置。操作见[测试指南](../testing/README.md#测试运行器的-postgresql-专项)。
+
+本机 `pnpm test:harness` 通过 15 项。构建 Sidecar 后执行
+`node --test tools/testing/tests/postgres-reset.mjs` 通过 4 项，无跳过。
+
+[sub]:
+  https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/820#discussion_r5062732102
+[auto]:
+  https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/820#discussion_r5062732107
+
 ## 改动前
 
 - 本地原始全量运行 `20261226172915-bdbd126135`

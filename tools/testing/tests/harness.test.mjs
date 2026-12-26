@@ -287,9 +287,10 @@ test("exact database scenarios retain the native Cargo command and environment",
 });
 
 test("database metadata that cannot be cloned requires migration, unknown metadata blocks reuse", async () => {
-  for (const answer of ["f", ""]) {
+  for (const answer of ["f", "schema", ""]) {
     const database = {
       runId: "owner",
+      migrationsDir: import.meta.dirname,
       composeEnv: safeEnvironment(),
       psql: [
         process.execPath,
@@ -308,6 +309,7 @@ test("database metadata that cannot be cloned requires migration, unknown metada
     } else {
       await prepareTemplate(database);
       assert.equal(database.remigrate, true);
+      assert.equal(database.schemaReset, answer === "schema");
     }
   }
 });
@@ -316,6 +318,7 @@ test("a change in shared catalog versions prevents cloning a migrated database",
   const makeDatabase = (versions) => ({
     runId: "owner",
     initialVersions: "9:5\n12:5",
+    migrationsDir: import.meta.dirname,
     composeEnv: safeEnvironment(),
     psql: [
       process.execPath,
