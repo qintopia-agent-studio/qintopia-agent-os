@@ -159,7 +159,7 @@ async fn prepare(pool: &PgPool, claim: &ExecutionClaim, input: &Input) -> Result
         json!({"attempt_id":required_attempt_id(claim)?,"scheduled_for":slot.due,"provider":input.settings.provider})).await?;
     tx.commit().await?;
     let edition =
-        daily_news::produce(input.settings.clone(), slot.now, slot.zone, prior, false).await?;
+        daily_news::produce(input.settings.clone(), slot.now, slot.day, prior, false).await?;
     let mut tx = pool.begin().await?;
     let current = gate(&mut tx, claim, input, true).await?;
     ensure!(
@@ -167,7 +167,7 @@ async fn prepare(pool: &PgPool, claim: &ExecutionClaim, input: &Input) -> Result
         "news_authorization_revoked"
     );
     ensure!(
-        edition.oldest >= daily_news::cutoff(&input.settings, current.now, current.zone),
+        edition.oldest >= daily_news::cutoff(&input.settings, current.now, current.day),
         "news_expired_content"
     );
     let latest = history(&mut tx, claim).await?;

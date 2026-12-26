@@ -260,8 +260,17 @@ impl News {
             "news_preview_delivery_required"
         );
         let p = self.presented(OWNER, action.clone()).await?;
-        assert!(self.reply(OWNER, "先不确认，别发").await.is_err());
-        assert!(self.reply(OWNER, "好的").await.is_err());
+        assert_eq!(
+            self.reply(OWNER, "先不确认，别发")
+                .await
+                .unwrap_err()
+                .to_string(),
+            "explicit_reply_required"
+        );
+        assert_eq!(
+            self.reply(OWNER, "好的").await.unwrap_err().to_string(),
+            "management_reply_invalid"
+        );
         assert_eq!(
             s.ask(
                 OWNER,
@@ -274,9 +283,15 @@ impl News {
         let p = self.presented(OWNER, action.clone()).await?;
         sqlx::query("UPDATE qintopia_agent_os.agent_management_proposals SET created_at=clock_timestamp()-interval '11 minutes',news_preview_accepted_at=clock_timestamp()-interval '10 minutes',expires_at=clock_timestamp()-interval '1 minute' WHERE operation_id=$1")
             .bind(serde_json::from_value::<Uuid>(p["receipt"].clone())?).execute(&s.store.pool).await?;
-        assert!(self.reply(OWNER, "可以").await.is_err());
+        assert_eq!(
+            self.reply(OWNER, "可以").await.unwrap_err().to_string(),
+            "management_reply_invalid"
+        );
         self.presented(OWNER, action.clone()).await?;
-        assert!(self.reply(OWNER, "确认暂停").await.is_err());
+        assert_eq!(
+            self.reply(OWNER, "确认暂停").await.unwrap_err().to_string(),
+            "explicit_reply_required"
+        );
         let morning = self.save(action.clone()).await?;
         assert!(s.ask(OWNER, PREPARE, action).await.is_err());
         let second = self.save(create("在地群", "18:30")).await?;
@@ -415,10 +430,43 @@ impl News {
             .await?;
         assert!(s.ask(OWNER, QUERY, list).await.is_err());
         let groups = s.ask(OWNER, QUERY, json!({"view":"groups"})).await?;
-        for group in groups["groups"].as_array().unwrap() {
+        let choices = groups["groups"].as_array().unwrap();
+        assert_eq!(choices.len(), 2);
+        for group in choices {
             s.ask(OWNER, QUERY, json!({"view":"news","group":group["choice"]}))
                 .await?;
         }
+        // The actor can distinguish the two rooms by scope, until that
+        // visible distinction disappears. The selected room never changes.
+        let target = &choices.iter().find(|g| g["scope"] == "二栋").unwrap()["choice"];
+        let revoke = json!({"action":"news","operation":"revoke_publish","group":target});
+        let distinct = self.presented(OWNER, revoke.clone()).await?;
+        let reply = distinct["reply"].as_str().unwrap();
+        assert!(reply.contains("范围「二栋」") && !reply.contains("直接回复"));
+        let rename = sqlx::query(
+            "UPDATE qintopia_agent_os.collaboration_scopes SET label='二栋'
+          WHERE tenant_key=$1 AND label='一栋'",
+        )
+        .bind(&s.store.tenant)
+        .execute(&s.store.pool)
+        .await?;
+        assert_eq!(rename.rows_affected(), 1);
+        assert_eq!(
+            self.reply(OWNER, "确认撤销发布")
+                .await
+                .unwrap_err()
+                .to_string(),
+            "management_group_ambiguous"
+        );
+        assert_eq!(
+            s.ask(OWNER, PREPARE, revoke).await.unwrap_err().to_string(),
+            "management_group_ambiguous"
+        );
+        assert_eq!(
+            s.ask(OWNER, QUERY, json!({"view":"news","group":target}))
+                .await?["publication_allowed"],
+            true
+        );
         assert_eq!(self.count().await?, 0);
         Ok(())
     }
@@ -450,17 +498,15 @@ impl News {
             .await
             .is_err());
         let update = |patch: Value| json!({"action":"news","operation":"update","group":"在地群","patch":patch});
-        assert!(s
-            .ask(
-                PEER,
-                PREPARE,
-                update(json!({"time":"06:30","settings":{"limit":11}}))
-            )
-            .await
-            .is_err());
         let change = update(json!({"time":"06:30"}));
         // Management rights alone do not grant Space administration.
-        assert!(s.ask(PEER, PREPARE, change.clone()).await.is_err());
+        assert_eq!(
+            s.ask(PEER, PREPARE, change.clone())
+                .await
+                .unwrap_err()
+                .to_string(),
+            "news_space_approval_required"
+        );
         sqlx::query(
             "INSERT INTO qintopia_identity.person_memberships(person_id,community_key,role)
             VALUES($1,$2,'business_admin')",
@@ -469,6 +515,23 @@ impl News {
         .bind(format!("space:{}", self.space))
         .execute(&s.store.pool)
         .await?;
+        // With the local role present, the time alone is permitted, but a
+        // mixed request must not silently grant content editing rights.
+        assert_eq!(
+            s.ask(PEER, PREPARE, change.clone()).await?["status"],
+            "awaiting_confirmation"
+        );
+        assert_eq!(
+            s.ask(
+                PEER,
+                PREPARE,
+                update(json!({"time":"06:30","settings":{"limit":11}}))
+            )
+            .await
+            .unwrap_err()
+            .to_string(),
+            "management_scope_denied"
+        );
         for op in ["approve_publish", "revoke_publish"] {
             assert_eq!(
                 s.ask(
@@ -735,14 +798,27 @@ impl News {
     }
 
     async fn scenario(self: Arc<Self>) -> Result<()> {
+        use crate::daily_news::{fixtures, plans::PLAN_TIME};
+        use crate::space_automation_execution::news::EDITION_TIME;
         let s = &self.s;
-        let due = self.time_before(2);
-        let plan = self
-            .save(create(
-                "在地群",
-                &due.with_timezone(&Shanghai).format("%H:%M").to_string(),
-            ))
+        // Use a future morning to keep the real database write guard active.
+        // Both proposals occur at 08:02 on the day of the 08:00 edition.
+        let due = (self.start_minute.with_timezone(&Shanghai).date_naive() + Duration::days(1))
+            .and_hms_opt(8, 0, 0)
+            .unwrap()
+            .and_local_timezone(Shanghai)
+            .single()
+            .unwrap()
+            .to_utc();
+        let now = due + Duration::minutes(2);
+        let later = due + Duration::minutes(12);
+        let plan = PLAN_TIME
+            .scope(
+                due - Duration::minutes(5),
+                self.save(create("在地群", "08:00")),
+            )
             .await?;
+        assert_eq!(plan["next_run_at"], json!(due));
         assert_eq!(plan["settings"]["limit"], 15);
         assert_eq!(plan["settings"]["provider"], "juhe_850");
         assert_eq!(plan["settings"]["window_minutes"], 60);
@@ -761,16 +837,40 @@ impl News {
         assert_eq!(preview["preview_only"], true);
         assert!(preview["text"].as_str().unwrap().starts_with("只看样稿"));
         assert_eq!(self.count().await?, 0);
-        let work = self.due(&plan, due).await?;
+        self.dispatch(now).await?;
+        let work: Uuid = serde_json::from_value(
+            self.evidence("在地群", &plan, due).await?["work_item"].clone(),
+        )?;
+        let job_count = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM qintopia_agent_os.work_items
+                 WHERE space_id=$1 AND work_item_type='space_automation_run'",
+            )
+            .bind(self.space)
+            .fetch_one(&s.store.pool)
+        };
+        assert_eq!(job_count().await?, 1);
+        let update = json!({"action":"news","operation":"update","group":"在地群",
+            "plan":plan["key"],"patch":{"time":"08:12"}});
+        let pending = PLAN_TIME
+            .scope(now, s.ask(OWNER, PREPARE, update.clone()))
+            .await?;
+        assert_eq!(pending["preview"]["after"]["next_run_at"], json!(later));
+        let mut source = article("n1");
+        source["result"]["list"][0]["publish_date"] = json!((due - Duration::minutes(5))
+            .with_timezone(&Shanghai)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string());
         let log = Arc::new(Mutex::new(vec![]));
         let run = || {
             let log = log.clone();
-            run_fixture(&s.store.pool, work, move |target, text| {
+            let send = run_fixture(&s.store.pool, work, move |target, text| {
                 log.lock()
                     .unwrap()
                     .push((target.to_owned(), text.to_owned()));
                 Some(true)
-            })
+            });
+            EDITION_TIME.scope(now, fixtures(source.clone(), pick("n1"), send))
         };
         let (first, second) = tokio::join!(run(), run());
         let statuses = [first?, second?];
@@ -793,15 +893,12 @@ impl News {
         assert!(after["execution"]["attempt"].is_string());
         assert!(after["execution"]["receipt_event"].is_string());
         assert_eq!(after["execution"]["platform"], "sent");
-        let next_time = (due + Duration::minutes(12))
-            .with_timezone(&Shanghai)
-            .format("%H:%M")
-            .to_string();
-        let changed=self.save(json!({"action":"news","operation":"update","group":"在地群","plan":plan["key"],"patch":{"time":next_time}})).await?;
-        let next: DateTime<Utc> = serde_json::from_value(changed["next_run_at"].clone())?;
-        assert!(
-            next.with_timezone(&Shanghai).date_naive() > due.with_timezone(&Shanghai).date_naive()
-        );
+        // Only the reservation changed. The same proposed time must now
+        // resolve to exactly 08:12 tomorrow, not just any later calendar date.
+        let changed = PLAN_TIME.scope(now, self.save(update)).await?;
+        assert_eq!(changed["next_run_at"], json!(later + Duration::days(1)));
+        self.dispatch(later).await?;
+        assert_eq!(job_count().await?, 1);
         assert_eq!(self.count().await?, 1);
         Ok(())
     }

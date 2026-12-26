@@ -192,13 +192,23 @@ impl News {
         self.preview_evidence(&approve).await?;
         let mut mixed = approve.clone();
         mixed["patch"] = json!({"time":"08:00"});
-        assert!(s.ask(OWNER, PREPARE, mixed).await.is_err());
-        let p = s.ask(OWNER, PREPARE, approve.clone()).await?;
-        assert_eq!(p["preview"]["before"]["publication_allowed"], false);
-        assert_eq!(p["preview"]["impact"]["active_plans"], 0);
-        assert!(self.reply(OWNER, "确认修改").await.is_err());
-        assert!(self.reply(OWNER, "同意发布").await.is_err());
-        assert!(self.news_policy().await?.is_null());
+        assert_eq!(
+            s.ask(OWNER, PREPARE, mixed).await.unwrap_err().to_string(),
+            "invalid_arguments"
+        );
+        // Each answer directly quotes a new accepted preview. No missing
+        // delivery or intervening turn can mask an operation mismatch.
+        for wrong in ["确认修改", "确认撤销发布", "确认委派", "确认启用"] {
+            let p = self.preview_publication("在地群", true).await?;
+            assert_eq!(p["preview"]["before"]["publication_allowed"], false);
+            assert_eq!(p["preview"]["impact"]["active_plans"], 0);
+            assert_eq!(
+                self.reply(OWNER, wrong).await.unwrap_err().to_string(),
+                "explicit_reply_required",
+                "{wrong}"
+            );
+            assert!(self.news_policy().await?.is_null());
+        }
 
         // A generic policy entry alone is not a confirmed decision by this owner.
         let other =
@@ -226,7 +236,7 @@ impl News {
         };
         assert_eq!(set_machine(false).await?.rows_affected(), 1);
         self.preview_publication("在地群", true).await?;
-        let message = self.quoted_message(OWNER, "可以。").await?;
+        let message = self.quoted_message(OWNER, "同意发布。").await?;
         // A subsequent message already persisted by the time the tool runs
         // does not interrupt the original confirmation.
         s.message(OWNER, "谢谢").await?;
@@ -280,11 +290,16 @@ impl News {
                 .to_string(),
             "news_preview_delivery_required"
         );
-        self.preview_publication("在地群", false).await?;
-        assert_eq!(
-            self.reply(OWNER, "先不撤销").await.unwrap_err().to_string(),
-            "explicit_reply_required"
-        );
+        let active_policy = self.news_policy().await?;
+        for wrong in ["先不撤销", "同意发布", "确认撤销委派"] {
+            self.preview_publication("在地群", false).await?;
+            assert_eq!(
+                self.reply(OWNER, wrong).await.unwrap_err().to_string(),
+                "explicit_reply_required",
+                "{wrong}"
+            );
+            assert_eq!(self.news_policy().await?, active_policy);
+        }
         assert_eq!(
             s.ask(OWNER, QUERY, listing.clone()).await?["publication_allowed"],
             true
@@ -344,6 +359,47 @@ impl News {
         self.due(&plan, due).await
     }
 
+    // Model the same verified candidates that the owner sees. The visible
+    // name must distinguish the grantee, even when an internal ID is known.
+    fn check_recipient_labels(&self, peer: Uuid, preview: &Value) -> Result<()> {
+        let name = preview["applicant_name"].as_str().unwrap();
+        let member = |id, person| access::Member {
+            id,
+            person,
+            name: name.into(),
+            owner_scope: None,
+        };
+        let mut access = Access {
+            applications: vec![member(peer, self.s.colleague)],
+            groups: vec![access::Group {
+                binding: self.space,
+                space: self.space,
+                version: 1,
+                name: preview["group"].as_str().unwrap().into(),
+                scope: preview["scope"].as_str().unwrap().into(),
+                choice: "choice".into(),
+                grants: vec![],
+            }],
+            ..Default::default()
+        };
+        let display = |access: &Access| {
+            let mut p = changes::Proposal {
+                preview: preview.clone(),
+                change: json!({"action":"grant","intent":{"capability":"daily_news","application":peer},"binding":self.space}),
+            };
+            news::attach_display(&mut p, access, None, None)
+        };
+        assert!(display(&access)?.unwrap().contains(name));
+        access
+            .applications
+            .push(member(Uuid::new_v4(), Uuid::new_v4()));
+        assert_eq!(
+            display(&access).unwrap_err().to_string(),
+            "management_verified_applicant_required"
+        );
+        Ok(())
+    }
+
     async fn delegated_limits(self: Arc<Self>) -> Result<()> {
         let s = &self.s;
         let pool = &s.store.pool;
@@ -380,6 +436,7 @@ impl News {
             .await
             .is_err());
         let p = self.presented(OWNER, request).await?;
+        self.check_recipient_labels(peer, &p["preview"])?;
         let preview = p["reply"].as_str().unwrap();
         for field in [
             p["preview"]["applicant_name"].as_str().unwrap(),
@@ -391,8 +448,19 @@ impl News {
         ] {
             assert!(preview.contains(field));
         }
-        // A different private identity cannot consume the owner's pending proposal.
-        assert!(self.reply(PEER, "同意").await.is_err());
+        // Even quoting the exact same accepted preview cannot transfer the
+        // approving identity. The owner can still accept it afterwards.
+        let owner_preview = self.last_preview.lock().unwrap()[OWNER].clone();
+        let other = s
+            .message_with_reference(PEER, "同意", Some(&owner_preview))
+            .await?;
+        assert_eq!(
+            s.call(PEER, &other, PREPARE, json!({"action":"check_reply"}))
+                .await
+                .unwrap_err()
+                .to_string(),
+            "management_reply_invalid"
+        );
         let grant = self.reply(OWNER, "同意").await?;
         let id: Uuid = serde_json::from_value(grant["grant"]["id"].clone())?;
         let live = self.delegated_due(2).await?;

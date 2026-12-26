@@ -6,10 +6,10 @@ fn label(value: &Value) -> Result<&str> {
     value
         .as_str()
         .filter(|name| {
-            !name.trim().is_empty() && !name.chars().any(|c| {
-                c.is_control()
-                    || matches!(c, '「' | '」' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-            })
+            !name.trim().is_empty()
+                && !name
+                    .chars()
+                    .any(|c| daily_news::display_control(c) || matches!(c, '「' | '」'))
         })
         .context("management_group_ambiguous")
 }
@@ -224,11 +224,39 @@ fn plan(p: &Value, op: &str) -> Result<String> {
 }
 
 // A standalone decision has to name the business, target and action.
-// Ambiguous labels or slots can only be confirmed by quoting the receipt.
+// When only the scope or plan details distinguish the target, require a quote.
 fn direct_reply(p: &Proposal, access: &Access) -> Result<Option<String>> {
     let v = &p.preview;
     let group = label(&v["group"])?;
+    // A quote can identify a specific message but cannot explain which
+    // identically labelled room or person that message would affect.
+    let scope = label(&v["scope"])?;
+    let mut same_name = access
+        .groups
+        .iter()
+        .filter(|g| g.name.trim() == group.trim());
+    ensure!(
+        same_name
+            .clone()
+            .filter(|g| g.scope.trim() == scope.trim())
+            .count()
+            == 1,
+        "management_group_ambiguous"
+    );
+    if matches!(v["action"].as_str(), Some("grant" | "revoke")) {
+        let person = label(&v["applicant_name"])?;
+        ensure!(
+            access
+                .applications
+                .iter()
+                .filter(|m| m.name.trim() == person.trim())
+                .count()
+                == 1,
+            "management_verified_applicant_required"
+        );
+    }
     if p.change["requires_quote"] == true
+        || same_name.nth(1).is_some()
         || !access
             .group(group)
             .is_ok_and(|g| json!(g.binding) == p.change["binding"])
@@ -238,15 +266,6 @@ fn direct_reply(p: &Proposal, access: &Access) -> Result<Option<String>> {
     let sentence = match v["action"].as_str() {
         Some("grant" | "revoke") => {
             let person = label(&v["applicant_name"])?;
-            if access
-                .applications
-                .iter()
-                .filter(|m| m.name == person)
-                .count()
-                != 1
-            {
-                return Ok(None);
-            }
             if v["action"] == "grant" {
                 format!("确认把{group}的每日新闻委派给{person}")
             } else {

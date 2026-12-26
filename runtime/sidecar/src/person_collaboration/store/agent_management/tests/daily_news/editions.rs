@@ -344,6 +344,59 @@ impl News {
         Ok(execution.clone())
     }
 
+    // A late send belongs to its due day. Freshness still advances with the
+    // actual clock, including the last few minutes before a day boundary.
+    async fn overnight(self: Arc<Self>) -> Result<()> {
+        use crate::daily_news::plans::PLAN_TIME;
+        use chrono::Datelike;
+        let today = self.start_minute.with_timezone(&Shanghai).date_naive();
+        let sunday = today + Duration::days(7 - i64::from(today.weekday().num_days_from_sunday()));
+        let due = sunday
+            .and_hms_opt(23, 45, 0)
+            .unwrap()
+            .and_local_timezone(Shanghai)
+            .single()
+            .unwrap()
+            .to_utc();
+        let mut action = create("在地群", "23:45");
+        action["patch"]["settings"] = json!({"lookback_hours":1,"monday_hours":48});
+        let plan = PLAN_TIME
+            .scope(due - Duration::minutes(5), self.save(action))
+            .await?;
+        assert_eq!(plan["next_run_at"], json!(due));
+        let mut source = article("late");
+        source["result"]["list"][0]["publish_date"] = json!(format!("{sunday} 22:55:00"));
+        for day in [due, due + Duration::days(1)] {
+            let at = day + Duration::minutes(20);
+            self.dispatch(at).await?;
+            let before = self.evidence("在地群", &plan, day).await?;
+            let work = serde_json::from_value(before["work_item"].clone())?;
+            let monday = day != due;
+            let title = format!(
+                "每日新闻 · {}",
+                day.with_timezone(&Shanghai).format("%m月%d日")
+            );
+            let send = run_fixture(&self.s.store.pool, work, move |_, text| {
+                assert!(monday && text.starts_with(&title), "{text}");
+                Some(true)
+            });
+            let status = EDITION_TIME
+                .scope(at, fixtures(source.clone(), pick("late"), send))
+                .await?;
+            let after = self.evidence("在地群", &plan, day).await?;
+            if monday {
+                assert_eq!(status, "news_platform_confirmed");
+                assert_eq!(after["platform"], "sent");
+                assert_eq!(self.count().await?, 1);
+            } else {
+                assert_eq!(status, "news_no_valid_candidates");
+                assert!(after["edition"].is_null());
+                assert_eq!(self.count().await?, 0);
+            }
+        }
+        Ok(())
+    }
+
     async fn separate_editions(self: Arc<Self>) -> Result<()> {
         let pool = &self.s.store.pool;
         let ai_target: String =
@@ -482,5 +535,6 @@ async fn daily_news_sample_and_conversational_confirmation() -> Result<()> {
 #[tokio::test]
 #[ignore = "explicit disposable PostgreSQL required"]
 async fn daily_news_two_groups_three_slots_and_following_morning() -> Result<()> {
-    isolated(News::separate_editions).await
+    isolated(News::separate_editions).await?;
+    isolated(News::overnight).await
 }

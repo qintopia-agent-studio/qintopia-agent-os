@@ -58,13 +58,36 @@ impl Patch {
     }
 }
 
+impl Schedule {
+    // After a clock change the same local time can occur twice. Skip the
+    // entire business day, not just the first matching UTC instant.
+    pub(super) fn eligible(
+        &self,
+        mut next: DateTime<Utc>,
+        skip: Option<NaiveDate>,
+        reserved: &[NaiveDate],
+    ) -> Result<DateTime<Utc>> {
+        let zone = self.zone()?;
+        loop {
+            let day = next.with_timezone(&zone).date_naive();
+            if Some(day) != skip && !reserved.contains(&day) {
+                return Ok(next);
+            }
+            next = self.next(next)?;
+        }
+    }
+}
+
 pub(crate) async fn list(
     tx: &mut Tx<'_>,
     space: Uuid,
     binding: Uuid,
     version: i64,
 ) -> Result<Vec<Plan>> {
-    let rows=sqlx::query("SELECT DISTINCT ON (a.definition_key) a.definition_key,a.version,a.status,a.timezone,a.trigger_config,a.next_run_at,b.definition
+    let rows=sqlx::query("SELECT DISTINCT ON (a.definition_key) a.definition_key,a.version,a.status,a.timezone,a.trigger_config,a.next_run_at,b.definition,
+            ARRAY(SELECT e.business_date FROM qintopia_agent_os.daily_news_editions e
+                WHERE e.space_id=a.space_id AND e.plan_key=a.definition_key
+                  AND e.business_date >= (a.next_run_at AT TIME ZONE a.timezone)::date) AS reserved
         FROM qintopia_agent_os.automation_definition_versions a
         JOIN qintopia_agent_os.business_definition_versions b ON b.id=a.business_definition_id AND b.space_id=a.space_id AND b.definition_key=a.definition_key
         WHERE a.space_id=$1 AND a.definition_key LIKE 'daily\\_news.%' AND a.trigger_kind='schedule'
@@ -83,15 +106,12 @@ pub(crate) async fn list(
         input.settings.validate()?;
         let schedule = Schedule::read(&trigger, row.get("timezone"))?;
         let skip_date: Option<NaiveDate> = serde_json::from_value(trigger["skip_date"].clone())?;
-        let mut next_run_at: Option<DateTime<Utc>> = row.get("next_run_at");
-        // The dispatcher advances its own cron cursor. An exception further
-        // ahead may later coincide with that cursor. Show the next eligible
-        // edition to the administrator and leave the dispatcher's state alone.
-        if let (Some(next), Some(skipped)) = (next_run_at, skip_date) {
-            if next.with_timezone(&schedule.zone()?).date_naive() == skipped {
-                next_run_at = Some(schedule.next(next)?);
-            }
-        }
+        // Show only a deliverable occurrence. The dispatcher owns its cursor.
+        let reserved: Vec<NaiveDate> = row.try_get("reserved")?;
+        let next_run_at = row
+            .try_get::<Option<DateTime<Utc>>, _>("next_run_at")?
+            .map(|next| schedule.eligible(next, skip_date, &reserved))
+            .transpose()?;
         plans.push(Plan {
             key: row.get("definition_key"),
             version: row.get("version"),
@@ -223,24 +243,17 @@ pub(crate) async fn revise(
     plan.next_run_at = if plan.paused {
         None
     } else {
-        let mut next = plan.schedule.next(now)?;
-        loop {
-            let date = next.with_timezone(&zone).date_naive();
-            let reserved: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM qintopia_agent_os.daily_news_editions
-                WHERE space_id=$1 AND plan_key=$2 AND business_date=$3)",
-            )
-            .bind(space)
-            .bind(&plan.key)
-            .bind(date)
-            .fetch_one(&mut **tx)
-            .await?;
-            if plan.skip_date != Some(date) && !reserved {
-                break;
-            }
-            next = plan.schedule.next(next)?;
-        }
-        Some(next)
+        let next = plan.schedule.next(now)?;
+        let reserved: Vec<NaiveDate> = sqlx::query_scalar(
+            "SELECT business_date FROM qintopia_agent_os.daily_news_editions
+             WHERE space_id=$1 AND plan_key=$2 AND business_date >= $3",
+        )
+        .bind(space)
+        .bind(&plan.key)
+        .bind(next.with_timezone(&zone).date_naive())
+        .fetch_all(&mut **tx)
+        .await?;
+        Some(plan.schedule.eligible(next, plan.skip_date, &reserved)?)
     };
     Ok(plan)
 }

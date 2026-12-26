@@ -327,10 +327,11 @@ pub(super) async fn sample<'s>(
     );
     tx.rollback().await?;
     // Do not hold a tenant lock while waiting for the source/model.
-    let edition = daily_news::produce(s.clone(), turn.now, zone, Default::default(), true).await?;
+    let day = turn.now.with_timezone(&zone).date_naive();
+    let edition = daily_news::produce(s.clone(), turn.now, day, Default::default(), true).await?;
     ensure!(
         !edition.keys.is_empty()
-            && edition.oldest >= daily_news::cutoff(s, chrono::Utc::now(), zone),
+            && edition.oldest >= daily_news::cutoff(s, chrono::Utc::now(), day),
         "news_expired_content"
     );
     let (mut tx, version, now) = store.begin().await?;

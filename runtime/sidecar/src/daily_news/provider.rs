@@ -159,13 +159,14 @@ fn parse_edit(body: &[u8]) -> Result<Value> {
         .context("news_editor_invalid")?;
     let message = &data["choices"][0]["message"];
     ensure!(
-        data["choices"].as_array().is_some_and(|c| c.len() == 1)
+        data["error"].is_null()
+            && data["choices"].as_array().is_some_and(|c| c.len() == 1)
             && message["tool_calls"].is_null()
             && message["function_call"].is_null()
-            && matches!(
-                data["choices"][0]["finish_reason"].as_str(),
-                None | Some("stop")
-            ),
+            && message["refusal"].is_null()
+            && data["choices"][0]
+                .get("finish_reason")
+                .is_none_or(|reason| reason == "stop"),
         "news_editor_invalid"
     );
     parse_strict_bounded_str(
@@ -196,8 +197,7 @@ pub(crate) async fn fixtures<T>(
     future: impl std::future::Future<Output = T>,
 ) -> T {
     // Keep one clock across preview, confirmation and nested editor fixtures.
-    // Allow for the real DB guard against writing elapsed schedules, while
-    // keeping the same-day reschedule (+10 min) inside the test window.
+    // Allow for the real DB guard against writing elapsed schedules.
     let at = plans::PLAN_TIME
         .try_with(|at| *at)
         .unwrap_or_else(|_| Utc::now() + Duration::minutes(5));
@@ -226,15 +226,15 @@ pub(crate) fn ready(settings: &Settings) -> bool {
 pub(crate) async fn produce(
     s: Settings,
     now: DateTime<Utc>,
-    zone: Tz,
+    day: NaiveDate,
     history: HashSet<String>,
     preview: bool,
 ) -> Result<Edition> {
     s.validate()?;
     #[cfg(all(test, feature = "postgres-integration-tests"))]
     if let Ok((source, selection)) = SIMULATED.try_with(Clone::clone) {
-        let candidates = editor::select(list(&source)?, &s, now, zone, &history)?;
-        let edition = editor::render(&s, now, zone, &candidates, selection)?;
+        let candidates = editor::select(list(&source)?, &s, now, day, &history)?;
+        let edition = editor::render(&s, day, &candidates, selection)?;
         if let Ok(barrier) = AFTER_EDIT.try_with(Clone::clone) {
             barrier.wait().await;
             barrier.wait().await;
@@ -242,14 +242,14 @@ pub(crate) async fn produce(
         return Ok(edition);
     }
     let client = Client::load(resolve(&s)?)?;
-    produce_with(client, s, now, zone, history, preview).await
+    produce_with(client, s, now, day, history, preview).await
 }
 
 async fn produce_with(
     client: Client,
     s: Settings,
     now: DateTime<Utc>,
-    zone: Tz,
+    day: NaiveDate,
     history: HashSet<String>,
     preview: bool,
 ) -> Result<Edition> {
@@ -261,12 +261,12 @@ async fn produce_with(
     .await
     .context("news_source_failed")?
     .context("news_source_failed")??;
-    let candidates = editor::select(&raw, &s, now, zone, &history)?;
+    let candidates = editor::select(&raw, &s, now, day, &history)?;
     tokio::time::timeout(
         Timeout::from_secs(if preview { 5 } else { 35 }),
         tokio::task::spawn_blocking(move || {
             let selection = client.edit(&s, &candidates, preview)?;
-            editor::render(&s, now, zone, &candidates, selection)
+            editor::render(&s, day, &candidates, selection)
         }),
     )
     .await
@@ -339,7 +339,7 @@ mod tests {
             client,
             Settings::default().changed(&json!({"category":"ai"}))?,
             "2026-12-26T00:00:00Z".parse()?,
-            chrono_tz::Asia::Shanghai,
+            "2026-12-26".parse()?,
             HashSet::new(),
             false,
         );
@@ -355,6 +355,10 @@ mod tests {
             json!({"choices":[{"message":{"content":"{\"items\":[],\"items\":[]}"}}]}),
             json!({"choices":[{"message":{"content":"{}","tool_calls":[{}]}}]}),
             json!({"choices":[{"finish_reason":"length","message":{"content":"{}"}}]}),
+            json!({"choices":[{"finish_reason":false,"message":{"content":"{}"}}]}),
+            json!({"choices":[{"finish_reason":null,"message":{"content":"{}"}}]}),
+            json!({"choices":[{"message":{"content":"{}","refusal":"declined"}}]}),
+            json!({"error":{"message":"failed"},"choices":[{"message":{"content":"{}"}}]}),
         ] {
             assert!(parse_edit(&serde_json::to_vec(&bad)?).is_err());
         }

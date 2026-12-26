@@ -44,7 +44,7 @@ fn key(kind: &str, s: &str) -> String {
     format!("{kind}:{:x}", Sha256::digest(s.as_bytes()))
 }
 
-fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, zone: Tz) -> Option<Candidate> {
+fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> Option<Candidate> {
     let mut a: Article = serde_json::from_value(raw.clone()).ok()?;
     a.summary = a.summary.split_whitespace().collect::<Vec<_>>().join(" ");
     // Juhe reports wall-clock times, not the recipient's local time.
@@ -54,7 +54,7 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, zone: Tz) -> Option<
         .single()?
         .with_timezone(&Utc);
     if published > now
-        || published < cutoff(s, now, zone)
+        || published < cutoff(s, now, day)
         || (!matches!(s.feed.as_str(), "default" | "all") && s.feed != a.section)
         || a.id.is_empty()
         || a.id.len() > 80
@@ -145,7 +145,7 @@ pub(super) fn select(
     raw: &[Value],
     s: &Settings,
     now: DateTime<Utc>,
-    zone: Tz,
+    day: NaiveDate,
     history: &HashSet<String>,
 ) -> Result<Vec<Candidate>> {
     s.validate()?;
@@ -153,7 +153,7 @@ pub(super) fn select(
     let mut candidates = vec![];
     let mut valid = false;
     for item in raw {
-        let Some(a) = candidate(item, s, now, zone) else {
+        let Some(a) = candidate(item, s, now, day) else {
             continue;
         };
         valid = true;
@@ -189,8 +189,7 @@ struct Pick {
 // unsupported additions (including changed numbers) unrepresentable in the output.
 pub(super) fn render(
     s: &Settings,
-    now: DateTime<Utc>,
-    zone: Tz,
+    day: NaiveDate,
     candidates: &[Candidate],
     selection: Value,
 ) -> Result<Edition> {
@@ -199,12 +198,8 @@ pub(super) fn render(
     ensure!(result.items.len() <= s.limit, "news_editor_invalid");
     let mut seen = HashSet::new();
     let mut keys = vec![];
-    let mut oldest = now;
-    let mut body = format!(
-        "{} · {}",
-        s.template.title,
-        now.with_timezone(&zone).format("%m月%d日")
-    );
+    let mut oldest = DateTime::<Utc>::MAX_UTC;
+    let mut body = format!("{} · {}", s.template.title, day.format("%m月%d日"));
     let mut sources = String::new();
     let sep = if s.template.layout == "spaced" {
         "\n\n"

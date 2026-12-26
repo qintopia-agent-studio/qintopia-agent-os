@@ -27,6 +27,7 @@ pub(super) fn reject_generic(value: &Value, materialized: bool) -> Result<()> {
             );
             ensure!(
                 c["definition"]["capability_key"] != CAPABILITY
+                    && !mentions_news(&c["allowed_capabilities"])
                     && ["definition_key", "business_definition_key"]
                         .into_iter()
                         .all(|key| !c[key]
@@ -57,6 +58,27 @@ pub(crate) async fn check_generic_policy_isolation(
                 .unwrap_err()
                 .to_string(),
             "news_publication_requires_private_management"
+        );
+    }
+    // Even an unrelated generic business must not add news to its
+    // capability list. Parsing normalizes whitespace around each name.
+    let mut ordinary_business = json!({"summary":"模拟其他业务","changes":[{
+        "resource":"business_definition","definition_key":"ordinary","status":"draft",
+        "execution_mode":"deterministic","definition":{"capability_key":"erhua.qiwe_text_template","input":{}},
+        "allowed_capabilities":["erhua.qiwe_text_template"],"approval_policy":"space_admin_confirmation"
+    }]});
+    parse_and_validate_intent(ordinary_business.clone())?;
+    ordinary_business["changes"][0]["allowed_capabilities"] =
+        json!(["erhua.qiwe_text_template", format!(" {CAPABILITY} ")]);
+    for stored in [false, true] {
+        let result = if stored {
+            parse_and_validate_stored_intent(ordinary_business.clone())
+        } else {
+            parse_and_validate_intent(ordinary_business.clone())
+        };
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "news_plan_requires_private_management"
         );
     }
     let mut ordinary = parse_and_validate_intent(intent(json!({"identity":"本群新说明"})))?;

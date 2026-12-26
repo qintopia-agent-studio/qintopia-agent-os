@@ -6,6 +6,10 @@ fn now() -> DateTime<Utc> {
     "2026-12-28T00:00:00Z".parse().unwrap()
 }
 
+fn day() -> NaiveDate {
+    now().with_timezone(&Shanghai).date_naive()
+}
+
 fn article(n: usize) -> Value {
     json!({"id":format!("n{n}"),"title":format!("模拟进展：第 {n} 项公共服务"),
         "author_name":"模拟新闻台","url":format!("https://example.invalid/n/{n}"),
@@ -37,6 +41,19 @@ fn daily_news_schedule_round_trip_and_local_weekdays() -> Result<()> {
         schedule.next("2026-12-25T01:00:00Z".parse()?)?,
         "2026-12-26T01:00:00Z".parse::<DateTime<Utc>>()?
     );
+    let fallback = Schedule {
+        time: "01:30".into(),
+        timezone: "America/New_York".into(),
+        days: schedule.days.clone(),
+    };
+    let first: DateTime<Utc> = "2026-11-01T05:30:00Z".parse()?;
+    let second = first + Duration::hours(1);
+    let next_day = first + Duration::hours(25);
+    let day = first.date_naive();
+    assert_eq!(fallback.next(first)?, second);
+    assert_eq!(fallback.eligible(second, None, &[])?, second);
+    assert_eq!(fallback.eligible(first, Some(day), &[])?, next_day);
+    assert_eq!(fallback.eligible(second, None, &[day])?, next_day);
     schedule.time = "25:30".into();
     assert!(schedule.trigger().is_err());
     schedule.time = "09:00".into();
@@ -69,6 +86,8 @@ fn everyday_settings_are_partial_and_bounded() -> Result<()> {
         json!({"template":{"sources":"none"}}),
         json!({"template":{"raw":"override"}}),
         json!({"exclude":[""]}),
+        json!({"preference":"x\u{202e}y"}),
+        json!({"template":{"title":"a\u{2028}b"}}),
         json!({"chat_id":"other"}),
         json!({"feed":"unknown"}),
     ] {
@@ -82,7 +101,7 @@ fn candidate_checks_time_origin_ai_and_exclusions() -> Result<()> {
     let base = Settings::default();
     let history = HashSet::new();
     let valid = |v: &Value, s: &Settings| {
-        editor::select(std::slice::from_ref(v), s, now(), Shanghai, &history).is_ok()
+        editor::select(std::slice::from_ref(v), s, now(), day(), &history).is_ok()
     };
     for (key, value) in [
         ("url", "http://example.invalid"),
@@ -94,6 +113,8 @@ fn candidate_checks_time_origin_ai_and_exclusions() -> Result<()> {
         ("title", ""),
         ("author_name", ""),
         ("summary", "@所有人"),
+        ("author_name", "来源\u{2067}伪装"),
+        ("title", "模拟\u{202e}来源与标题"),
         ("id", "n/1"),
     ] {
         let mut row = article(1);
@@ -116,12 +137,12 @@ fn candidate_checks_time_origin_ai_and_exclusions() -> Result<()> {
     batch[0]["title"] = json!("模拟 railway 交通资讯");
     batch[1]["title"] = json!("New reagent for water sampling");
     batch[2]["title"] = json!("稀疏专家网络量化后可在手机上离线作答");
-    let choices = editor::select(&batch, &ai, now(), Shanghai, &HashSet::new())?;
-    let edited = editor::render(&ai, now(), Shanghai, &choices, json!({"items":[pick(3)]}))?;
+    let choices = editor::select(&batch, &ai, now(), day(), &HashSet::new())?;
+    let edited = editor::render(&ai, day(), &choices, json!({"items":[pick(3)]}))?;
     assert!(edited.text.contains("稀疏专家网络"));
     assert!(!edited.text.contains("railway") && !edited.text.contains("reagent"));
     assert!(
-        matches!(editor::render(&ai,now(),Shanghai,&choices,json!({"items":[]})),
+        matches!(editor::render(&ai,day(),&choices,json!({"items":[]})),
              Err(e) if e.to_string()=="news_editor_empty")
     );
     let mut row = article(1);
@@ -153,17 +174,17 @@ fn source_identity_title_and_history_are_independent() -> Result<()> {
         &[article(1), id, title, url],
         &s,
         now(),
-        Shanghai,
+        day(),
         &HashSet::new(),
     )?;
     assert_eq!(choices.len(), 1);
-    let edition = editor::render(&s, now(), Shanghai, &choices, json!({"items":[pick(1)]}))?;
+    let edition = editor::render(&s, day(), &choices, json!({"items":[pick(1)]}))?;
     assert_eq!(edition.keys.len(), 3);
     let history = edition.keys.into_iter().collect();
     assert!(
-        matches!(editor::select(&[article(1)],&s,now(),Shanghai,&history),Err(e) if e.to_string()=="news_edition_duplicate")
+        matches!(editor::select(&[article(1)],&s,now(),day(),&history),Err(e) if e.to_string()=="news_edition_duplicate")
     );
-    assert!(editor::select(&[article(2)], &s, now(), Shanghai, &history).is_ok());
+    assert!(editor::select(&[article(2)], &s, now(), day(), &history).is_ok());
     Ok(())
 }
 
@@ -184,32 +205,26 @@ fn syndicated_articles_match_across_titles_and_editions_without_merging_correcti
         &[original, reprint.clone(), corrected.clone()],
         &s,
         now(),
-        Shanghai,
+        day(),
         &HashSet::new(),
     )?;
-    let edition = editor::render(
-        &s,
-        now(),
-        Shanghai,
-        &choices,
-        json!({"items":[pick(1),pick(3)]}),
-    )?;
+    let edition = editor::render(&s, day(), &choices, json!({"items":[pick(1),pick(3)]}))?;
     assert_eq!(choices.len(), 2);
     assert!(edition.text.contains("第 3 项"));
     assert!(!edition.text.contains("模拟地方报"));
-    let first = editor::render(&s, now(), Shanghai, &choices, json!({"items":[pick(1)]}))?;
+    let first = editor::render(&s, day(), &choices, json!({"items":[pick(1)]}))?;
     let history = first.keys.into_iter().collect();
     assert!(
-        matches!(editor::select(&[reprint], &s, now(), Shanghai, &history), Err(e) if e.to_string()=="news_edition_duplicate")
+        matches!(editor::select(&[reprint], &s, now(), day(), &history), Err(e) if e.to_string()=="news_edition_duplicate")
     );
-    assert!(editor::select(&[corrected], &s, now(), Shanghai, &history).is_ok());
+    assert!(editor::select(&[corrected], &s, now(), day(), &history).is_ok());
     Ok(())
 }
 
 #[test]
 fn editor_cannot_add_words_numbers_links_or_targets() -> Result<()> {
     let s = Settings::default();
-    let choices = editor::select(&[article(1)], &s, now(), Shanghai, &HashSet::new())?;
+    let choices = editor::select(&[article(1)], &s, now(), day(), &HashSet::new())?;
     for selection in [
         json!({"items":[]}),
         json!({"items":[pick(2)]}),
@@ -219,9 +234,9 @@ fn editor_cannot_add_words_numbers_links_or_targets() -> Result<()> {
         json!({"items":[{"id":"n1","sentences":[0],"text":"变成 99 项"}]}),
         json!({"items":[{"id":"n1","sentences":[1,0]}]}),
     ] {
-        assert!(editor::render(&s, now(), Shanghai, &choices, selection).is_err());
+        assert!(editor::render(&s, day(), &choices, selection).is_err());
     }
-    let edition = editor::render(&s, now(), Shanghai, &choices, json!({"items":[pick(1)]}))?;
+    let edition = editor::render(&s, day(), &choices, json!({"items":[pick(1)]}))?;
     assert!(edition.text.contains("已公布 12 项服务。"));
     assert!(!edition.text.contains("另有"));
     assert!(edition
@@ -240,14 +255,13 @@ fn full_fifteen_item_template_and_short_edition() -> Result<()> {
         &(1..=16).map(article).collect::<Vec<_>>(),
         &s,
         now(),
-        Shanghai,
+        day(),
         &HashSet::new(),
     )?;
     let render = |n| {
         editor::render(
             &s,
-            now(),
-            Shanghai,
+            day(),
             &choices,
             json!({"items":(1..=n).map(pick).collect::<Vec<_>>()}),
         )

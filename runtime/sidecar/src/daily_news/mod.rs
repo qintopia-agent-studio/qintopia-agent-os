@@ -6,7 +6,7 @@ mod provider;
 mod tests;
 
 use anyhow::{ensure, Context, Result};
-use chrono::{DateTime, Datelike, Duration, NaiveTime, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Timelike, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -81,9 +81,16 @@ impl Default for Settings {
     }
 }
 
+// Keep the approved labels and source attribution readable in the same order
+// on screen as in the exact text bound to the receipt.
+pub(crate) fn display_control(c: char) -> bool {
+    c.is_control()
+        || matches!(c,'\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 fn clean(s: &str, max: usize) -> bool {
     s.chars().count() <= max
-        && !s.chars().any(char::is_control)
+        && !s.chars().any(display_control)
         && !s.contains("://")
         && !s.contains("@")
         && !s.contains("www.")
@@ -215,9 +222,8 @@ pub(crate) struct Edition {
     pub oldest: DateTime<Utc>,
 }
 
-pub(crate) fn cutoff(s: &Settings, now: DateTime<Utc>, zone: Tz) -> DateTime<Utc> {
-    let hrs = if now.with_timezone(&zone).weekday().number_from_monday() == 1 && s.monday_hours > 0
-    {
+pub(crate) fn cutoff(s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> DateTime<Utc> {
+    let hrs = if day.weekday().number_from_monday() == 1 && s.monday_hours > 0 {
         s.monday_hours
     } else {
         s.lookback_hours
