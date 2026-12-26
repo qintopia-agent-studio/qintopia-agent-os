@@ -82,6 +82,8 @@ class MemoryLedger:
             return {"assigned": (args["profile"], args["record"]) in self.assignments}
         if operation == "manual_context":
             text = self.message or args["manual"].get("native_message", {}).get("text")
+            if args["manual"]["rule"] == "automatic":
+                text = args["manual"]["message_id"]
             if text is None:
                 raise PermissionError
             return {"text": text, "evidence": str(uuid.UUID(int=1)), "evidence_hash": hashlib.sha256(text.encode()).hexdigest(), "governed": False}

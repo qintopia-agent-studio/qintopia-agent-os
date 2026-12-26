@@ -858,6 +858,74 @@ async fn assert_manual_receipts(
     let manual_target = format!("manual-{binding}");
     sqlx::query("INSERT INTO qintopia_agent_os.welcome_targets(source_instance,property_id,kind,display_name,namespace,conversation_ref,enabled) VALUES($1,'fixture-property','internal','模拟单条目标',$2,$3,true)")
         .bind(source).bind(format!("{source}/qiwe")).bind(&manual_target).execute(pool).await?;
+    // An assigned application can be handled internally before a PMS link exists.
+    let mut internal = staff.clone();
+    let linked: Uuid = sqlx::query_scalar(
+        "UPDATE qintopia_agent_os.welcome_cases SET application_id=NULL WHERE id=$1 RETURNING id",
+    )
+    .bind(case(f, 0))
+    .fetch_one(pool)
+    .await?;
+    internal["internal_only"] = json!(true);
+    internal["conversation"] = json!(manual_target);
+    internal["profile"] = json!("intake");
+    internal["authorization"] = json!({"scope":"assigned_work","owner":"silaoshi"});
+    internal["manual"] = json!({"rule":"automatic","platform":"workflow","chat_type":"task","chat_id":"application_intake","sender_id":"runner","message_id":format!("intake:{}","a".repeat(64))});
+    internal["operation"] = json!("manual_context");
+    let context = call(internal.clone()).await?;
+    internal["evidence"] = context["evidence"].clone();
+    internal["evidence_hash"] = context["evidence_hash"].clone();
+    internal["operation"] = json!("open");
+    let opened = call(internal.clone()).await?;
+    internal["work"] = opened["work"].clone();
+    internal["operation"] = json!("register");
+    internal["digest"] = digest.clone();
+    call(internal.clone()).await?;
+    internal["operation"] = json!("begin_upload");
+    assert_eq!(call(internal.clone()).await?["started"], true);
+    internal["operation"] = json!("finish_upload");
+    internal["attachment"] = json!("testtoken");
+    internal["artifact"] = call(internal.clone()).await?["artifact"].clone();
+    for part in ["notice", "image", "text"] {
+        internal["part"] = json!(part);
+        internal["content_hash"] = digest.clone();
+        internal["operation"] = json!("begin_manual");
+        let claim = call(internal.clone()).await?;
+        assert_eq!(claim["status"], "started");
+        let mut finish = internal.clone();
+        finish["operation"] = json!("finish_manual");
+        finish["delivery_work"] = claim["delivery_work"].clone();
+        finish["attempt"] = claim["attempt"].clone();
+        finish["outcome"] = json!("sent");
+        finish["receipt"] = json!(super::digest(b"test receipt"));
+        call(finish).await?;
+        assert_eq!(call(internal.clone()).await?["status"], "sent");
+    }
+    internal["operation"] = json!("open");
+    internal["profile"] = json!("silaoshi");
+    assert_eq!(call(internal.clone()).await?["work"], opened["work"]);
+    let mut revised = internal.clone();
+    revised["material"] = json!(super::digest(b"changed photo"));
+    let fresh = call(revised).await?;
+    assert_ne!(fresh["work"], opened["work"]);
+    assert!(fresh["known_attachments"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(super::digest(b"testtoken"))));
+    internal["operation"] = json!("manual_context");
+    assert!(call(internal.clone()).await.is_err());
+    internal["manual"] = json!({"rule":"requested_media","platform":"wecom","chat_type":"group","chat_id":manual_target,"sender_id":"operator","message_id":"fresh","native_message":{"id":Uuid::new_v4(),"text":"模拟索卡","observed":Utc::now().timestamp()}});
+    let request = call(internal.clone()).await?;
+    internal["evidence"] = request["evidence"].clone();
+    internal["evidence_hash"] = request["evidence_hash"].clone();
+    internal["operation"] = json!("begin_manual");
+    internal["part"] = json!("image");
+    assert_eq!(call(internal.clone()).await?["status"], "started");
+    assert_eq!(call(internal.clone()).await?["status"], "unknown");
+    internal["manual"]["message_id"] = json!("second");
+    assert_eq!(call(internal).await?["status"], "started");
+    sqlx::query("UPDATE qintopia_agent_os.welcome_cases SET application_id=(SELECT application_id FROM qintopia_agent_os.application_intake_states WHERE binding_id=$1 AND record_ref=$2) WHERE id=$3")
+        .bind(binding).bind(record).bind(linked).execute(pool).await?;
     let mut single = staff.clone();
     let message = Uuid::new_v4().to_string();
     single["conversation"] = json!(manual_target);
@@ -1165,10 +1233,11 @@ async fn shared_profile_ledger_reuses_card_and_fences_parts_after_unknown() -> R
     r["material"] = json!(super::digest(b"new version"));
     r["operation"] = json!("open");
     let revised = call(r.clone()).await?;
-    assert_eq!(
-        revised["known_attachments"],
-        json!([super::digest(b"fixtureToken")])
-    );
+    let known = revised["known_attachments"].as_array().unwrap();
+    assert_eq!(known.len(), 2);
+    for token in ["fixtureToken", "testtoken"] {
+        assert!(known.contains(&json!(super::digest(token.as_bytes()))));
+    }
     let mut other_cell = r.clone();
     other_cell["resource"] = json!(super::digest(b"separate cell"));
     assert_eq!(call(other_cell).await?["known_attachments"], json!([]));

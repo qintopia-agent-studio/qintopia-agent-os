@@ -14,7 +14,14 @@ from service import WelcomeError
 def reply_error(code):
     if code == "photo_too_large":
         return {"ok": False, "error": code, "message": "原照片超过 10 MiB，本次已停止发送。"}
-    return {"ok": False, "error": code}
+    messages = {
+        "unique_application_required": "未找到唯一申请，请提供具体的入住申请链接。",
+        "consent_required": "申请人未同意展示，已停止制卡和发图。",
+        "case_not_ready": "入住申请关联尚未核实，请先核对申请。",
+        "operation_unavailable": "暂时无法办理欢迎卡，请先核对飞书和渠道状态。",
+        "attachment_needs_review": "已有附件需要核对，本次未重复上传。",
+    }
+    return {"ok": False, "error": code, **({"message": messages[code]} if code in messages else {})}
 
 
 class WelcomeHost:
@@ -34,6 +41,12 @@ class WelcomeHost:
         try:
             data = arguments(request["arguments"])
             grant = ProfileGrant(self.grants_file, uid, request["profile"], request["token"], request["turn"], self.assigned)
+            if data["application_ref"].startswith("name:"):
+                subject = data["application_ref"][5:]
+                record = grant.resolve_name(subject, data["target"], self.service.provider)
+                if not record:
+                    return reply_error("unique_application_required")
+                data["application_ref"] = record
             grant(data["application_ref"])
             result = self.service.process(**data, authorize=grant)
             grant(data["application_ref"])

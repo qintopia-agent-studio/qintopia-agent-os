@@ -105,3 +105,95 @@
    未设置、工作流身份无制卡及发送授权，并核实旧制卡脚本与历史补发入口已冻结。分别给两位 Agent 绑定本人获指派的申请、原办理人及同一获准企微群。其他 Agent 默认无权。[原申请桥](../../workflows/silaoshi-daily-ops/README.md)
 5. 对首张获准办理的新申请，逐项核对原行附件、下载字节的 SHA-256、共享账本、临时 PNG 清理以及每个已获业务批准的投递回执。没有实际活动验收许可的渠道停在模拟验收或待批准状态。日常对账使用业务引用，原申请材料、图片和群凭据留在其原有访问范围。
 6. 需要回滚时，先停用新受理与新外发，保留 PostgreSQL 账本、待核对临时文件、迁移索引、飞书原件和原队列状态，恢复先前已审包与入口绑定。已提交或结果不明的投递逐项对账；确认没有双执行者、恢复范围内的记录也不会重发后，再恢复相应消费者。
+
+## 四老师内部运营群切换
+
+12 月 26 日变更仅允许全村人运营团队。
+
+此节取代旧脚本接线和新增申请暂停条款。
+
+社区、楼栋、岸岸及历史补发权限保持不变。
+
+### 准备环境
+
+从同一审阅发布安装后台、Sidecar、网关插件与申请桥。
+
+核对租户、物业、申请来源及四老师指派。
+
+登记专用 internal 目标，不能兼作正式欢迎目标或授权目标。
+
+保留旧任务和未决回执，停旧消费者，禁止旧通知脚本并行。
+
+### 飞书读取
+
+后台 feishu.hermes_home 指向服务账户可访问的隔离 Hermes 配置目录。
+
+用原机器人和 lark_profile 核对申请读取、创建时间、照片、附件追加与回读。
+
+不挂载个人主目录。
+
+先验证模拟行。
+
+### 常驻连接
+
+四老师网关独占 QINTOPIA_WELCOME_GATEWAY_CONFIG，私有 JSON 指定 socket、service_uid、conversation_ref。
+
+在 /run 下创建网关所有、仅办理服务组可进入的 2750 目录，随网关服务生命周期清理。
+
+后台的 wecom.gateway 指定同一 socket 路径和网关 uid。
+
+双方核对对端 UID，不配置脚本。
+
+服务与网关从同一版本切换。每次投递都要核对业务目标、固定群和内容类型，消息头含换行最多 1024 字节。超长、缺少换行或目标不符时拒绝投递，按原回执核对。
+
+核对固定 Hermes 版本的主动文字、图片上传与图片投递方法，核对实际群允许主动发送。
+
+缺少回执停办，禁止降级为另建连接。
+
+### 目标路由
+
+在 wecom.targets 分别设置 internal-auto、internal-ops、internal-media，同一登记 namespace 与 conversation_ref。
+
+均设 internal_only=true。常驻连接只接受以下三类内部目标，不能混入普通投递目标。自动和运营办理只交付文字或卡片，索取入口只交付卡片或原照片。
+
+manual_delivery 依次为 automatic、operations、requested_media。
+
+首项 allowed_profiles 仅允许 intake，另两项仅允许 silaoshi。
+
+首项 created_after_ms 使用切换时刻的 Unix 毫秒数。
+
+原行创建时间缺失时停办。
+
+### 入口授权
+
+人工入口按独立授权说明分别登记大羽和小客服。
+
+自动入口单独登记 intake 凭据与执行 UID，application_scope 为 assigned_work，assignment_profile 为 silaoshi，delivery 为 conditional。
+
+仅登记 workflow/task 的实际 source 和 runner。
+
+规则 automatic 为 true，send_targets 仅 internal-auto。
+
+私有 workflow_client 配置使用相同 source、runner、identity、credential_file、socket、server_uid，mode 为 send_if_allowed。
+
+target 为 internal-auto。
+
+### 启停顺序
+
+先切 application_intake 接入和人工入口，再按批准时刻设置 QINTOPIA_WELCOME_WORKFLOW_CONFIG 和 QINTOPIA_INTERNAL_CARD_ENABLE=1。
+
+核验申请桥只接收已签名记录引用，按飞书系统创建时间排除历史行。
+
+独立停自动时同时撤销 intake 授权并移除两个变量，保留申请接入。
+
+独立停人工时撤销对应人员授权，保留网关投递配置。
+
+### 验收与回退
+
+验收一条模拟新申请、撤回同意、附件回写、同消息重放、人工再次索卡和换图。
+
+逐件核对回执及随后入站回调。
+
+若异常，先关闭对应入口，保留账本和未决附件，按原发布标识回退。
+
+不得恢复独立连接或重放未知投递。

@@ -21,3 +21,6 @@ optional_env:
   - name: QINTOPIA_WELCOME_CARD_CREDENTIAL_FILE
     description: 此 Profile 独占的受保护凭据文件路径。
     password: false
+  - name: QINTOPIA_WELCOME_GATEWAY_CONFIG
+    description: 四老师常驻企微连接的本地投递配置路径，与人工工具开关独立。
+    password: false
