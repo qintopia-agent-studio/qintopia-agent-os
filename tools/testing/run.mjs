@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { batches, buildTests, hasCargoConfig } from "./cargo.mjs";
+import { batches, hasCargoConfig } from "./cargo.mjs";
 import {
   HarnessError,
   repoRoot,
@@ -113,10 +113,7 @@ async function business(selected) {
         { timeoutMs: 900000 }
       );
     }
-    const { binaries, failures, spent } = await buildTests(
-      hasCargoConfig(repoRoot, pythonEnvironment()) ? [] : selected
-    );
-    const plan = batches(selected, binaries);
+    const plan = batches(selected, hasCargoConfig(repoRoot, pythonEnvironment()));
     if (plan.some((batch) => batch.length > 1)) {
       const second = {
         runId: runId + "-2",
@@ -131,13 +128,10 @@ async function business(selected) {
     }
     for (const [index, worker] of workers.entries()) {
       if (wasInterrupted()) throw new HarnessError("Interrupted", 130);
-      worker.binaries = binaries;
       if (workers.length > 1)
         worker.tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "qt-"));
-      const count = plan.filter(
-        (batch) =>
-          batch[index]?.scenario.requires.includes("postgres") &&
-          !failures.has(batch[index].scenario.id)
+      const count = plan.filter((batch) =>
+        batch[index]?.scenario.requires.includes("postgres")
       ).length;
       if (!count) continue;
       const database = databaseSpec(worker);
@@ -152,8 +146,7 @@ async function business(selected) {
       console.log(
         `\n[${number}/${selected.length}] ${feature.name} · ${scenario.name}`
       );
-      const compileFailure = failures.get(scenario.id);
-      const usesDatabase = !compileFailure && scenario.requires.includes("postgres");
+      const usesDatabase = scenario.requires.includes("postgres");
       if (usesDatabase && worker.used) await resetDatabase(worker.database);
       if (usesDatabase) worker.used = true;
       if (wasInterrupted()) throw new HarnessError("Interrupted", 130);
@@ -162,18 +155,12 @@ async function business(selected) {
         scenario.id.replaceAll("/", "-") + ".xml"
       );
       const command = commandForScenario(feature, scenario, worker, junitFile);
-      const buildMs = spent.get(scenario.id) ?? 0;
-      const result =
-        compileFailure ??
-        (await runProcess(command.argv, {
-          env: command.env,
-          cwd: command.cwd,
-          timeoutMs: scenario.timeout_seconds * 1000 - buildMs,
-        }));
-      if (!compileFailure) result.durationMs += buildMs;
-      const counts = (!compileFailure
-        ? runCount(result, scenario.target.count_strategy, junitFile)
-        : null) ?? {
+      const result = await runProcess(command.argv, {
+        env: command.env,
+        cwd: command.cwd,
+        timeoutMs: scenario.timeout_seconds * 1000,
+      });
+      const counts = runCount(result, scenario.target.count_strategy, junitFile) ?? {
         total: 0,
         executed: 0,
         skipped: 0,
@@ -214,7 +201,6 @@ async function business(selected) {
       const record = {
         scenario_id: scenario.id,
         requires_postgres: scenario.requires.includes("postgres"),
-        ...(compileFailure ? { reason: compileFailure.launchError } : {}),
         name: scenario.name,
         status,
         counts,

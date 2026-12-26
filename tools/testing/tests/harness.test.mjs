@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { hasCargoConfig } from "../cargo.mjs";
+import { batches, hasCargoConfig } from "../cargo.mjs";
 import test from "node:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -191,8 +191,7 @@ test("a foreign database ownership marker prevents reset before any mutation", a
   await assert.rejects(resetDatabase(database), /marker mismatch; refusing reset/);
 });
 
-test("compile each repeated exact target once and execute individual filters", async () => {
-  const { buildTests, batches } = await import("../cargo.mjs");
+test("only pair adjacent exact Postgres tests and always use native Cargo", () => {
   const { catalog } = validateCatalog();
   const selected = selectScenarios(catalog)
     .filter(
@@ -201,111 +200,58 @@ test("compile each repeated exact target once and execute individual filters", a
         s.requires.includes("postgres") &&
         s.target.features?.join() === "postgres-integration-tests"
     )
-    .slice(0, 3);
-  assert.equal(selected.length, 3);
-  const binary = path.join(
-    repoRoot,
-    "runtime/sidecar/target/debug/deps/qintopia_message_sidecar-1234"
-  );
-  const artifact = JSON.stringify({
-    reason: "compiler-artifact",
-    profile: { test: true },
-    manifest_path: path.join(repoRoot, "runtime/sidecar/Cargo.toml"),
-    target: { kind: ["bin"], name: "qintopia-message-sidecar" },
-    executable: binary,
-  });
-  let calls = 0;
-  const { binaries } = await buildTests(selected, async (argv) => {
-    calls++;
-    assert.ok(argv.includes("--locked") && argv.includes("--no-run"));
-    assert.ok(argv.includes("postgres-integration-tests"));
-    return { code: 0, stdout: artifact };
-  });
-  assert.equal(calls, 1);
+    .slice(0, 5);
+  assert.equal(selected.length, 5);
+  const plan = batches(selected, false);
   assert.deepEqual(
-    batches(selected, binaries).map((x) => x.length),
-    [2, 1]
+    plan.map((b) => b.length),
+    [1, 2, 2]
   );
+  assert.deepEqual(plan.flat(), selected);
+  assert.ok(batches(selected, true).every((b) => b.length === 1));
   for (const { feature, scenario } of selected) {
-    const command = commandForScenario(feature, scenario, {
-      binaries,
-      runDir: "/tmp/test",
-      runId: "unit",
+    const { argv, env, cwd } = commandForScenario(feature, scenario, {
+      runId: "trial",
+      runDir: "/tmp/trial",
     });
-    assert.deepEqual(command.argv, [
-      binary,
+    assert.deepEqual(argv, [
+      "cargo",
+      "test",
+      "--locked",
+      "--manifest-path",
+      scenario.target.manifest,
+      "--features",
+      "postgres-integration-tests",
       scenario.target.filter,
-      ...scenario.target.args.slice(1),
+      ...scenario.target.args,
     ]);
-    assert.equal(command.cwd, path.join(repoRoot, "runtime/sidecar"));
+    assert.equal(env.QINTOPIA_TEST_SCENARIO_ID, scenario.id);
+    assert.equal(cwd, repoRoot);
   }
-  const mixed = structuredClone(selected);
-  mixed[1].scenario.target.features = [];
-  const { binaries: separate } = await buildTests(mixed, async () => ({
-    code: 0,
-    stdout: artifact,
-  }));
-  assert.equal(separate.has(mixed[1].scenario.id), false);
-  assert.deepEqual(
-    batches(mixed, separate).map((x) => x.length),
-    [1, 1, 1]
-  );
-  for (const stdout of [
-    artifact + "\n" + artifact,
-    artifact + "\nmacro diagnostic",
-    "null\n" + artifact,
+  for (const modify of [
+    (s) => {
+      s.executor = "unittest";
+    },
+    (s) => {
+      s.requires = ["rust"];
+    },
+    (s) => {
+      s.target.manifest = "another/Cargo.toml";
+    },
+    (s) => {
+      s.target.features = [];
+    },
+    (s) => {
+      s.target.args = ["--", "--include-ignored"];
+    },
   ]) {
-    const fallback = await buildTests(selected, async () => ({ code: 0, stdout }));
-    assert.equal(fallback.binaries.size, 0);
-    assert.equal(fallback.failures.size, 0);
-    assert.deepEqual(batches(selected, fallback.binaries).flat(), selected);
+    const mixed = structuredClone(selected.slice(0, 3));
+    modify(mixed[1].scenario);
+    assert.deepEqual(
+      batches(mixed, false).map((b) => b.length),
+      [1, 1, 1]
+    );
   }
-  const short = structuredClone(selected);
-  short[0].scenario.timeout_seconds = 1;
-  const firstId = short[0].scenario.id;
-  const overflow = await buildTests(short, async (argv, options) => {
-    assert.equal(options.timeoutMs, 1000);
-    return { code: null, outputTooLarge: true, durationMs: 480 };
-  });
-  assert.equal(overflow.binaries.size, 0);
-  assert.equal(overflow.failures.size, 0);
-  assert.deepEqual([...overflow.spent], [[firstId, 480]]);
-  for (const result of [
-    { code: null, timedOut: true, durationMs: 999 },
-    { code: 0, stdout: artifact, durationMs: 1000 },
-  ]) {
-    const budget = await buildTests(short, async () => result);
-    assert.equal(budget.binaries.size, 0);
-    assert.equal(budget.failures.size, 1);
-    assert.equal(budget.failures.get(firstId).timedOut, true);
-  }
-  const other = structuredClone(selected.slice(0, 2));
-  for (const { scenario } of other) {
-    scenario.target.features = [];
-    scenario.id += "-other";
-  }
-  const python = selectScenarios(catalog).find(
-    ({ scenario }) => scenario.executor === "unittest"
-  );
-  const partial = await buildTests([...selected, python, ...other], async (argv) =>
-    argv.includes("postgres-integration-tests")
-      ? { code: 101, stderr: "test build error" }
-      : { code: 0, stdout: artifact }
-  );
-  assert.deepEqual(
-    [...partial.binaries.keys()],
-    other.map((x) => x.scenario.id)
-  );
-  assert.deepEqual(
-    [...partial.failures.keys()],
-    selected.map((x) => x.scenario.id)
-  );
-  for (const failure of partial.failures.values())
-    assert.match(failure.stderr, /test build error/);
-  await assert.rejects(
-    buildTests(selected, async () => ({ code: null, interrupted: true })),
-    { code: 130 }
-  );
 });
 
 test("local and inherited Cargo settings retain Cargo's own launcher", () => {

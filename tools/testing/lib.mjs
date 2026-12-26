@@ -734,13 +734,6 @@ export function commandForScenario(feature, scenario, runContext, junitFile) {
     );
   }
   let argv;
-  const binary = runContext.binaries?.get(scenario.id);
-  if (binary && scenario.executor === "cargo") {
-    const cwd = path.resolve(repoRoot, path.dirname(target.manifest));
-    env.CARGO_MANIFEST_DIR = cwd;
-    env.CARGO_MANIFEST_PATH = path.resolve(repoRoot, target.manifest);
-    return { argv: [binary, target.filter, ...target.args.slice(1)], cwd, env };
-  }
   if (scenario.executor === "pytest") {
     argv = [
       venvPython,
