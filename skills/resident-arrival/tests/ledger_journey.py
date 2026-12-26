@@ -53,10 +53,15 @@ class Provider(FeishuWelcomeStore):
         self.photo_field = "照片"
         self.intake = load_intake()
 
-    def _read_row(self, record):
-        item = self.contexts[record]
-        fields = {"花名": "模拟" + record, "自我介绍": "喜欢散步，期待认识朋友。", "手机号码": "13800138000"}
-        return fields, {"valid": True, "consent_active": True, "field_hash": item["field_hash"]}
+    def _read_row(self, record, *, include_fields=False):
+        fields = {"花名": "模拟" + record, "姓名": "模拟登记名", "自我介绍": "喜欢散步，期待认识朋友。",
+                  "手机号码": "13800138000", "允许公开": True}
+        config = {"fields": {"nickname": "花名", "name": "姓名", "phone": "手机号码", "consent": "允许公开"},
+                  "consent_value": True}
+        raw = {"code": 0, "data": {"record": {"record_id": record, "fields": fields}}}
+        observed = self.intake.projection(raw, record, config, include_fields=include_fields)
+        assert observed["field_hash"] == self.contexts[record]["field_hash"]
+        return fields, observed
 
     def _field_files(self, record, field):
         assert record in self.contexts and field == self.card_field

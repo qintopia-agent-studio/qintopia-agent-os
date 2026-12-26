@@ -11,7 +11,7 @@ from datetime import date
 
 from arrival_access import ArrivalError, RouteNotAuthorized, confirmed_receipt, peer_uid, qiwe_targets, unique_json
 
-FIELDS = ("花名", "姓名", "自我介绍", "你的家乡", "专业|职业", "兴趣爱好是", "您最期待在社区入住期间获得什么")
+FIELDS = ("自我介绍", "你的家乡", "专业|职业", "兴趣爱好是", "您最期待在社区入住期间获得什么")
 SENSITIVE = re.compile(
     r"(?:电话|手机|身份证|证件|护照|银行卡|支付宝|付款|支付|内部|备注|密码|微信|联系方式|https?://|www\.|@|"
     r"(?:\+?\d[\s()\-]*){7,}|\b\d{17}[\dXx]\b)", re.I)
@@ -24,12 +24,18 @@ def safe_text(value, limit=180):
     return text if len(text) <= limit else text[:limit].rstrip() + "…"
 
 
+def public_name(material):
+    # Never fall back from an unsafe nickname to a private full name.
+    raw = material.get("花名") or material.get("姓名")
+    return safe_text(raw) if isinstance(raw, str) and len(raw) <= 180 else ""
+
+
 def compose(material, arrival_date):
     expected = date.fromisoformat(arrival_date)
     if expected.isoformat() != arrival_date:
         raise ArrivalError("arrival_date_required")
     fields = {key: safe_text(material.get(key)) for key in FIELDS}
-    name = fields["花名"] or fields["姓名"] or "一位新伙伴"
+    name = public_name(material) or "一位新伙伴"
     pieces = [f"{name}预计于{expected.year}年{expected.month}月{expected.day}日入住。"]
     for key, label in (("自我介绍", "自我介绍"), ("你的家乡", "家乡"), ("专业|职业", "专业／职业"),
                        ("兴趣爱好是", "兴趣爱好"), ("您最期待在社区入住期间获得什么", "入住期待")):
@@ -53,7 +59,7 @@ class Ledger:
     def step(self, operation, **data):
         try:
             proc = subprocess.run([str(self.binary), "resident-arrival-ledger"], cwd="/",
-                                  input=json.dumps({"operation": operation, **data}, allow_nan=False).encode(),
+                                  input=json.dumps({"operation": operation, **data}, allow_nan=False, ensure_ascii=False).encode(),
                                   capture_output=True, timeout=30, env=self.environment, check=False)
             if proc.returncode or len(proc.stdout) > 65536:
                 raise ArrivalError("ledger_unavailable")
@@ -167,7 +173,7 @@ class ArrivalService:
         return current
 
     def source(self, current):
-        value = self.provider.arrival_material(current["record"])
+        value = self.provider.arrival_material(current["record"], formal=current.get("phase") == "formal")
         if (value["consent"] is not True or value["field_hash"] != current["field_hash"]
                 or value["resource_sha256"] != current["resource_sha256"]):
             raise ArrivalError("source_changed")
@@ -208,14 +214,14 @@ class ArrivalService:
         return current
 
     def prepare_formal(self, current, grant, source):
-        material = source["material"]
-        name = safe_text(material.get("花名")) or safe_text(material.get("姓名")) or "新伙伴"
+        name = public_name(source["material"]) or "新伙伴"
         observed = None
         if isinstance(self.sender, QiWeSender):
             self.authorize(grant, current)
             observed = self.sender.member_observation(current["target"], current["member"]["hash"])
         result = self.ledger.step("prepare_formal", profile=self.authorize(grant, current), case_ref=current["case_ref"],
-                                  phase="formal", basis_hash=current["basis_hash"], display_name=name, member_observed_at=observed)
+                                  phase="formal", basis_hash=current["basis_hash"], display_name=name, member_observed_at=observed,
+                                  verification_fields=source["verification_fields"])
         if result.get("status") == "awaiting_approval":
             return None
         if (result.get("status") != "ready" or not result.get("proof_hash") or not result.get("text")
@@ -289,7 +295,8 @@ class ArrivalService:
                     content = formal["text"] if formal else compose(source["material"], current["arrival_date"])
                     content_hash = sha(content.encode())
                 data = {"profile": self.authorize(grant, current), "case_ref": case_ref, "part": part, "phase": phase}
-                proof = {k: formal[k] for k in ("display_name", "proof_hash")} if formal else {}
+                proof = {"display_name": formal["display_name"], "proof_hash": formal["proof_hash"],
+                         "verification_fields": source["verification_fields"]} if formal else {}
                 started = self.ledger.step("begin", **data, **proof, basis_hash=current["basis_hash"],
                                            content_hash=content_hash, artifact=artifact)
                 if started["status"] == "sent":

@@ -83,11 +83,16 @@ pub(super) async fn check_history(
 ) -> Result<Value> {
     // Read after locking the case. The legacy sender also locks the same case
     // before checking route ownership. No action in another building is replayed.
-    let rows=sqlx::query("SELECT a.target_id,a.phase,a.part,a.status,a.foundation_basis
+    let epoch = destination["epoch"]
+        .as_i64()
+        .ok_or_else(|| anyhow!("source_changed"))?;
+    let rows=sqlx::query("SELECT a.target_id,a.phase,a.part,a.status,a.foundation_basis,a.execution_epoch
         FROM qintopia_agent_os.welcome_actions a JOIN qintopia_agent_os.welcome_targets t ON t.id=a.target_id
-        WHERE a.case_id=$1 AND t.kind='building' AND a.status IN ('claimed','sending','unknown','succeeded','failed')
+        WHERE a.case_id=$1 AND t.kind='building' AND (a.status IN ('claimed','sending','unknown','succeeded','failed')
+            OR (a.phase='formal' AND a.status='retryable' AND a.execution_epoch<>$2
+                AND a.foundation_basis ? 'arrival_destination'))
         FOR SHARE OF a")
-        .bind(case).fetch_all(&mut **tx).await?;
+        .bind(case).bind(epoch).fetch_all(&mut **tx).await?;
     let mut parts = json!({});
     for row in rows {
         let phase: &str = row.get("phase");
@@ -95,6 +100,21 @@ pub(super) async fn check_history(
         let basis: Value = row
             .get::<Option<Value>, _>("foundation_basis")
             .unwrap_or_default();
+        if state == "retryable" {
+            // A new event may replace only the epoch. A different route, stay
+            // or target must not evade the old action via a new key.
+            let old_epoch: i64 = row.get("execution_epoch");
+            let mut expected = destination.clone();
+            expected["epoch"] = json!(old_epoch);
+            ensure!(
+                formal
+                    && old_epoch < epoch
+                    && basis["arrival_destination"] == expected
+                    && json!(row.get::<Uuid, _>("target_id")) == destination["target"],
+                "changed_stay_requires_review"
+            );
+            continue;
+        }
         ensure!(
             json!(row.get::<Uuid, _>("target_id")) == destination["target"]
                 && (basis["arrival_destination"].is_null()
@@ -128,6 +148,40 @@ pub(super) async fn check_history(
     Ok(parts)
 }
 
+// Recompute the existing intake fingerprint from the private host's current
+// read. Only the permitted display string may reach the rendered artifact.
+// Never put verification_fields in work items, proofs, logs or responses.
+fn verified_name<'a>(req: &'a Request, current: &Value) -> Result<&'a str> {
+    let fields = req
+        .verification_fields
+        .as_ref()
+        .filter(|v| v.is_object())
+        .ok_or_else(|| anyhow!("source_changed"))?;
+    let observed = json!({"fields":fields, "valid":true, "consent_active":true});
+    ensure!(
+        digest(&serde_json::to_vec(&observed)?) == current["field_hash"],
+        "source_changed"
+    );
+    let name = req
+        .display_name
+        .as_deref()
+        .ok_or_else(|| anyhow!("invalid_request"))?;
+    let expected = ["nickname", "name"]
+        .iter()
+        .filter_map(|key| fields[*key].as_str())
+        .find(|s| !s.trim().is_empty())
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "));
+    ensure!(
+        name == "新伙伴"
+            || (!name.is_empty()
+                && name.chars().count() <= 180
+                && !name.chars().any(char::is_control)
+                && expected.as_deref() == Some(name)),
+        "source_changed"
+    );
+    Ok(name)
+}
+
 async fn approved_pair(
     pool: &PgPool,
     tx: &mut Transaction<'_, Postgres>,
@@ -146,15 +200,7 @@ async fn approved_pair(
     let space: Uuid = serde_json::from_value(current["scope_id"].clone())?;
     let image: Uuid = serde_json::from_value(current["card"]["artifact"].clone())
         .map_err(|_| anyhow!("source_changed"))?;
-    let name = req
-        .display_name
-        .as_deref()
-        .filter(|name| {
-            !name.trim().is_empty()
-                && name.chars().count() <= 181
-                && !name.chars().any(char::is_control)
-        })
-        .ok_or_else(|| anyhow!("invalid_request"))?;
+    let name = verified_name(req, current)?;
     if req.operation == "prepare_formal" {
         observe_member(tx, scope, req, current).await?;
     }
@@ -312,14 +358,25 @@ pub(super) async fn begin(
     )
     .await?;
     let attempt = Uuid::new_v4();
+    // Only our own pre-channel not_sent result can cross an epoch. Require
+    // the original attempt's audit and unchanged content, then replace the
+    // fence and attempt together under the existing action and work key.
     let updated=sqlx::query("INSERT INTO qintopia_agent_os.welcome_actions
         (case_id,target_id,phase,part,work_item_id,approval_id,target_version,execution_epoch,status,fence,attempt_id,artifact_id,foundation_basis)
         VALUES ($1,$2,'formal',$3,$4,$5,$6,$7,'sending',1,$8,$9,$10)
         ON CONFLICT(case_id,phase,target_id,part) DO UPDATE SET approval_id=EXCLUDED.approval_id,publish_grant_id=NULL,publish_grant_version=NULL,
-            target_version=EXCLUDED.target_version,status='sending',fence=welcome_actions.fence+1,attempt_id=EXCLUDED.attempt_id,
+            target_version=EXCLUDED.target_version,execution_epoch=EXCLUDED.execution_epoch,
+            status='sending',fence=welcome_actions.fence+1,attempt_id=EXCLUDED.attempt_id,
             artifact_id=EXCLUDED.artifact_id,foundation_basis=EXCLUDED.foundation_basis,version=welcome_actions.version+1
         WHERE welcome_actions.status IN ('prepared','cancelled','retryable') AND welcome_actions.work_item_id=EXCLUDED.work_item_id
-            AND welcome_actions.execution_epoch=EXCLUDED.execution_epoch")
+            AND (welcome_actions.execution_epoch=EXCLUDED.execution_epoch OR (
+                welcome_actions.status='retryable' AND welcome_actions.execution_epoch<EXCLUDED.execution_epoch
+                AND welcome_actions.receipt_hash IS NULL AND welcome_actions.foundation_basis ? 'arrival_destination'
+                AND welcome_actions.foundation_basis->'arrival_content'=EXCLUDED.foundation_basis->'arrival_content'
+                AND EXISTS(SELECT 1 FROM qintopia_agent_os.work_item_events e
+                    WHERE e.work_item_id=welcome_actions.work_item_id AND e.event_type='arrival_formal_result'
+                    AND e.actor_type='system' AND e.data->>'status'='retryable'
+                    AND e.data->>'attempt'=welcome_actions.attempt_id::text AND e.data->>'part'=welcome_actions.part)))")
         .bind(case).bind(target).bind(part).bind(work).bind(basis["approval_ref"].as_str().map(Uuid::parse_str).transpose()?)
         .bind(current["destination"]["target_version"].as_i64()).bind(current["destination"]["epoch"].as_i64())
         .bind(attempt).bind(artifact).bind(&basis).execute(&mut **tx).await?;

@@ -147,7 +147,7 @@ class FeishuWelcomeStore:
         return ["base", operation, "--base-token", self.base, "--table-id", self.table,
                 "--record-id", checked_record(record)]
 
-    def _read_row(self, record):
+    def _read_row(self, record, *, include_fields=False):
         # The intake service hashes the official GET record representation, not the
         # normalized cells returned by +record-get. Use that exact form and projection.
         path = f"/open-apis/bitable/v1/apps/{self.base}/tables/{self.table}/records/{checked_record(record)}"
@@ -157,7 +157,7 @@ class FeishuWelcomeStore:
             payload = reply["data"]
             raw = payload if "code" in payload else {"code": 0, "data": payload}
         try:
-            observed = self.intake.projection(raw, record, self.intake_config)
+            observed = self.intake.projection(raw, record, self.intake_config, include_fields=include_fields)
         except (ValueError, TypeError, AttributeError, KeyError):
             raise WelcomeError("source_changed") from None
         return raw["data"]["record"]["fields"], observed
@@ -189,8 +189,8 @@ class FeishuWelcomeStore:
                 and type(rows[0].get("created_time")) is int, "case_not_ready")
         return rows[0]["created_time"] > cutoff
 
-    def arrival_material(self, record):
-        fields, observed = self._read_row(record)
+    def arrival_material(self, record, *, formal=False):
+        fields, observed = self._read_row(record, include_fields=formal)
         consent = observed["valid"] and observed["consent_active"]
         material = {}
         if consent:
@@ -206,8 +206,13 @@ class FeishuWelcomeStore:
             photos = attachment_cells(fields.get(self.photo_field))
             revision = self.intake.fingerprint({"consent": True, "material": {key: material[key] for key in CARD_FIELDS},
                                                 "photo_token": photos[0][0] if photos else None})
-        return {"consent": consent, "material": material, "field_hash": observed["field_hash"],
-                "resource_sha256": self.resource_sha256, "card_material": revision}
+        result = {"consent": consent, "material": material, "field_hash": observed["field_hash"],
+                  "resource_sha256": self.resource_sha256, "card_material": revision}
+        if formal and consent:
+            # Only the private ledger verifies this projection against the intake
+            # digest. Never add it to material, tool arguments, logs or messages.
+            result["verification_fields"] = observed["fields"]
+        return result
 
     def arrival_attachments(self, record):
         return [hashlib.sha256(token.encode()).hexdigest() for token, _ in self._field_files(record, self.card_field)]

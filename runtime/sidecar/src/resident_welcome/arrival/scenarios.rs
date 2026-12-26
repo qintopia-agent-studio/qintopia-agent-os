@@ -4,17 +4,28 @@ use super::*;
 async fn prepare(f: &Fixture, n: usize) -> Result<Value> {
     let c = context(f, n).await?;
     assert_eq!(c["phase"], "formal");
-    request(f,n,json!({"operation":"prepare_formal","phase":"formal","basis_hash":c["basis_hash"],"display_name":"模拟小禾"})).await
+    let record = format!("recArrival{n}");
+    request(
+        f,
+        n,
+        json!({"operation":"prepare_formal","phase":"formal","basis_hash":c["basis_hash"],
+        "display_name":format!("模拟{record}"),"verification_fields":verification_fields(&record)}),
+    )
+    .await
 }
 
 async fn image_request(f: &Fixture, n: usize) -> Result<Value> {
     let c = context(f, n).await?;
     let pair = prepare(f, n).await?;
     assert_eq!(pair["status"], "ready");
-    assert_eq!(pair["text"], "欢迎 模拟小禾 来到社区，一起从容生活。");
+    assert_eq!(
+        pair["text"],
+        format!("欢迎 模拟recArrival{n} 来到社区，一起从容生活。")
+    );
     Ok(
         json!({"operation":"begin","phase":"formal","part":"image","basis_hash":c["basis_hash"],
-        "display_name":"模拟小禾","proof_hash":pair["proof_hash"],"artifact":c["card"]["artifact"],"content_hash":c["card"]["digest"]}),
+        "display_name":format!("模拟recArrival{n}"),"verification_fields":verification_fields(&format!("recArrival{n}")),
+        "proof_hash":pair["proof_hash"],"artifact":c["card"]["artifact"],"content_hash":c["card"]["digest"]}),
     )
 }
 
@@ -38,6 +49,29 @@ pub(super) async fn formal_receipts(f: &Fixture) -> Result<()> {
             .is_err()
     );
     let args = image_request(f, 1).await?;
+    // An authorized caller still cannot substitute a group nickname, a
+    // private registered name or a different application for the public alias.
+    for wrong_name in ["模拟群昵称", "模拟登记名"] {
+        let mut forged = args.clone();
+        forged["operation"] = json!("prepare_formal");
+        forged["display_name"] = json!(wrong_name);
+        assert_eq!(
+            request(f, 1, forged).await.unwrap_err().to_string(),
+            "source_changed"
+        );
+    }
+    let mut wrong_fields = args.clone();
+    wrong_fields["verification_fields"]["phone"] = json!("different");
+    assert_eq!(
+        request(f, 1, wrong_fields).await.unwrap_err().to_string(),
+        "source_changed"
+    );
+    let mut missing = args.clone();
+    missing
+        .as_object_mut()
+        .unwrap()
+        .remove("verification_fields");
+    assert!(request(f, 1, missing).await.is_err());
     let mut text_first = args.clone();
     text_first["part"] = json!("text");
     assert_eq!(
@@ -57,6 +91,17 @@ pub(super) async fn formal_receipts(f: &Fixture) -> Result<()> {
     close["outcome"] = json!("not_sent");
     assert!(request(f, 1, close).await.is_err());
     assert!(f.welcome.reconcile_case(case(f, 1)).await?.is_empty());
+    bump_epoch(f).await?;
+    event(
+        f,
+        1,
+        "pms.stay.checked_in",
+        "live",
+        StayState::InHouse,
+        None,
+    )
+    .await?;
+    assert!(context(f, 1).await.is_err());
     Ok(())
 }
 
@@ -91,7 +136,8 @@ pub(super) async fn approval_and_membership() -> Result<()> {
         "current_target_membership_required"
     );
     let before = context(&f, 0).await?;
-    let mut args = json!({"operation":"prepare_formal","phase":"formal","basis_hash":before["basis_hash"],"display_name":"模拟小禾",
+    let mut args = json!({"operation":"prepare_formal","phase":"formal","basis_hash":before["basis_hash"],
+        "display_name":"模拟recArrival0","verification_fields":verification_fields("recArrival0"),
         "member_observed_at":Utc::now()-Duration::minutes(2)});
     assert_eq!(
         request(&f, 0, args.clone()).await.unwrap_err().to_string(),
@@ -221,9 +267,62 @@ async fn formal_without_preview(f: &Fixture) -> Result<()> {
         request(f, 1, cancelled.clone()).await?["status"],
         "prepared"
     );
+    let retry = request(f, 1, args.clone()).await?;
+    assert_ne!(retry["attempt"], first["attempt"]);
+    cancelled["attempt"] = retry["attempt"].clone();
+    assert_eq!(
+        request(f, 1, cancelled.clone()).await?["status"],
+        "prepared"
+    );
+    // A new epoch needs its own qualifying event. Neither the old request
+    // nor the historical correction is an admissible retry.
+    bump_epoch(f).await?;
+    assert!(request(f, 1, args.clone()).await.is_err());
+    event(
+        f,
+        1,
+        "pms.stay.checked_in",
+        "historical_correction",
+        StayState::InHouse,
+        None,
+    )
+    .await?;
+    assert!(context(f, 1).await.is_err());
+    event(
+        f,
+        1,
+        "pms.stay.checked_in",
+        "live",
+        StayState::InHouse,
+        None,
+    )
+    .await?;
+    assert!(request(f, 1, args).await.is_err());
+    let args = image_request(f, 1).await?;
+    // A retryable flag by itself is insufficient. Only the exact
+    // previous attempt can supply evidence of a pre-channel stop.
+    let pool = &f.welcome.pool;
+    let mut tx = pool.begin().await?;
+    let mut req = args.clone();
+    req["case_ref"] = json!(case(f, 1));
+    req["profile"] = json!("erhua");
+    let changed = sqlx::query(
+        "UPDATE qintopia_agent_os.welcome_actions SET attempt_id=gen_random_uuid()
+        WHERE case_id=$1 AND status='retryable' AND part='image' AND phase='formal'",
+    )
+    .bind(case(f, 1))
+    .execute(&mut *tx)
+    .await?;
+    assert_eq!(changed.rows_affected(), 1);
+    let err =
+        crate::resident_welcome::arrival::fixture_formal_begin(pool, &mut tx, &f.tenant, &req)
+            .await
+            .unwrap_err();
+    assert_eq!(err.to_string(), "arrival_phase_conflict");
+    tx.rollback().await?;
     let second = request(f, 1, args.clone()).await?;
     assert_eq!(second["status"], "started");
-    assert_ne!(first["attempt"], second["attempt"]);
+    assert_ne!(retry["attempt"], second["attempt"]);
     cancelled["outcome"] = json!("sent");
     cancelled["receipt"] = json!(digest(b"stale"));
     assert!(request(f, 1, cancelled).await.is_err());
@@ -232,7 +331,7 @@ async fn formal_without_preview(f: &Fixture) -> Result<()> {
     request(f, 1, sent.clone()).await?;
     request(f, 1, sent).await?;
     let changed = json!({"operation":"prepare_formal","phase":"formal",
-        "basis_hash":args["basis_hash"],"display_name":"模拟小满"});
+        "basis_hash":args["basis_hash"],"display_name":"新伙伴","verification_fields":args["verification_fields"]});
     assert_eq!(
         request(f, 1, changed).await.unwrap_err().to_string(),
         "source_changed"
@@ -267,7 +366,8 @@ async fn resume_same_welcome(f: &Fixture, current: &Value, image_attempt: Uuid) 
     let ready = prepare(f, 1).await?;
     assert_eq!(ready["status"], "ready");
     let mut args = json!({"operation":"begin","phase":"formal","part":"text",
-        "basis_hash":current["basis_hash"],"display_name":"模拟小禾","proof_hash":ready["proof_hash"],
+        "basis_hash":current["basis_hash"],"display_name":"模拟recArrival1","proof_hash":ready["proof_hash"],
+        "verification_fields":verification_fields("recArrival1"),
         "content_hash":digest(ready["text"].as_str().unwrap().as_bytes())});
     f.welcome
         .foundation_revoke_approval(&f.tenant, steward, id(&approval["approval_ref"]), 1)
@@ -298,6 +398,35 @@ async fn resume_same_welcome(f: &Fixture, current: &Value, image_attempt: Uuid) 
     .fetch_one(&f.welcome.pool)
     .await?;
     assert_eq!(original, image_attempt);
+    let leaked: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_actions a
+         JOIN qintopia_agent_os.work_items w ON w.id=a.work_item_id
+         JOIN qintopia_agent_os.artifacts art ON art.id=a.artifact_id
+         LEFT JOIN qintopia_agent_os.work_item_events e ON e.work_item_id=w.id
+         WHERE a.case_id=$1 AND concat_ws(' ',a.foundation_basis::text,w.payload::text,
+            w.metadata::text,art.content_text,e.data::text) ~ '13800138000|模拟登记名|verification_fields')",
+    )
+    .bind(case(f, 1))
+    .fetch_one(&f.welcome.pool)
+    .await?;
+    assert!(!leaked);
+    bump_epoch(f).await?;
+    event(
+        f,
+        1,
+        "pms.stay.checked_in",
+        "live",
+        StayState::InHouse,
+        None,
+    )
+    .await?;
+    assert!(context(f, 1).await.is_err());
+    Ok(())
+}
+
+async fn bump_epoch(f: &Fixture) -> Result<()> {
+    sqlx::query("UPDATE qintopia_agent_os.welcome_sources SET execution_epoch=execution_epoch+1 WHERE source_instance=$1")
+        .bind(f.seed["source"].as_str()).execute(&f.welcome.pool).await?;
     Ok(())
 }
 
@@ -329,8 +458,7 @@ pub(super) async fn old_entry_and_epoch() -> Result<()> {
         context(&f, 0).await.unwrap_err().to_string(),
         "arrival_phase_conflict"
     );
-    sqlx::query("UPDATE qintopia_agent_os.welcome_sources SET execution_epoch=execution_epoch+1 WHERE source_instance=$1")
-        .bind(f.seed["source"].as_str()).execute(pool).await?;
+    bump_epoch(&f).await?;
     assert!(context(&f, 1).await.is_err());
     event(
         &f,
@@ -372,7 +500,7 @@ pub(super) async fn application(f: &Fixture, n: usize) -> Result<()> {
         .application_read_open(binding, "resident-application", &record)
         .await?;
     let saved=f.people.application_read_save(binding,"resident-application",&record,id(&read["read_token"]),
-        &serde_json::from_value(json!({"field_hash":digest(b"simulated public fields"),"identity_hash":digest(b"simulated identity"),"valid":true,"consent_active":true,"source_version":null}))?).await?;
+        &serde_json::from_value(json!({"field_hash":application_hash(&format!("recArrival{n}")),"identity_hash":digest(&serde_json::to_vec(&json!({"name":"模拟登记名","nickname":format!("模拟{record}"),"phone":"13800138000"}))?),"valid":true,"consent_active":true,"source_version":null}))?).await?;
     let app = id(&saved["application"]);
     let works: Vec<Uuid> = serde_json::from_value(saved["work_items"].clone())?;
     sqlx::query("UPDATE qintopia_agent_os.work_items SET purpose='application_review',metadata=metadata||jsonb_build_object('local_only',false) WHERE id=ANY($1)")
@@ -400,7 +528,7 @@ pub(super) async fn original(f: &Fixture, n: usize, material: &str, hash: &str) 
     .execute(pool)
     .await?;
     let mut r = json!({"operation":"open","profile":"silaoshi","internal_only":true,"record":format!("recArrival{n}"),"template":"fixture-v10",
-        "authorization":{"scope":"assigned_work","owner":"silaoshi"},"material":material,"resource":"2".repeat(64),"field_hash":digest(b"simulated public fields")});
+        "authorization":{"scope":"assigned_work","owner":"silaoshi"},"material":material,"resource":"2".repeat(64),"field_hash":application_hash(&format!("recArrival{n}"))});
     let call = |v| crate::resident_welcome::shared::fixture_step(pool, &f.tenant, binding, v);
     r["work"] = call(r.clone()).await?["work"].clone();
     r["digest"] = json!(hash);

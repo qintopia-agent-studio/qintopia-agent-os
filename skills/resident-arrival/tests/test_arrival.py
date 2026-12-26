@@ -63,9 +63,13 @@ class Source:
     def arrival_attachments(self, record):
         return self.attachments
 
-    def arrival_material(self, record):
+    def arrival_material(self, record, *, formal=False):
         assert record == "recArrivalA"
-        return {"consent": self.consent, "field_hash": "1" * 64, "resource_sha256": "2" * 64, "material": dict(self.material)}
+        data = {"consent": self.consent, "field_hash": "1" * 64, "resource_sha256": "2" * 64, "material": dict(self.material)}
+        if self.consent and formal:
+            data["verification_fields"] = {"nickname": self.material["花名"], "name": "模拟登记名",
+                                           "phone": "13800138000", "consent": True}
+        return data
 
     def reconcile(self, record, expected, output, token_hash):
         assert record == "recArrivalA" and expected == digest(PNG) and token_hash == digest(TOKEN.encode())
@@ -188,13 +192,18 @@ class ServiceTests(unittest.TestCase):
 
     def test_formal_waits_for_card_and_for_both_approvals(self):
         grant = lambda *args, **kwargs: "erhua"
+        self.provider.material.update({"花名": "微信123456789", "姓名": "模拟登记名"})
         for has_card in (False, True):
             c = {**context(card=has_card), "phase": "formal"}
             calls = [("context", c)]
             if has_card:
                 calls.append(("prepare_formal", {"status": "awaiting_approval"}))
             service, ledger = self.service(calls)
-            self.assertEqual(service.process(CASE, grant)["status"], "awaiting_approval" if has_card else "awaiting_card")
+            result = service.process(CASE, grant)
+            self.assertEqual(result["status"], "awaiting_approval" if has_card else "awaiting_card")
+            self.assertEqual(set(result), {"phase", "status", "parts"})
+            if has_card:
+                self.assertEqual(ledger.calls[-1][1]["display_name"], "新伙伴")
             self.assertFalse(ledger.responses)
         self.assertFalse(self.sender.calls)
 
@@ -235,6 +244,10 @@ class ServiceTests(unittest.TestCase):
         for secret in ("secret", "13800138000", "123456789", "private.invalid", "1999"):
             self.assertNotIn(secret, text)
         self.assertIn("一位新伙伴", compose({}, "2026-12-03"))
+        private = compose({"花名": "微信123456789", "姓名": "模拟登记名"}, "2026-12-03")
+        self.assertIn("一位新伙伴", private)
+        self.assertNotIn("模拟登记名", private)
+        self.assertIn("小林预计", compose({"花名": "", "姓名": "小林"}, "2026-12-03"))
         with self.assertRaises(ValueError):
             compose({}, "2026-02-31")
 
@@ -426,6 +439,7 @@ class ProfileTests(unittest.TestCase):
             # These are proposed arguments from a simulated plan. No natural
             # language parsing or keyword trigger is under test.
             for invalid in ({}, {"case_ref": "小禾"}, {"case_ref": [CASE]}, {"case_ref": CASE, "phase": "formal"},
+                            {"case_ref": CASE, "display_name": "模拟群昵称"}, {"case_ref": CASE, "verification_fields": {}},
                             {"case_ref": CASE, "chat_id": TURN["chat_id"]}, {"case_ref": CASE, "approved": True}):
                 self.assertEqual(json.loads(tool(invalid)), {"ok": False, "error": "invalid_arguments"})
             self.assertFalse(ledger.calls)

@@ -77,6 +77,7 @@ struct Request {
     phase: Option<String>,
     proof_hash: Option<String>,
     display_name: Option<String>,
+    verification_fields: Option<Value>,
     member_observed_at: Option<chrono::DateTime<chrono::Utc>>,
     profile: String,
     case_ref: Option<Uuid>,

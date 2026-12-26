@@ -70,6 +70,18 @@ async fn event(
     Ok(())
 }
 
+fn verification_fields(record: &str) -> Value {
+    json!({"name":"模拟登记名","nickname":format!("模拟{record}"),"phone":"13800138000","consent":true})
+}
+
+fn application_hash(record: &str) -> String {
+    digest(
+        &serde_json::to_vec(&json!({"fields":verification_fields(record),
+        "valid":true,"consent_active":true}))
+        .unwrap(),
+    )
+}
+
 async fn configured(admit: bool) -> Result<Fixture> {
     let f = fixture().await?;
     sqlx::query("UPDATE qintopia_agent_os.capabilities SET enabled=true,allowed_callers=ARRAY['erhua'] WHERE capability_key='resident_arrival.forward'")
@@ -90,8 +102,9 @@ async fn configured(admit: bool) -> Result<Fixture> {
         .await?;
         sqlx::query("INSERT INTO qintopia_agent_os.resident_arrival_routes(target_id,tenant_key,profile,authority_person,authority_grant,resource_ref,resource_sha256,enabled,activated_at) VALUES($1,$2,'erhua',$3,$4,'synthetic-application-base',$5,true,clock_timestamp()-interval '1 minute')")
             .bind(target(&f,n)).bind(&f.tenant).bind(f.stewards[n]).bind(rules.grant_id).bind("2".repeat(64)).execute(&mut *tx).await?;
-        sqlx::query("UPDATE qintopia_agent_os.welcome_applications a SET record_ref=$2 FROM qintopia_agent_os.welcome_cases c WHERE c.id=$1 AND a.id=c.application_id")
-            .bind(case(&f,n)).bind(format!("recArrival{n}")).execute(&mut *tx).await?;
+        let record = format!("recArrival{n}");
+        sqlx::query("UPDATE qintopia_agent_os.welcome_applications a SET record_ref=$2,field_hash=$3 FROM qintopia_agent_os.welcome_cases c WHERE c.id=$1 AND a.id=c.application_id")
+            .bind(case(&f,n)).bind(&record).bind(application_hash(&record)).execute(&mut *tx).await?;
         tx.commit().await?;
         if admit {
             event(
@@ -575,7 +588,7 @@ async fn arrival_green_pms_booking() -> Result<()> {
                 valid: true,
                 consent_version: 1,
                 consent_active: true,
-                field_hash: digest(b"joint"),
+                field_hash: application_hash("recJoint"),
             },
             "synthetic-application-base",
         )
