@@ -1,6 +1,7 @@
 [config]
 git_provider = "github"
 use_repo_settings_file = true
+temperature = 1.0
 publish_output = true
 publish_output_progress = true
 response_language = "zh-CN"

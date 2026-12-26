@@ -42,8 +42,19 @@ Configure repository-level Actions variables here:
 
 Required variables:
 
-- `PR_AGENT_MODEL`: primary model name, for example `gpt-5-mini` or the model name
-  required by the compatible gateway.
+- Set `PR_AGENT_MODEL` to `openai/gpt-6.2-sol` for the current gateway. The prefix
+  selects the OpenAI-compatible provider in LiteLLM. Keep the existing API base and key.
+
+In the `[config]` section of `.pr_agent.toml`, use `temperature = 1.0` for this model
+with reasoning enabled. The setting applies to PR-Agent calls that accept a temperature,
+including fallback calls.
+
+When changing models, verify the job input, inference errors, and the full review for
+the current commit. Confirm the requested and served model in the gateway's usage
+metadata. A successful job can include a fallback. Do not print credentials, prompts, or
+private connection details. See the [model compatibility report][sol-report].
+
+[sol-report]: ../reports/2026-12-26-pr-agent-sol.md
 
 Optional variables:
 
