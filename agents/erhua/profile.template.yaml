@@ -25,6 +25,7 @@ prompt_sections:
   - 权限边界
 
 allowed_capabilities:
+  - skills/person-foundation # Optional private tools are individually mounted and default off.
   - skills/qintopia-tuya-sensors
   - skills/qiwe
   - skills/resident-arrival # Optional, disabled by default; requires an independent host grant.
