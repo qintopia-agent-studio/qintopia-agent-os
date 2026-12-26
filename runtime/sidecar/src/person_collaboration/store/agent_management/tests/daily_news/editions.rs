@@ -151,6 +151,30 @@ impl News {
         Ok(saved)
     }
 
+    // Complete the second delivery while the first has already generated a
+    // different sample for the same inbound message, outside the tenant lock.
+    async fn race_sample(
+        &self,
+        event: &str,
+        fast: Value,
+        slow: Value,
+    ) -> Result<(Value, Result<Value>)> {
+        let mut first = None;
+        let later = while_editing(
+            fixtures(
+                article("late"),
+                pick("late"),
+                self.s.call(OWNER, event, PREPARE, slow),
+            ),
+            async {
+                first = Some(self.s.call(OWNER, event, PREPARE, fast).await?);
+                Ok(())
+            },
+        )
+        .await;
+        Ok((first.context("concurrent proposal missing")?, later))
+    }
+
     async fn sample_and_confirm(self: Arc<Self>) -> Result<()> {
         let s = &self.s;
         let pool = &s.store.pool;
@@ -189,11 +213,19 @@ impl News {
                 "在地群每天七点半发，标题用在地要闻，最多两句，不要娱乐，先看样。",
             )
             .await?;
-        let proposed = s.call(OWNER, &event, PREPARE, action.clone()).await?;
+        let (proposed, late) = self
+            .race_sample(&event, action.clone(), action.clone())
+            .await?;
+        let late = late.context("same inbound message must reuse the first proposal")?;
+        assert_eq!(late["receipt"], proposed["receipt"]);
+        assert_eq!(late["expires_at"], proposed["expires_at"]);
+        assert!(late.get("sample").is_none());
+        assert!(!late["reply"].as_str().unwrap().contains("模拟资讯社"));
         let text = proposed["sample"]["text"]
             .as_str()
             .context("missing sample")?;
         assert!(text.starts_with("在地要闻") && text.contains("模拟资讯社"));
+        assert!(!text.contains("late"));
         let display = proposed["reply"].as_str().unwrap();
         assert!(display.contains(text) && display.contains("07:30"));
         assert!(self
@@ -231,9 +263,10 @@ impl News {
         let repeat = fixtures(
             Value::Null,
             Value::Null,
-            s.call(OWNER, &event, PREPARE, action),
+            s.call(OWNER, &event, PREPARE, action.clone()),
         )
         .await?;
+        assert_eq!(repeat, late);
         assert_eq!(repeat["receipt"], proposed["receipt"]);
         assert_eq!(repeat["expires_at"], proposed["expires_at"]);
         assert!(repeat.get("sample").is_none());
@@ -247,10 +280,38 @@ impl News {
         assert_eq!(saved["receipt"], proposed["receipt"]);
         assert_eq!(self.count().await?, 0);
 
+        let replay = fixtures(
+            Value::Null,
+            Value::Null,
+            s.call(OWNER, &event, PREPARE, action),
+        )
+        .await?;
+        assert_eq!(replay["historical_receipt"], true);
+        assert_eq!(replay["receipt"], saved["receipt"]);
+        assert_eq!(replay["plan"], saved["plan"]);
+        assert!(replay.get("sample").is_none());
+
         let saved = self.preview_across_dispatch(&saved["plan"]).await?;
         let update = json!({"action":"news","operation":"update","group":"在地群","with_sample":true,
             "plan":saved["plan"]["key"],"patch":{"settings":{"limit":12}}});
-        self.presented(OWNER, update).await?;
+        let change_event = s.message(OWNER, "这份改成十二条，先给我看看。").await?;
+        let mut different = update.clone();
+        different["patch"]["settings"]["limit"] = json!(11);
+        let (first, conflict) = self
+            .race_sample(&change_event, update.clone(), different)
+            .await?;
+        assert_eq!(
+            conflict.unwrap_err().to_string(),
+            "management_preview_conflict"
+        );
+        assert_eq!(first["preview"]["after"]["settings"]["limit"], 12);
+        self.accept_preview(
+            OWNER,
+            &change_event,
+            first["reply"].as_str().unwrap(),
+            "update-sample",
+        )
+        .await?;
         sqlx::query("UPDATE qintopia_agent_os.space_policy_versions SET policy_config=$2 WHERE space_id=$1 AND status='active'")
             .bind(self.space).bind(json!({"capability_grants":[]})).execute(pool).await?;
         assert!(self.reply(OWNER, "确认修改").await.is_err());

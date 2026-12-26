@@ -243,6 +243,24 @@ fn proof(hash: &str) -> Result<String> {
     Ok(format!("{:x}", mac.finalize().into_bytes())[..16].to_owned())
 }
 
+async fn prior_proposal(
+    store: &Store,
+    tx: &mut Tx<'_>,
+    turn: &Turn,
+) -> Result<Option<sqlx::postgres::PgRow>> {
+    sqlx::query(
+        "SELECT change,change_hash,proof_hash,expires_at,result
+         FROM qintopia_agent_os.agent_management_proposals
+         WHERE tenant_key=$1 AND operation_id=$2 AND actor_hash=$3",
+    )
+    .bind(&store.tenant)
+    .bind(turn.message)
+    .bind(&turn.actor_hash)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(Into::into)
+}
+
 pub(super) async fn prepare<'s>(
     store: &'s Store,
     mut tx: Tx<'s>,
@@ -253,31 +271,8 @@ pub(super) async fn prepare<'s>(
 ) -> Result<Value> {
     ensure!(tool_for(&action) == tool, "agent_tool_denied");
     turn.check_fresh()?;
-    // The tenant lock serializes first delivery and redelivery. A duplicate
-    // never writes an identical row, rotates its code or extends its lifetime.
-    let prior = sqlx::query(
-        "SELECT change,change_hash,proof_hash,expires_at,result
-         FROM qintopia_agent_os.agent_management_proposals
-         WHERE tenant_key=$1 AND operation_id=$2 AND actor_hash=$3",
-    )
-    .bind(&store.tenant)
-    .bind(turn.message)
-    .bind(&turn.actor_hash)
-    .fetch_optional(&mut *tx)
-    .await?;
-    if let Some(row) = &prior {
-        if let Some(result) = row.get::<Option<Value>, _>("result") {
-            let stored: Value = row.get("change");
-            let mut intent = serde_json::to_value(&action)?;
-            if let Some(name) = intent["group"].as_str() {
-                intent["group"] = json!(access.group(name)?.choice);
-            }
-            ensure!(intent == stored["intent"], "management_preview_conflict");
-            return historical(&access, &stored, result);
-        }
-    }
-    let mut p = resolve(store, &mut tx, &access, &action, turn.message).await?;
-    let mut sample = None;
+    let mut prior = prior_proposal(store, &mut tx, &turn).await?;
+    let mut sampled = None;
     if let (
         None,
         Action::News {
@@ -289,8 +284,9 @@ pub(super) async fn prepare<'s>(
     {
         // A sample must succeed before the proposal becomes confirmable. Never
         // retain the article text, or fetch it again when reading a receipt.
+        let draft = resolve(store, &mut tx, &access, &action, turn.message).await?;
         let after: crate::daily_news::plans::Plan =
-            serde_json::from_value(p.change["after"].clone())?;
+            serde_json::from_value(draft.change["after"].clone())?;
         let text;
         (tx, access, turn, text) = news::sample(
             store,
@@ -302,11 +298,31 @@ pub(super) async fn prepare<'s>(
             after.schedule.zone()?,
         )
         .await?;
-        let checked = resolve(store, &mut tx, &access, &action, turn.message).await?;
-        ensure!(checked.change == p.change, "management_preview_conflict");
-        sample = Some(json!({"text":text, "preview_only":true, "external_send_executed":false}));
+        // Sampling released the tenant lock. Another delivery may have saved
+        // the proposal in the meantime. Only the winner can present its sample.
+        prior = prior_proposal(store, &mut tx, &turn).await?;
+        if prior.is_none() {
+            sampled = Some((draft.change, text));
+        }
     }
     let original = prior.as_ref().map(|r| r.get::<Value, _>("change"));
+    if let (Some(row), Some(stored)) = (&prior, &original) {
+        let mut intent = serde_json::to_value(&action)?;
+        if let Some(name) = intent["group"].as_str() {
+            intent["group"] = json!(access.group(name)?.choice);
+        }
+        ensure!(intent == stored["intent"], "management_preview_conflict");
+        if let Some(result) = row.get::<Option<Value>, _>("result") {
+            return historical(&access, stored, result);
+        }
+    }
+    let mut p = resolve(store, &mut tx, &access, &action, turn.message).await?;
+    let sample = if let Some((expected, text)) = sampled {
+        ensure!(p.change == expected, "management_preview_conflict");
+        Some(json!({"text":text, "preview_only":true, "external_send_executed":false}))
+    } else {
+        None
+    };
     let display = news::attach_display(
         &mut p,
         &access,
