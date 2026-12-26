@@ -40,6 +40,8 @@ tokens，评审日志确认完整差异。复现仅有页脚的三个遗漏被�
 MiB 的真实 Git 差异，逐一核对清单。读取超过 32
 MiB 的差异名称列表时命令出错退出，不能使用部分结果。
 
+评审清单以 UTF-8 无损路径为前提，非法字节直接报错。导入模块不要求命令行参数。当前提交链接能单独定位正文，运行记录损坏时仅保留正文线索。发现不同提交则丢弃整份报告的提示。
+
 [commands]:
   https://github.com/the-pr-agent/pr-agent/blob/main/pr_agent/agent/command_registry.py
 [queue]:

@@ -331,6 +331,8 @@ try {
         { cwd: scratch, input: guide, encoding: "utf8" }
       )
     );
+  const { coverage } = await import("./review-scope.mjs");
+  const reportFor = (guide) => coverage(guide, c);
   const prefix = "<!-- pr-agent:review:full -->\n/commit/";
   const result = head(
     a + ".." + b,
@@ -373,11 +375,8 @@ try {
       last_run: { head_sha: c, complete: true, kind: "full", excluded_files: [] },
     }) +
     "\n-->";
-  assert.equal(
-    head(b, "<!-- pr-agent:review:full -->" + state).report.headMatches,
-    true
-  );
-  assert.equal(head(b, prefix + b + state).report.headMatches, false);
+  assert.equal(reportFor("<!-- pr-agent:review:full -->" + state).headMatches, true);
+  assert.equal(reportFor(prefix + b + state).headMatches, false);
   const retargeted = head(b + ".." + c, prefix + c + state);
   assert.equal(retargeted.report.headMatches, true);
   assert.equal(retargeted.report.baseVerified, false);
@@ -416,14 +415,28 @@ try {
     "\n1 chunk(s) failed" + state,
   ])
     assert.match(
-      head(b, prefix + c + bad).report.action,
+      reportFor(prefix + c + bad).action,
       /Inspect all files: unbound or incomplete/
     );
   const excluded = state.replace(
     "[]",
     JSON.stringify(["fix.rs", "notes.md", "a`b.rs", "notes.md"])
   );
-  const onlyState = head(b, prefix + c + excluded).report;
+  for (const footer of [
+    state.slice(0, -5),
+    "\n<!-- pr-agent-review-state:v1\n{bad json\n-->",
+    state.replace("v1", "v2"),
+    excluded.replace("head_sha", "missing"),
+  ]) {
+    const kept = reportFor(
+      prefix + c + "\n**Review coverage:** missing:\n- fix.rs\n" + footer
+    );
+    assert.equal(kept.headMatches, true);
+    assert.equal(kept.listed, 1);
+    assert.deepEqual(kept.gaps[0].paths, ["fix.rs"]);
+    assert.match(kept.action, /unbound or incomplete/);
+  }
+  const onlyState = reportFor(prefix + c + excluded);
   assert.equal(onlyState.listed, 3);
   assert.deepEqual(onlyState.gaps[0].paths, ["fix.rs", "notes.md", "a`b.rs"]);
   assert.match(onlyState.action, /Inspect all/);
@@ -441,7 +454,7 @@ try {
     [["`fix.rs`", "``a`b.rs``"], ["`runtime/postgres/x.sql`"], ["notes.md"]]
   );
   assert.match(clipped.action, /Inspect all/);
-  assert.equal(head(b, prefix + c + excluded.replace(c, b)).report.listed, 0);
+  assert.equal(reportFor(prefix + c + excluded.replace(c, b)).listed, 0);
   const incomplete = head(
     b,
     prefix +
@@ -499,6 +512,42 @@ try {
     assert.deepEqual(report.gaps, []);
     assert.match(report.action, /Inspect all/);
   }
+  // Git paths are bytes. Never silently merge distinct names after decoding.
+  execFileSync("git", ["update-index", "-z", "--index-info"], {
+    cwd: scratch,
+    input: Buffer.concat(
+      [0xfe, 0xff].map((n) =>
+        Buffer.concat([Buffer.from("100644 " + blob + "\t"), Buffer.from([n, 0])])
+      )
+    ),
+  });
+  const invalid = git(
+    "-c",
+    "user.name=CI",
+    "-c",
+    "user.email=ci@example.invalid",
+    "-c",
+    "commit.gpgsign=false",
+    "commit-tree",
+    git("write-tree"),
+    "-p",
+    large,
+    "-m",
+    "invalid path"
+  );
+  const badNames = spawnSync(
+    process.execPath,
+    [path.resolve("tools/ci/review-scope.mjs"), large, invalid],
+    { cwd: scratch, encoding: "utf8" }
+  );
+  assert.equal(badNames.stdout, "");
+  assert.notEqual(badNames.status, 0);
+  assert.match(badNames.stderr, /ERR_ENCODING_INVALID_ENCODED_DATA|utf-8/i);
+  execFileSync(process.execPath, [
+    "--input-type=module",
+    "-e",
+    'await import("./tools/ci/review-scope.mjs")',
+  ]);
   const agent = read("pr-agent");
   const writers = agent.jobs["pr-agent"].concurrency;
   assert.equal(writers.queue, "max");

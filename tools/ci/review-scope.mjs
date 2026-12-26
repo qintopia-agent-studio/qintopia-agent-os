@@ -2,16 +2,19 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
+// A path containing invalid bytes must not alias another path in the inventory.
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const git = (...args) =>
-  execFileSync("git", args, {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-    maxBuffer: 32 * 1024 * 1024,
-  });
+  utf8.decode(
+    execFileSync("git", args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      maxBuffer: 32 * 1024 * 1024,
+    })
+  );
 const commit = (ref) =>
   git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").trim();
 const names = (base, head) =>
-  git("diff", "--no-renames", "--name-only", "-z", base, head, "--")
+  git("diff", "--no-relative", "--no-renames", "--name-only", "-z", base, head, "--")
     .split("\0")
     .slice(0, -1);
 
@@ -66,12 +69,16 @@ export function coverage(guide, head) {
       // A damaged footer cannot establish which revision was reviewed.
     }
   }
-  const header = visible.split(/\n<table>|\n\*\*自上次/)[0];
+  const header = visible.split(/\n<table>|\n\*\*自上次|\*\*Review coverage:\*\*/)[0];
   const link = header.match(/\/commit\/([a-f0-9]{40})\b/)?.[1];
+  // A readable current link stands alone if the footer was truncated.
+  // A contradictory revision invalidates both sources.
+  const revisions = [link, last?.head_sha].filter((s) => s != null);
   const identified =
     header.includes("<!-- pr-agent:review:full -->") &&
-    (link ?? last?.head_sha) === head &&
-    (state === undefined || last?.head_sha === head);
+    revisions.length > 0 &&
+    revisions.every((s) => s === head);
+  if (!identified || last?.head_sha !== head) last = undefined;
   // The rendered list may be truncated. The current run's footer can name
   // additional files. Keep the first reason and count each path only once.
   const gaps = [];
@@ -126,7 +133,7 @@ export function coverage(guide, head) {
   };
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const args = process.argv.slice(2);
   const guide = args.at(-1) === "--guide";
   if (guide) args.pop();
@@ -140,7 +147,7 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
       {
         ...plan,
         count: plan.all.length,
-        report: guide ? coverage(readFileSync(0, "utf8"), plan.head) : undefined,
+        report: guide ? coverage(utf8.decode(readFileSync(0)), plan.head) : undefined,
       },
       null,
       2
