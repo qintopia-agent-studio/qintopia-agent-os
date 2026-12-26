@@ -138,11 +138,11 @@ fn candidate_checks_time_origin_ai_and_exclusions() -> Result<()> {
     batch[1]["title"] = json!("New reagent for water sampling");
     batch[2]["title"] = json!("稀疏专家网络量化后可在手机上离线作答");
     let choices = editor::select(&batch, &ai, now(), day(), &HashSet::new())?;
-    let edited = editor::render(&ai, day(), &choices, json!({"items":[pick(3)]}))?;
+    let edited = editor::render(None, &ai, day(), &choices, json!({"items":[pick(3)]}))?;
     assert!(edited.text.contains("稀疏专家网络"));
     assert!(!edited.text.contains("railway") && !edited.text.contains("reagent"));
     assert!(
-        matches!(editor::render(&ai,day(),&choices,json!({"items":[]})),
+        matches!(editor::render(None, &ai,day(),&choices,json!({"items":[]})),
              Err(e) if e.to_string()=="news_editor_empty")
     );
     let mut row = article(1);
@@ -178,7 +178,7 @@ fn source_identity_title_and_history_are_independent() -> Result<()> {
         &HashSet::new(),
     )?;
     assert_eq!(choices.len(), 1);
-    let edition = editor::render(&s, day(), &choices, json!({"items":[pick(1)]}))?;
+    let edition = editor::render(None, &s, day(), &choices, json!({"items":[pick(1)]}))?;
     assert_eq!(edition.keys.len(), 3);
     let history = edition.keys.into_iter().collect();
     assert!(
@@ -208,11 +208,17 @@ fn syndicated_articles_match_across_titles_and_editions_without_merging_correcti
         day(),
         &HashSet::new(),
     )?;
-    let edition = editor::render(&s, day(), &choices, json!({"items":[pick(1),pick(3)]}))?;
+    let edition = editor::render(
+        None,
+        &s,
+        day(),
+        &choices,
+        json!({"items":[pick(1),pick(3)]}),
+    )?;
     assert_eq!(choices.len(), 2);
     assert!(edition.text.contains("第 3 项"));
     assert!(!edition.text.contains("模拟地方报"));
-    let first = editor::render(&s, day(), &choices, json!({"items":[pick(1)]}))?;
+    let first = editor::render(None, &s, day(), &choices, json!({"items":[pick(1)]}))?;
     let history = first.keys.into_iter().collect();
     assert!(
         matches!(editor::select(&[reprint], &s, now(), day(), &history), Err(e) if e.to_string()=="news_edition_duplicate")
@@ -234,9 +240,9 @@ fn editor_cannot_add_words_numbers_links_or_targets() -> Result<()> {
         json!({"items":[{"id":"n1","sentences":[0],"text":"变成 99 项"}]}),
         json!({"items":[{"id":"n1","sentences":[1,0]}]}),
     ] {
-        assert!(editor::render(&s, day(), &choices, selection).is_err());
+        assert!(editor::render(None, &s, day(), &choices, selection).is_err());
     }
-    let edition = editor::render(&s, day(), &choices, json!({"items":[pick(1)]}))?;
+    let edition = editor::render(None, &s, day(), &choices, json!({"items":[pick(1)]}))?;
     assert!(edition.text.contains("已公布 12 项服务。"));
     assert!(!edition.text.contains("另有"));
     assert!(edition
@@ -260,6 +266,7 @@ fn full_fifteen_item_template_and_short_edition() -> Result<()> {
     )?;
     let render = |n| {
         editor::render(
+            None,
             &s,
             day(),
             &choices,
@@ -275,5 +282,70 @@ fn full_fifteen_item_template_and_short_edition() -> Result<()> {
     );
     assert!(render(16).is_err());
     assert_eq!(render(3)?.text.matches("模拟新闻台").count(), 3);
+
+    let long = (1..=15)
+        .map(|i| {
+            let mut row = article(i);
+            row["url"] = json!(format!("https://example.invalid/{}/{i}", "a".repeat(150)));
+            row["summary"] = json!(format!("第{i}项{}。", "好".repeat(140)));
+            row["publish_date"] = json!(format!("2026-12-28 07:{:02}:00", 30 - i));
+            row
+        })
+        .collect::<Vec<_>>();
+    let choices = editor::select(&long, &s, now(), day(), &HashSet::new())?;
+    let selection = json!({"items": (1..=15).map(pick).collect::<Vec<_>>()});
+    for sources in ["inline", "footer"] {
+        let settings = s.changed(&json!({"template":{"sources":sources}}))?;
+        let edited = editor::render(None, &settings, day(), &choices, selection.clone())?;
+        let count = edited.text.matches("模拟新闻台").count();
+        assert!((1..15).contains(&count));
+        assert!(edited.text.chars().count() <= 4000);
+        let expected = editor::render(
+            None,
+            &settings,
+            day(),
+            &choices,
+            json!({"items":(1..=count).map(pick).collect::<Vec<_>>()}),
+        )?;
+        assert_eq!(edited.text, expected.text);
+        assert_eq!(edited.keys, expected.keys);
+        assert_eq!(edited.oldest, expected.oldest);
+        let remaining = editor::select(
+            &long,
+            &settings,
+            now(),
+            day(),
+            &edited.keys.into_iter().collect(),
+        )?;
+        assert_eq!(remaining.len(), 15 - count);
+        assert!(edited
+            .text
+            .contains(long[count - 1]["url"].as_str().unwrap()));
+        assert!(edited
+            .text
+            .contains(long[count - 1]["summary"].as_str().unwrap()));
+        assert!(!edited.text.contains(long[count]["url"].as_str().unwrap()));
+        let exact = edited.text.chars().count();
+        let same = editor::render(Some(exact), &settings, day(), &choices, selection.clone())?;
+        assert_eq!(same.text, edited.text);
+        let less = editor::render(
+            Some(exact - 1),
+            &settings,
+            day(),
+            &choices,
+            selection.clone(),
+        )?;
+        assert_eq!(less.text.matches("模拟新闻台").count(), count - 1);
+        assert!(
+            matches!(editor::render(Some(1), &settings, day(), &choices, selection.clone()),
+            Err(e) if e.to_string()=="news_preview_too_long")
+        );
+        let mut invalid = selection.clone();
+        invalid["items"][14]["sentences"] = json!([99]);
+        assert!(
+            matches!(editor::render(None, &settings, day(), &choices, invalid),
+            Err(e) if e.to_string()=="news_editor_invalid")
+        );
+    }
     Ok(())
 }

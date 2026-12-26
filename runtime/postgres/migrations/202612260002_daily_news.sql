@@ -15,11 +15,14 @@ ALTER TABLE qintopia_agent_os.agent_management_grants
 ALTER TABLE qintopia_agent_os.agent_management_proposals
     ADD COLUMN IF NOT EXISTS news_preview_accepted_at timestamptz,
     ADD COLUMN IF NOT EXISTS news_delivery_hash text,
+    ADD COLUMN IF NOT EXISTS news_delivery_alias_hash text,
     DROP CONSTRAINT IF EXISTS agent_management_news_preview_ack,
     ADD CONSTRAINT agent_management_news_preview_ack CHECK (
-        (news_preview_accepted_at IS NULL AND news_delivery_hash IS NULL)
+        (news_preview_accepted_at IS NULL AND news_delivery_hash IS NULL AND news_delivery_alias_hash IS NULL)
         OR (news_preview_accepted_at IS NOT NULL AND news_delivery_hash IS NOT NULL
             AND news_delivery_hash ~ '^[0-9a-f]{64}$'
+            AND (news_delivery_alias_hash IS NULL OR
+                (news_delivery_alias_hash ~ '^[0-9a-f]{64}$' AND news_delivery_alias_hash <> news_delivery_hash))
             AND news_preview_accepted_at >= created_at AND news_preview_accepted_at < expires_at
             AND (confirmed_at IS NULL OR news_preview_accepted_at < confirmed_at)
             AND coalesce((change->>'action' = 'news'
@@ -30,6 +33,9 @@ ALTER TABLE qintopia_agent_os.agent_management_proposals
 CREATE UNIQUE INDEX IF NOT EXISTS agent_management_news_delivery
     ON qintopia_agent_os.agent_management_proposals (tenant_key, news_delivery_hash)
     WHERE news_delivery_hash IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS agent_management_news_delivery_alias
+    ON qintopia_agent_os.agent_management_proposals (tenant_key, news_delivery_alias_hash)
+    WHERE news_delivery_alias_hash IS NOT NULL;
 
 INSERT INTO qintopia_agent_os.capabilities
     (capability_key,provider_agent,display_name,description,allowed_callers,allowed_work_item_types,

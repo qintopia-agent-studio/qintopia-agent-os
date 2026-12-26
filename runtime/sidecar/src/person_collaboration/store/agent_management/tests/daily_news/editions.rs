@@ -192,6 +192,61 @@ impl News {
         assert_eq!(read_only["preview_only"], true);
         assert!(self.reply(OWNER, "好的").await.is_err());
 
+        // Only the visible scope changed. Keep the group, binding and version.
+        let trial = self.presented(OWNER, action.clone()).await?;
+        let rename = |name: String| {
+            sqlx::query(
+            "UPDATE qintopia_agent_os.collaboration_scopes SET label=$1
+             WHERE tenant_key=$2 AND id=(SELECT scope_id FROM qintopia_agent_os.collaboration_scope_bindings
+              WHERE tenant_key=$2 AND conversation_id=$3 AND revoked_at IS NULL)",
+        ).bind(name).bind(&s.store.tenant).bind(self.space).execute(pool)
+        };
+        assert_eq!(rename("新范围".into()).await?.rows_affected(), 1);
+        assert_eq!(
+            self.reply(OWNER, "好的").await.unwrap_err().to_string(),
+            "management_preview_conflict"
+        );
+        assert_eq!(
+            rename(trial["preview"]["scope"].as_str().unwrap().to_owned())
+                .await?
+                .rows_affected(),
+            1
+        );
+
+        // Account for the whole decision when displaying a long sample.
+        let mut rows = vec![];
+        let mut picks = vec![];
+        for index in 1..=15 {
+            let id = format!("item{index:02}");
+            let mut row = article(&id)["result"]["list"][0].take();
+            row["url"] = json!(format!("https://example.invalid/{}/{id}", "p".repeat(135)));
+            row["summary"] = json!(format!("第{index}项{}。", "好".repeat(140)));
+            rows.push(row);
+            picks.push(pick(&id)["items"][0].take());
+        }
+        let source = json!({"error_code":0,"result":{"list":rows}});
+        let selection = json!({"items":picks});
+        let full = fixtures(
+            source.clone(),
+            selection.clone(),
+            s.ask(
+                OWNER,
+                QUERY,
+                json!({"view":"news_preview","group":"在地群"}),
+            ),
+        )
+        .await?;
+        let trial = fixtures(source, selection, self.presented(OWNER, action.clone())).await?;
+        let prompt = trial["reply"].as_str().unwrap();
+        let body = trial["sample"]["text"].as_str().unwrap();
+        let count = body.matches("模拟资讯社").count();
+        let sample = full["text"].as_str().unwrap();
+        assert!(sample.chars().count() <= 3500);
+        assert!(count > 0 && count < sample.matches("模拟资讯社").count());
+        assert!(prompt.contains(body) && prompt.chars().count() <= 3500);
+        assert!(prompt.contains("十分钟内") && prompt.contains("在地要闻"));
+        assert!(body.ends_with(rows[count - 1]["url"].as_str().unwrap()));
+
         // An editor returning an unknown article must never leave a pending mutation.
         let failed = fixtures(
             article("n1"),

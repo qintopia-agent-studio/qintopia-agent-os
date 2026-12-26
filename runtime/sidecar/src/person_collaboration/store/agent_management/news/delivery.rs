@@ -8,7 +8,7 @@ pub(in super::super) enum Reference {
     Absent,
     Invalid,
     Quoted {
-        delivery: String,
+        deliveries: Vec<String>,
         display: Option<String>,
     },
 }
@@ -26,20 +26,23 @@ impl Reference {
         {
             return Self::Invalid;
         }
-        let mut ids = ["msgId", "msgUniqueIdentifier", "msgServerId"]
-            .iter()
-            .filter(|k| !quote[**k].is_null())
-            .map(|k| field(quote, k));
-        let Some(id) = ids.next() else {
-            return Self::Invalid;
-        };
-        if id.is_empty()
-            || id == "0"
-            || id.starts_with('-')
-            || id.len() > 240
-            || id.chars().any(char::is_whitespace)
-            || ids.any(|other| other != id)
-        {
+        let mut deliveries = Vec::new();
+        for key in ["msgId", "msgUniqueIdentifier", "msgServerId"] {
+            if quote[key].is_null() {
+                continue;
+            }
+            let id = field(quote, key);
+            if id.is_empty()
+                || id == "0"
+                || id.starts_with('-')
+                || id.len() > 240
+                || id.chars().any(char::is_whitespace)
+            {
+                return Self::Invalid;
+            }
+            deliveries.push(digest(format!("{guid}\n{receiver}\n{id}").as_bytes()));
+        }
+        if deliveries.is_empty() {
             return Self::Invalid;
         }
         let mut display = None;
@@ -56,7 +59,7 @@ impl Reference {
             }
         }
         Self::Quoted {
-            delivery: digest(format!("{guid}\n{receiver}\n{id}").as_bytes()),
+            deliveries,
             display,
         }
     }
@@ -68,6 +71,7 @@ struct Delivery {
     display_hash: String,
     source_hash: String,
     delivery_hash: String,
+    delivery_alias_hash: Option<String>,
 }
 
 pub(crate) async fn record_news_delivery(
@@ -82,7 +86,8 @@ pub(crate) async fn record_news_delivery(
     ensure!(
         delivery.source_hash == source
             && [&delivery.display_hash, &delivery.delivery_hash]
-                .iter()
+                .into_iter()
+                .chain(delivery.delivery_alias_hash.as_ref())
                 .all(|h| h.len() == 64
                     && h.bytes()
                         .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
@@ -97,14 +102,21 @@ pub(crate) async fn record_news_delivery(
     let gateway = Gateway::load(&mut tx, &store.tenant, gateway, source).await?;
     ensure!(gateway.agent_active, "agent_tool_denied");
     let actor = gateway.actor_hash(&store.tenant, &t.sender_id)?;
-    // Never replace an earlier receipt, even if the transport resubmits it.
+    // Store::begin holds the tenant row FOR UPDATE. Check both columns
+    // under that lock so even a server-only replay cannot claim another
+    // proposal's alias as its primary identifier (or vice versa).
     let row = sqlx::query(
         "UPDATE qintopia_agent_os.agent_management_proposals
-         SET news_preview_accepted_at=clock_timestamp(),news_delivery_hash=$6
+         SET news_preview_accepted_at=clock_timestamp(),news_delivery_hash=$6,news_delivery_alias_hash=$7
          WHERE tenant_key=$1 AND operation_id=$2 AND actor_hash=$3 AND expected_version=$4
            AND change->>'display_hash'=$5
            AND confirmed_at IS NULL AND news_preview_accepted_at IS NULL
-           AND expires_at>clock_timestamp()",
+           AND expires_at>clock_timestamp()
+           AND $6 IS DISTINCT FROM $7
+           AND NOT EXISTS (
+             SELECT 1 FROM qintopia_agent_os.agent_management_proposals prior
+             WHERE prior.tenant_key=$1 AND (prior.news_delivery_hash IN ($6,$7)
+                OR prior.news_delivery_alias_hash IN ($6,$7)))",
     )
     .bind(&store.tenant)
     .bind(message)
@@ -112,6 +124,7 @@ pub(crate) async fn record_news_delivery(
     .bind(version)
     .bind(delivery.display_hash)
     .bind(delivery.delivery_hash)
+    .bind(delivery.delivery_alias_hash)
     .execute(&mut *tx)
     .await?;
     ensure!(row.rows_affected() == 1, "news_preview_delivery_required");

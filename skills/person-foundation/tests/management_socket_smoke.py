@@ -110,7 +110,8 @@ def main():
         deliver(proposal, raw={"data": {"msgUniqueIdentifier": "no-code"}})
         deliver(proposal, raw={"code": False, "data": {"msgUniqueIdentifier": "wrong-type"}})
         for bad in ({"isSendSuccess": 0}, {"isSendSuccess": True}, {"isSendSuccess": "1"},
-                    {"toId": peer}, {"guid": "other-device"}, {"msgUniqueIdentifier": -1}):
+                    {"toId": peer}, {"guid": "other-device"}, {"msgUniqueIdentifier": -1},
+                    {"msgServerId": False}, {"msgServerId": "bad id"}):
             deliver(proposal, raw={"code": 0, "data": {"msgUniqueIdentifier": str(uuid4()), **bad}})
         deliver(proposal, chat=peer)
         deliver(proposal, guid="other-device")
@@ -132,8 +133,21 @@ def main():
                      "ambiguous": None, "direct_wrong": unrelated}[mode]
             answer = "同意AI 群发布每日新闻" if mode in ("ambiguous", "direct_wrong") else "好的"
             err = turn(owner, answer, prepare, confirm, ok=False, reply=quote)
-            assert err["code"] == "news_preview_reference_required", mode
+            assert err["code"] == "news_preview_reference_required", (mode, err["code"])
             previous = current
+        # A valid primary cannot mask a conflicting server identifier.
+        dual = {"msgUniqueIdentifier": str(uuid4()), "msgServerId": 153612345}
+        current = deliver(turn(owner, "先预览 AI 群。", prepare, ai_approval), raw={"code": 0, "data": dual})
+        bad_pair = {**current, "msgServerId": 153612346}
+        assert turn(owner, "好的", prepare, confirm, ok=False, reply=bad_pair)["code"] == "news_preview_reference_required"
+        # Neither position of an already-bound pair can be reused on another preview.
+        for reused in ({"msgUniqueIdentifier": dual["msgServerId"]},
+                       {"msgUniqueIdentifier": str(uuid4()), "msgServerId": dual["msgUniqueIdentifier"]},
+                       {"msgUniqueIdentifier": str(uuid4()), "msgServerId": dual["msgServerId"]}):
+            draft = turn(owner, "重新预览 AI 群。", prepare, ai_approval)
+            quote = deliver(draft, raw={"code": 0, "data": reused})
+            err = turn(owner, "可以", prepare, confirm, ok=False, reply=quote)
+            assert err["code"] == "news_preview_delivery_required", err["code"]
         assert not turn(owner, "AI 群是否授权？", query, {**listing, "group": "AI 群"})["publication_allowed"]
         proposal = turn(owner, "我想再确认一下开通在地群新闻的影响。", prepare, approve)
         deliver(proposal)
@@ -148,7 +162,7 @@ def main():
         assert not turn(owner, "查一下", query, listing)["plans"]
         created = turn(owner, "按刚才的方案重新预览。", prepare, create)
         assert all(v in created["reply"] for v in ("每日新闻计划确认", "在地群", "07:30", "科技和生活", "娱乐", "15 条"))
-        quote = deliver(created)
+        quote = deliver(created, raw={"code": 0, "data": {"msgUniqueIdentifier": str(uuid4()), "msgServerId": 5234}})
         quote["msgUniqueIdentifier"] = quote.pop("msgId")
         deliver({"reply": "之前问的场地也需要我查一下吗？"})
         saved = turn(owner, "可以。", prepare, confirm, reply=quote)
@@ -175,7 +189,9 @@ def main():
         assert proposed["sample"]["preview_only"] and not proposed["sample"]["external_send_executed"]
         assert proposed["sample"]["text"].startswith("在地资讯") and "模拟资讯社" in proposed["sample"]["text"]
         assert proposed["sample"]["text"] in proposed["reply"] and "周一至周五" in proposed["reply"]
-        quote = deliver(proposed)
+        quote = deliver(proposed, raw={"code": 0, "data": {"msgUniqueIdentifier": str(uuid4()), "msgServerId": 5235}})
+        del quote["msgId"]
+        quote["msgServerId"] = "5235"
         changed = turn(owner, "嗯，这个可以，以后就这么发。", prepare, confirm, reply=quote)
         assert changed["plan"] == proposed["preview"]["after"] and changed["plan"]["version"] == 2
         assert "sample" not in changed and not changed["external_send_executed"]
@@ -205,7 +221,9 @@ def main():
         assert turn(peer, "我看看样稿。", query, {**listing, "view": "news_preview"})["preview_only"]
         withdrawn = turn(owner, "撤回刚才的新闻授权。", prepare, {"action": "revoke", "grant": allowed["grant"]["id"]})
         assert all(v in withdrawn["reply"] for v in ("撤销", "在地群", "预览样稿", "查看计划"))
-        quote = deliver(withdrawn)
+        pair = {"msgUniqueIdentifier": str(uuid4()), "msgServerId": 5236}
+        quote = deliver(withdrawn, raw={"code": 0, "data": pair})
+        quote.update(pair)
         assert turn(owner, "同意。", prepare, confirm, reply=quote)["status"] == "revoked"
         assert turn(peer, "还能看吗？", query, listing, ok=False)["code"] == "management_scope_denied"
         old_query = tools[query]

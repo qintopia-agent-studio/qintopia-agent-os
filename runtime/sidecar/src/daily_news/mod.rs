@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 pub(crate) const CAPABILITY: &str = "erhua.daily_news";
 pub(crate) const RECIPE: &str = "daily_news_v1";
+pub(crate) const MAX_EDITION_CHARS: usize = 4000;
 // Final approval cannot be delegated through the configurable plan rights.
 pub(crate) const PUBLICATION_ACTIONS: [&str; 2] = ["approve_publish", "revoke_publish"];
 pub(crate) const RIGHTS: &[&str] = &[

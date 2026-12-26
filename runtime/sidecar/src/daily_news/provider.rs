@@ -228,13 +228,13 @@ pub(crate) async fn produce(
     now: DateTime<Utc>,
     day: NaiveDate,
     history: HashSet<String>,
-    preview: bool,
+    preview_chars: Option<usize>,
 ) -> Result<Edition> {
     s.validate()?;
     #[cfg(all(test, feature = "postgres-integration-tests"))]
     if let Ok((source, selection)) = SIMULATED.try_with(Clone::clone) {
         let candidates = editor::select(list(&source)?, &s, now, day, &history)?;
-        let edition = editor::render(&s, day, &candidates, selection)?;
+        let edition = editor::render(preview_chars, &s, day, &candidates, selection)?;
         if let Ok(barrier) = AFTER_EDIT.try_with(Clone::clone) {
             barrier.wait().await;
             barrier.wait().await;
@@ -242,7 +242,7 @@ pub(crate) async fn produce(
         return Ok(edition);
     }
     let client = Client::load(resolve(&s)?)?;
-    produce_with(client, s, now, day, history, preview).await
+    produce_with(client, s, now, day, history, preview_chars).await
 }
 
 async fn produce_with(
@@ -251,8 +251,9 @@ async fn produce_with(
     now: DateTime<Utc>,
     day: NaiveDate,
     history: HashSet<String>,
-    preview: bool,
+    preview_chars: Option<usize>,
 ) -> Result<Edition> {
+    let preview = preview_chars.is_some();
     let read = s.clone();
     let (client, raw) = tokio::time::timeout(
         Timeout::from_secs(if preview { 2 } else { 12 }),
@@ -266,7 +267,7 @@ async fn produce_with(
         Timeout::from_secs(if preview { 5 } else { 35 }),
         tokio::task::spawn_blocking(move || {
             let selection = client.edit(&s, &candidates, preview)?;
-            editor::render(&s, day, &candidates, selection)
+            editor::render(preview_chars, &s, day, &candidates, selection)
         }),
     )
     .await
@@ -341,7 +342,7 @@ mod tests {
             "2026-12-26T00:00:00Z".parse()?,
             "2026-12-26".parse()?,
             HashSet::new(),
-            false,
+            None,
         );
         let (_, edition) = tokio::time::timeout(Timeout::from_secs(6), async {
             tokio::try_join!(server, production)

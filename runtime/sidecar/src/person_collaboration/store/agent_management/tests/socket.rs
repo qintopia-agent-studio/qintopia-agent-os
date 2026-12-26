@@ -111,6 +111,14 @@ pub(super) async fn exercise_client(store: Store, news: Option<(Value, Value)>) 
         assert!(!raw.ingress_auth_verified);
         // Only the protected subject establishes this fact on actual NATS.
         raw.ingress_auth_verified = true;
+        if news_enabled {
+            // The peer submits the next turn only after the previous operation
+            // returns. Timestamp that simulated arrival on the same clock as
+            // the receipt, independent of host/container clock skew.
+            raw.received_at = sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&pool)
+                .await?;
+        }
         crate::db::persist_raw_event(&pool, "qintopia.qiwe.raw.authenticated", &raw).await?;
         let message = NormalizedMessageEvent::from_value(message)?;
         let id = crate::db::persist_message(&pool, "qintopia.qiwe.message", &message).await?;

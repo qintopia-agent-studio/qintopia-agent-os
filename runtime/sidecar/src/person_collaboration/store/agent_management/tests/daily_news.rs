@@ -785,6 +785,28 @@ impl News {
         assert_eq!(paused?["paused"], true);
         assert_eq!(status?, "news_authorization_revoked");
         assert_eq!(self.count().await?, 1);
+        // The transaction can start inside the window and commit too late.
+        // The reservation remains definitive, but the transport is never called.
+        use crate::space_automation_execution::news::{EDITION_TIME, HANDOFF_TIME};
+        let (reserved, expired) = self.prepare_due(7).await?;
+        let due = self.time_before(7);
+        let end = due + Duration::minutes(60);
+        let run = run_fixture(pool, expired, |_, _| panic!("late handoff"));
+        assert_eq!(
+            EDITION_TIME
+                .scope(end - Duration::seconds(1), HANDOFF_TIME.scope(end, run))
+                .await?,
+            "news_outside_window"
+        );
+        let receipt = self.evidence("在地群", &reserved, due).await?;
+        assert!(receipt["edition"].is_string() && receipt["receipt_event"].is_string());
+        assert_eq!(receipt["platform"], "not_sent");
+        assert_eq!(receipt["reason"], "news_outside_window");
+        assert_eq!(
+            run_fixture(pool, expired, |_, _| panic!("replayed expired edition")).await?,
+            "no_claimable_space_automation_run"
+        );
+        assert_eq!(self.count().await?, 2);
         let (_, failed) = self.prepare_due(8).await?;
         assert_eq!(
             run_fixture(pool, failed, |_, _| Some(false)).await?,

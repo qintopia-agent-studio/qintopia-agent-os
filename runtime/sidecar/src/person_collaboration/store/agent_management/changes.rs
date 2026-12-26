@@ -294,8 +294,11 @@ pub(super) async fn prepare<'s>(
             &access,
             turn,
             access.group(group)?,
-            &after.settings,
-            after.schedule.zone()?,
+            news::Sample {
+                settings: &after.settings,
+                zone: after.schedule.zone()?,
+                max_chars: news::sample_budget(&draft, &access)?,
+            },
         )
         .await?;
         // Sampling released the tenant lock. Another delivery may have saved

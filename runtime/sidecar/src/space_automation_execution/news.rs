@@ -15,6 +15,14 @@ struct Slot {
     due: DateTime<Utc>,
 }
 
+fn check_window(input: &Input, due: DateTime<Utc>, now: DateTime<Utc>) -> Result<()> {
+    ensure!(
+        now >= due && now < due + chrono::Duration::minutes(input.settings.window_minutes),
+        "news_outside_window"
+    );
+    Ok(())
+}
+
 async fn gate(
     tx: &mut Transaction<'_, Postgres>,
     claim: &ExecutionClaim,
@@ -108,10 +116,7 @@ async fn gate(
     #[cfg(all(test, feature = "postgres-integration-tests"))]
     let now = EDITION_TIME.try_with(|at| *at).unwrap_or(now);
     ensure!(trigger["skip_date"] != json!(day), "news_skipped_date");
-    ensure!(
-        now >= due && now < due + chrono::Duration::minutes(input.settings.window_minutes),
-        "news_outside_window"
-    );
+    check_window(input, due, now)?;
     let reserved:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM qintopia_agent_os.daily_news_editions WHERE space_id=$1 AND plan_key=$2 AND business_date=$3)")
         .bind(claim.space_id).bind(&claim.automation_key).bind(day).fetch_one(&mut **tx).await?;
     ensure!(!reserved, "news_already_reserved");
@@ -159,7 +164,7 @@ async fn prepare(pool: &PgPool, claim: &ExecutionClaim, input: &Input) -> Result
         json!({"attempt_id":required_attempt_id(claim)?,"scheduled_for":slot.due,"provider":input.settings.provider})).await?;
     tx.commit().await?;
     let edition =
-        daily_news::produce(input.settings.clone(), slot.now, slot.day, prior, false).await?;
+        daily_news::produce(input.settings.clone(), slot.now, slot.day, prior, None).await?;
     let mut tx = pool.begin().await?;
     let current = gate(&mut tx, claim, input, true).await?;
     ensure!(
@@ -202,6 +207,23 @@ async fn prepare(pool: &PgPool, claim: &ExecutionClaim, input: &Input) -> Result
         json!({"edition":id,"artifact":artifact,"attempt_id":attempt,"target_derived_from_space":true,
             "external_send_executed":null,"external_send_outcome":"sending","automatic_retry_allowed":false})).await?;
     tx.commit().await?;
+
+    // A successful reservation fences replays, even if the commit itself
+    // consumed the remaining window. No other I/O before transport handoff.
+    let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(pool)
+        .await
+        .context("news_clock_unavailable")?;
+    #[cfg(all(test, feature = "postgres-integration-tests"))]
+    let now = HANDOFF_TIME
+        .try_with(|at| *at)
+        .or_else(|_| EDITION_TIME.try_with(|at| *at))
+        .unwrap_or(now);
+    check_window(input, slot.due, now)?;
+    ensure!(
+        edition.oldest >= daily_news::cutoff(&input.settings, now, slot.day),
+        "news_expired_content"
+    );
     Ok(edition)
 }
 
@@ -212,6 +234,7 @@ tokio::task_local! {
     static SENDER:TestSender;
     // Simulate local news slots only. Leases, grants and approvals use DB time.
     pub(crate) static EDITION_TIME:DateTime<Utc>;
+    pub(crate) static HANDOFF_TIME:DateTime<Utc>;
 }
 
 #[cfg(all(test, feature = "postgres-integration-tests"))]

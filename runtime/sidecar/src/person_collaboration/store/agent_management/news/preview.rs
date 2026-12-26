@@ -307,6 +307,8 @@ pub(in super::super) fn attach_display(
         p.change["direct_reply_hash"] = json!(digest(text.as_bytes()));
     }
     if p.change["intent"]["with_sample"] == true && sample.is_none() {
+        // Only the article-bearing display is reused. Proposal::new recomputes
+        // label_hash from group and scope; the caller checks the entire change.
         let old = stored.context("management_preview_conflict")?;
         ensure!(
             old["display_hash"].is_string(),
@@ -315,6 +317,27 @@ pub(in super::super) fn attach_display(
         p.change["display_hash"] = old["display_hash"].clone();
         return Ok(None);
     }
+    let display = render(p, direct.as_deref(), sample)?;
+    ensure!(
+        display.chars().count() <= PREVIEW_LIMIT,
+        "news_preview_too_long"
+    );
+    p.change["display_hash"] = json!(digest(display.as_bytes()));
+    Ok(Some(display))
+}
+
+pub(super) const PREVIEW_LIMIT: usize = 3500;
+
+pub(in super::super) fn sample_budget(p: &Proposal, access: &Access) -> Result<usize> {
+    let direct = direct_reply(p, access)?;
+    let envelope = render(p, direct.as_deref(), Some(""))?;
+    PREVIEW_LIMIT
+        .checked_sub(envelope.chars().count())
+        .filter(|remaining| *remaining > 0)
+        .context("news_preview_too_long")
+}
+
+fn render(p: &Proposal, direct: Option<&str>, sample: Option<&str>) -> Result<String> {
     let v = &p.preview;
     let group = label(&v["group"])?;
     let scope = label(&v["scope"])?;
@@ -335,7 +358,5 @@ pub(in super::super) fn attach_display(
     if let Some(text) = direct {
         display.push_str(&format!("如只收到一份这样的预览，也可直接回复「{text}」。"));
     }
-    ensure!(display.chars().count() <= 3500, "news_preview_too_long");
-    p.change["display_hash"] = json!(digest(display.as_bytes()));
-    Ok(Some(display))
+    Ok(display)
 }

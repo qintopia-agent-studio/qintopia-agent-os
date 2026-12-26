@@ -15,7 +15,7 @@ mod preview;
 pub(super) use confirmation::reply_proof;
 pub(crate) use delivery::record_news_delivery;
 pub(super) use delivery::Reference;
-pub(super) use preview::attach_display;
+pub(super) use preview::{attach_display, sample_budget};
 
 fn enabled(access: &Access) -> Result<()> {
     ensure!(
@@ -306,6 +306,12 @@ pub(super) struct Query {
     settings: Option<Value>,
 }
 
+pub(super) struct Sample<'a> {
+    pub settings: &'a daily_news::Settings,
+    pub zone: chrono_tz::Tz,
+    pub max_chars: usize,
+}
+
 /// Release the tenant lock during provider/model I/O. Reacquire it before
 /// revealing the sample or preparing a change to the selected plan.
 pub(super) async fn sample<'s>(
@@ -314,9 +320,13 @@ pub(super) async fn sample<'s>(
     access: &Access,
     mut turn: Turn,
     g: &Group,
-    s: &daily_news::Settings,
-    zone: chrono_tz::Tz,
+    request: Sample<'_>,
 ) -> Result<(Tx<'s>, Access, Turn, String)> {
+    let Sample {
+        settings: s,
+        zone,
+        max_chars,
+    } = request;
     ensure!(
         mounted(QUERY) && access.allowed(g, "daily_news", "preview"),
         "management_scope_denied"
@@ -328,7 +338,14 @@ pub(super) async fn sample<'s>(
     tx.rollback().await?;
     // Do not hold a tenant lock while waiting for the source/model.
     let day = turn.now.with_timezone(&zone).date_naive();
-    let edition = daily_news::produce(s.clone(), turn.now, day, Default::default(), true).await?;
+    let edition = daily_news::produce(
+        s.clone(),
+        turn.now,
+        day,
+        Default::default(),
+        Some(max_chars),
+    )
+    .await?;
     ensure!(
         !edition.keys.is_empty()
             && edition.oldest >= daily_news::cutoff(s, chrono::Utc::now(), day),
@@ -435,7 +452,19 @@ pub(super) async fn query(
             if let Some(patch) = &q.settings {
                 s = s.changed(patch)?;
             }
-            let (mut tx, _, _, text) = sample(store, tx, access, turn, g, &s, zone).await?;
+            let (mut tx, _, _, text) = sample(
+                store,
+                tx,
+                access,
+                turn,
+                g,
+                Sample {
+                    settings: &s,
+                    zone,
+                    max_chars: preview::PREVIEW_LIMIT,
+                },
+            )
+            .await?;
             let current = plans::list(&mut tx, g.space, g.binding, g.version).await?;
             ensure!(
                 target(&current).is_ok_and(|now| now == selected),

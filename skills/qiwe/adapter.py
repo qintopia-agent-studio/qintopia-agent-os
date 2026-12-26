@@ -2062,9 +2062,17 @@ async def _record_news_preview(config: QiWeConfig, body: Dict[str, Any], result:
     for key in ("toId", "guid"):
         if key in data and (type(data[key]) not in (int, str) or str(data[key]) != str(params[key])):
             return
-    message = data.get("msgUniqueIdentifier") or data.get("msgServerId")
-    if (type(message) not in (int, str) or str(message) in ("", "0") or str(message).startswith("-")
-            or len(str(message).encode()) > 240 or any(c.isspace() for c in str(message))):
+    messages = []
+    for key in ("msgUniqueIdentifier", "msgServerId"):
+        message = data.get(key)
+        if message is None:
+            continue
+        if (type(message) not in (int, str) or str(message) in ("", "0") or str(message).startswith("-")
+                or len(str(message).encode()) > 240 or any(c.isspace() for c in str(message))):
+            return
+        if str(message) not in messages:
+            messages.append(str(message))
+    if not messages:
         return
     session = trusted_qiwe_turn_session()
     if (session["conversation_type"] != "direct" or params["toId"] != session["conversation_id"]
@@ -2074,11 +2082,13 @@ async def _record_news_preview(config: QiWeConfig, body: Dict[str, Any], result:
     if foundation is None:
         return
     source = f"{config.guid}\n{config.bot_user_id}"
+    hashes = [hashlib.sha256(f"{source}\n{message}".encode()).hexdigest() for message in messages]
     recorded = await asyncio.to_thread(
         foundation.record_news_preview, session,
         display_hash=hashlib.sha256(params["content"].encode()).hexdigest(),
         source_hash=hashlib.sha256(source.encode()).hexdigest(),
-        delivery_hash=hashlib.sha256(f"{source}\n{message}".encode()).hexdigest(),
+        delivery_hash=hashes[0],
+        delivery_alias_hash=hashes[1] if len(hashes) == 2 else None,
     )
     if not recorded:
         logger.warning("[qiwe] private news preview acknowledgement unavailable")

@@ -188,6 +188,7 @@ struct Pick {
 // The editor never supplies words, URLs, dates or routing instructions. This makes
 // unsupported additions (including changed numbers) unrepresentable in the output.
 pub(super) fn render(
+    preview_chars: Option<usize>,
     s: &Settings,
     day: NaiveDate,
     candidates: &[Candidate],
@@ -201,12 +202,17 @@ pub(super) fn render(
     let mut oldest = DateTime::<Utc>::MAX_UTC;
     let mut body = format!("{} · {}", s.template.title, day.format("%m月%d日"));
     let mut sources = String::new();
+    let mut remaining = preview_chars
+        .unwrap_or(MAX_EDITION_CHARS)
+        .min(MAX_EDITION_CHARS)
+        .saturating_sub(body.chars().count());
+    let mut included = 0;
     let sep = if s.template.layout == "spaced" {
         "\n\n"
     } else {
         "\n"
     };
-    for (i, pick) in result.items.iter().enumerate() {
+    for pick in &result.items {
         let a = candidates
             .iter()
             .find(|a| a.id == pick.id)
@@ -219,14 +225,14 @@ pub(super) fn render(
         );
         let mut item = String::new();
         if s.template.highlights > 0 {
-            if i == 0 {
+            if included == 0 {
                 item.push_str("\n重点新闻")
             }
-            if i == s.template.highlights {
+            if included == s.template.highlights {
                 item.push_str("\n其他新闻")
             }
         }
-        let n = i + 1;
+        let n = included + 1;
         item.push_str(&format!("{sep}{n:02}｜{}", a.title));
         if !pick.sentences.is_empty() {
             item.push('\n')
@@ -234,20 +240,30 @@ pub(super) fn render(
         for j in &pick.sentences {
             item.push_str(a.sentences.get(*j).context("news_editor_invalid")?);
         }
+        let mut footer = String::new();
         if s.template.sources == "inline" {
-            item.push_str(&format!("\n来源：{}", a.source))
+            item.push_str(&format!("\n来源：{}", a.source));
         } else {
-            sources.push_str(&format!("\n{n:02} {}", a.source))
+            if sources.is_empty() {
+                footer.push_str("\n\n来源");
+            }
+            footer.push_str(&format!("\n{n:02} {}", a.source));
         }
+        // Validate every pick, even after the budget fills. Keep only complete
+        // items, with their attribution, history keys and actual freshness.
+        let size = item.chars().count() + footer.chars().count();
+        if size > remaining {
+            continue;
+        }
+        remaining -= size;
+        included += 1;
+        sources.push_str(&footer);
         keys.extend(a.keys.iter().cloned());
         oldest = oldest.min(a.published);
         body.push_str(&item);
     }
-    if !sources.is_empty() {
-        body.push_str("\n\n来源");
-        body.push_str(&sources);
-    }
-    ensure!(body.chars().count() <= 4000, "news_message_too_long");
+    ensure!(included > 0, "news_preview_too_long");
+    body.push_str(&sources);
     Ok(Edition {
         text: body,
         keys,

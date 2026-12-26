@@ -53,7 +53,7 @@ pub(in super::super) async fn reply_proof(
     // Only the immediately preceding inbound turn can own the decision.
     // A previously confirmed message can only read its original receipt.
     let row = sqlx::query(
-        "SELECT p.proof_hash,p.change,p.news_delivery_hash,
+        "SELECT p.proof_hash,p.change,p.news_delivery_hash,p.news_delivery_alias_hash,
               p.news_preview_accepted_at IS NOT NULL AND p.news_preview_accepted_at < $5 AS delivered,
               p.confirmed_by_message IS NOT NULL OR NOT EXISTS (
                 SELECT 1 FROM qintopia_agent_os.agent_management_proposals other
@@ -105,10 +105,13 @@ pub(in super::super) async fn reply_proof(
         Reference::Absent => direct && row.get::<bool, _>("unique_direct_reply"),
         Reference::Invalid => false,
         Reference::Quoted {
-            delivery: quoted,
+            deliveries,
             display,
         } => {
-            *quoted == delivery
+            let alias: Option<String> = row.get("news_delivery_alias_hash");
+            deliveries
+                .iter()
+                .all(|id| id == &delivery || alias.as_ref() == Some(id))
                 && display
                     .as_ref()
                     .is_none_or(|hash| change["display_hash"] == *hash)

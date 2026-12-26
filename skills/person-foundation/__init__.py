@@ -441,7 +441,7 @@ def socket_call(request: dict[str, Any]) -> dict[str, Any]:
 
 
 def record_news_preview(session: dict[str, str], *, display_hash: str, source_hash: str,
-                        delivery_hash: str) -> bool:
+                        delivery_hash: str, delivery_alias_hash: str | None = None) -> bool:
     """Internal QiWe acknowledgement only. Never exposed to tool callers."""
     if (os.environ.get(_NEWS_FLAG) != "1" or "management_prepare" not in _tools_for("erhua")
             or os.environ.get("QINTOPIA_ERHUA_MANAGEMENT_PAUSED") == "1"):
@@ -453,7 +453,7 @@ def record_news_preview(session: dict[str, str], *, display_hash: str, source_ha
         "operation": "person_foundation_news_delivery", "schema_version": 1,
         "agent": "erhua", "tool": "management_prepare", "trusted_context": context,
         "arguments": {"display_hash": display_hash, "source_hash": source_hash,
-                      "delivery_hash": delivery_hash},
+                      "delivery_hash": delivery_hash, "delivery_alias_hash": delivery_alias_hash},
     })
     return response.get("ok") is True and response.get("result") == {"recorded": True}
 
