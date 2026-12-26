@@ -47,7 +47,6 @@ class WelcomeHost:
                 if not record:
                     return reply_error("unique_application_required")
                 data["application_ref"] = record
-                grant.subject = subject
             grant(data["application_ref"])
             result = self.service.process(**data, authorize=grant)
             grant(data["application_ref"])

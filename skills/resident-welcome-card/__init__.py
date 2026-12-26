@@ -139,7 +139,8 @@ def register(ctx):
     description = "从受权的入住申请制作欢迎卡并保存到申请附件。"
     fields = {"application_ref": {"type": "string", "description": "固定入住申请表中的记录 ID"}}
     if not card_only:
-        description += "默认只制卡，要求按条件发送时填写获准业务目标。四老师当次企微明确点名制卡时可用 name:花名 或 name:姓名，按原话提取，不推断。"
+        description += "默认只制卡。只制作或不发群时仅归档。要求按条件发送时填写获准业务目标。"
+        fields["application_ref"]["description"] += "。四老师当次企微明确制卡、索卡或索照片时也可用 name:完整花名 或 name:完整姓名。"
         fields.update(mode={"type": "string", "enum": ["card_only", "send_if_allowed"], "default": "card_only"},
                       target={"type": "string", "description": "发送时使用已登记的业务目标"})
     ctx.register_tool(

@@ -151,7 +151,7 @@ class ProfileAccessTests(unittest.TestCase):
         self.ledger.message = "请给recExampleABC做一张欢迎卡，不要发群"
         first = self.call("silaoshi", data=send)["result"]
         self.assertEqual(first["delivery_status"], "not_requested")
-        for instruction in ("请只制作recExampleABC的欢迎卡", "请归档recExampleABC的欢迎卡"):
+        for instruction in ("请只制作recExampleABC的欢迎卡", "请归档recExampleABC的欢迎卡", "请只做张recExampleABC的欢迎卡"):
             self.ledger.message = instruction
             self.assertEqual(self.call("anan", data=send)["result"], first)
         self.ledger.message = "请给recExampleABC做一张欢迎卡"
@@ -344,6 +344,13 @@ class ProfileAccessTests(unittest.TestCase):
         active = patch.dict(os.environ, {"QINTOPIA_INTERNAL_CARD_ENABLE":"1"})
         active.start()
         self.addCleanup(active.stop)
+        rule = self.grants["intake"]["operators"][0]
+        rule.update(automatic=False, manual_delivery="automatic")
+        self.write_grants()
+        self.assertEqual(submit(config, self.ref, event)["error"], "not_authorized")
+        rule.pop("manual_delivery")
+        rule["automatic"] = True
+        self.write_grants()
         self.assertEqual(submit(config, self.ref, event)["error"], "before_cutover")
         self.assertFalse(self.provider.sends)
         self.provider.created_after.return_value = True
@@ -358,29 +365,103 @@ class ProfileAccessTests(unittest.TestCase):
         self.assertEqual(self.provider.sent_items[3:], ["模拟申请通知"])
         self.assertEqual(self.provider.uploads, 1)
 
-    def test_native_group_named_request_is_bound_to_actual_subject(self):
-        send = self.manual_operators("requested_media")
-        group = {"CHAT_TYPE":"group", "CHAT_ID":"approved-group"}
-        send["application_ref"] = "name:模拟小林"
+    def named_request(self, rule, subject="模拟小林"):
+        send = self.manual_operators(rule)
+        group = rule == "requested_media"
+        chat = "approved-group" if group else "private"
+        turn = {"CHAT_TYPE": "group", "CHAT_ID": chat} if group else {}
+        send["application_ref"] = "name:" + subject
         self.provider.internal_routes = {self.target: None}
         self.provider.resolve_subject = Mock(return_value=self.ref)
-        self.provider.matches_subject = lambda name, ref: name == "模拟小林" and ref == self.ref
-        source = types.SimpleNamespace(platform="wecom", chat_type="group", chat_id="approved-group",
+        self.provider.matches_subject = lambda name, ref: name == subject and ref == self.ref
+        source = types.SimpleNamespace(platform="wecom", chat_type="group" if group else "dm", chat_id=chat,
                                        user_id="operator", is_bot=False, profile="silaoshi")
-        def request(text):
-            body = {"msgtype":"text", "chattype":"group", "from":{"userid":"operator"},
-                    "text":{"content":"@德艺双馨四老师 " + text}, "msgid":"incoming-message","chatid":"approved-group"}
+
+        def request(text, *, data=send):
+            body = {"msgtype": "text", "chattype": "group" if group else "direct", "from": {"userid": "operator"},
+                    "text": {"content": "@德艺双馨四老师 " + text if group else text},
+                    "msgid": "incoming-message", "chatid": chat}
             self.plugin.observe_wecom(types.SimpleNamespace(source=source, text=text, raw_message={"body":body},
                 message_id="incoming-message", timestamp=datetime.now(timezone.utc), internal=False, allow_gateway_control=True))
-            return self.call("silaoshi", data=send, turn=group)
+            return self.call("silaoshi", data=data, turn=turn)
+        return request
+
+    def test_native_group_named_request_is_bound_to_actual_subject(self):
+        request = self.named_request("requested_media")
         self.assertFalse(request("帮我做一下啊 模拟小王的小卡片")["ok"])
-        self.provider.resolve_subject.assert_not_called()
         self.assertFalse(request("先不要做模拟小林的小卡片")["ok"])
+        self.assertFalse(request("昨天已经给模拟小林做了欢迎卡。")["ok"])
+        self.assertFalse(request("请发我大模拟小林的卡片")["ok"])
+        self.assertFalse(request("请发我模拟小林的照片和卡片")["ok"])
+        self.provider.resolve_subject.assert_not_called()
+        self.assertEqual(self.provider.sends, [])
         self.provider.resolve_subject.return_value = None
         self.assertEqual(request("帮我做一下啊 模拟小林的小卡片")["error"], "unique_application_required")
         self.provider.resolve_subject.return_value = self.ref
         self.assertEqual(request("帮我做一下啊 模拟小林的小卡片")["result"]["delivery_status"], "sent")
         self.assertEqual(self.provider.sent_items, [PNG])
+
+    def test_named_operations_archive_despite_send_mode(self):
+        request = self.named_request("operations")
+        for text in ("请只给模拟小林做一张欢迎卡", "请仅为模拟小林制作欢迎卡", "请保存模拟小林的欢迎卡",
+                     "请给模拟小林做一张欢迎卡，不要发群", "请只制作模拟小林的欢迎卡",
+                     "请给模拟小林重做一张欢迎卡，先别发群", "请只重做模拟小林的欢迎卡"):
+            with self.subTest(text=text):
+                result = request(text)["result"]
+                self.assertEqual((result["card_status"], result["delivery_status"]), ("stored", "not_requested"))
+        self.assertEqual(self.provider.appends, 1)
+        self.assertEqual(self.provider.sends, [])
+        self.assertEqual(self.ledger.deliveries, {})
+
+    def test_named_operations_require_one_directive_before_directory_lookup(self):
+        request = self.named_request("operations")
+        for text in ("昨天已经给模拟小林做了欢迎卡。", "请给大模拟小林做一张欢迎卡", "请给模拟小林和小王做欢迎卡",
+                     "如果明天入住就给模拟小林做欢迎卡", "请给模拟小林做欢迎卡吗？", "请发我模拟小林的卡片"):
+            with self.subTest(text=text):
+                self.assertFalse(request(text)["ok"])
+        self.provider.resolve_subject.assert_not_called()
+        self.assertEqual(self.provider.uploads, 0)
+        self.assertEqual(self.provider.sends, [])
+
+    def test_named_operations_and_record_share_delivery_and_receipts(self):
+        request = self.named_request("operations")
+        text = "请给模拟小林做一张欢迎卡"
+        first = request(text)["result"]
+        self.assertEqual(first["delivery_status"], "sent")
+        replay = {"application_ref": self.ref, "mode": "send_if_allowed", "target": self.target}
+        self.assertEqual(request(text, data=replay)["result"], first)
+        self.assertEqual(self.provider.sent_items, ["模拟申请通知", PNG, "模拟原欢迎语"])
+        self.assertEqual(self.provider.uploads, 1)
+
+    def test_surname_zhang_is_not_a_card_classifier(self):
+        request = self.named_request("operations", "张小林")
+        text = "请制作张小林的欢迎卡"
+        shortened = {"application_ref": "name:小林", "mode": "send_if_allowed", "target": self.target}
+        self.assertFalse(request(text, data=shortened)["ok"])
+        self.provider.resolve_subject.assert_not_called()
+        self.assertEqual(request(text)["result"]["delivery_status"], "sent")
+        self.provider.resolve_subject.assert_called_once_with("张小林")
+        self.assertEqual(self.provider.sent_items, ["模拟申请通知", PNG, "模拟原欢迎语"])
+
+    def test_named_group_photo_request_never_creates_a_card(self):
+        request = self.named_request("requested_media")
+        result = request("请发我模拟小林的照片")["result"]
+        self.assertEqual(result, {"card_status": "not_requested", "delivery_status": "sent"})
+        self.assertEqual(self.provider.sent_items, [b"original simulated photo"])
+        self.assertEqual(self.provider.uploads, 0)
+
+    def test_named_request_cannot_fall_back_to_general_grant_during_lookup(self):
+        request = self.named_request("operations")
+
+        def revoke(subject):
+            self.grants["silaoshi"]["operators"][0].pop("manual_delivery")
+            self.write_grants()
+            return self.ref
+
+        self.provider.resolve_subject.side_effect = revoke
+        self.assertFalse(request("请只给模拟小林做欢迎卡", data={"application_ref": "name:模拟小林"})["ok"])
+        self.assertEqual(self.provider.uploads, 0)
+        self.assertEqual(self.provider.sends, [])
 
     def test_delegated_intake_keeps_its_identity_and_uses_the_current_assignment(self):
         config = self.intake_config("assigned_work", "silaoshi")

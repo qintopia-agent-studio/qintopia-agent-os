@@ -94,18 +94,24 @@ def manual_request(text, rule):
         return None
     text = re.sub(r"^(?:@(?:四老师|岸岸)\s*)?(?:麻烦|请)?(?:帮我)?\s*", "", text.strip()).rstrip("。！!")
     subject = r"([^\s，。？！；,;「」]{1,300}?)"
-    card = r"(?:入住)?(?:欢迎卡片|欢迎卡|成员卡片|卡片)"
+    card = r"(?:入住)?(?:欢迎卡片|欢迎卡|成员卡片|小卡片|卡片)"
     if rule == "operations":
-        text, no_send = re.subn(r"\s*[，,]?\s*(?:不要|不用|别|不)(?:发送|发群)\s*$", "", text)
-        text, only = re.subn(r"^(?:只|仅)(?=给|为|制作|做|归档|保存)", "", text)
+        text, no_send = re.subn(r"\s*[，,]?\s*(?:先|暂时)?(?:不要|不用|别|不)(?:发送|发群|发)\s*$", "", text)
+        text, only = re.subn(r"^(?:只|仅)(?=给|为|制|做|重做|重新|归档|保存)", "", text)
         action = "archive" if no_send or only else "image"
-        forms = [(rf"(?:给|为)\s*{subject}\s*(?:制作|做|制)(?:一张|个|张)?{card}", action),
-                 (rf"(?:制作|做|制)(?:一张|个|张)?\s*{subject}\s*的{card}", action),
+        make = r"(?:制作|做|制|重做|重新制作|重新做)"
+        # An unseparated 张 before a name can be the surname. Never strip it to match a shorter name.
+        quantity = r"(?:一张|个|张(?=\s|rec[A-Za-z0-9]+的|https://))?"
+        forms = [(rf"(?:给|为)\s*{subject}\s*{make}(?:一张|个|张)?{card}", action),
+                 (rf"{make}{quantity}\s*{subject}\s*的{card}", action),
                  (rf"(?:制作|做){card}\s+{subject}", action),
                  (rf"(?:归档|保存)\s*{subject}\s*的{card}", "archive")]
-    else:
+    elif rule == "requested_media":
         forms = [(rf"(?:给我|发我|发一下|发|看一下|看看|要)\s*{subject}\s*的{item}", part)
                  for item, part in ((card, "image"), ("(?:原)?照片", "photo"))]
+        forms.append((rf"做一下啊?\s*{subject}\s*的{card}", "image"))
+    else:
+        return None
     for pattern, part in forms:
         match = re.fullmatch(pattern, text)
         if match:
@@ -147,6 +153,7 @@ class ProfileGrant:
         self.authorization = None
         self.manual_delivery = None
         self.manual_target = None
+        self.named_instruction = None
 
     def resolve_name(self, subject, target, provider):
         # No directory searches on behalf of a model without a bound native request.
@@ -156,6 +163,10 @@ class ProfileGrant:
                 or self.context["platform"] != "wecom"):
             raise PermissionError
         self._check(None, target, lookup=True)
+        instruction = manual_request(text, self.manual_delivery)
+        if instruction is None or instruction[1] != subject:
+            raise PermissionError
+        self.named_instruction = instruction
         return provider.resolve_subject(subject)
 
     def __call__(self, application_ref, target=None):
@@ -200,21 +211,22 @@ class ProfileGrant:
                             or not re.fullmatch(r"intake:[a-f0-9]{64}", self.context["message_id"])):
                         raise PermissionError
                     manual = "automatic"
-                if manual not in (None, "automatic") and (manual not in ("operations", "requested_media")
+                elif manual is not None and (manual not in ("operations", "requested_media")
                         or len(targets) != 1 or not identifier(targets[0]) or len(targets[0]) > 80
                         or self.context["platform"] not in ("wecom", "qiwe")
                         or (manual == "requested_media" and self.context["chat_type"] != "group")):
                     raise PermissionError("invalid_manual_rule")
                 manual_target = targets[0] if manual else None
-                if lookup:
-                    if manual not in ("operations", "requested_media") or not refs or (not target and manual != "operations"):
-                        raise PermissionError
-                    return
+                if lookup and (manual not in ("operations", "requested_media") or not refs
+                               or (not target and manual != "operations")):
+                    raise PermissionError
                 if scope == "assigned_work":
-                    assigned = (self.assignment(owner, application_ref, notice=True) if manual in ("operations", "automatic")
-                                else self.assignment(owner, application_ref))
-                    if assigned is not True:
-                        raise PermissionError("application_not_assigned")
+                    # Pin the grant during name lookup. Check assignment as soon as the record is known.
+                    if not lookup:
+                        assigned = (self.assignment(owner, application_ref, notice=True) if manual in ("operations", "automatic")
+                                    else self.assignment(owner, application_ref))
+                        if assigned is not True:
+                            raise PermissionError("application_not_assigned")
                     authorization = {"scope": scope, "owner": owner}
                 else:
                     authorization = {"scope": scope, "record": application_ref}

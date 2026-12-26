@@ -110,18 +110,6 @@ class MediaReceipt:
         sync_directory(self.path.parent)
 
 
-def named_card_request(text, subject):
-    """Model selects the action. Bind its subject to this human turn and veto ambiguous side effects."""
-    if (text.count(subject) != 1 or "卡" not in text or len(text) > 160
-            or re.search(r"不|别|禁止|先等|取消|如果|假如|暂缓|是否|[?？]|转发|引用|[「」“”]|以及|还有|、", text)):
-        return None
-    if "只制" in text or "仅制" in text or "只做" in text or "仅做" in text:
-        return "archive", subject
-    if not re.search(r"做|制|要|发|给|取|重出", text.replace(subject, "")):
-        return None
-    return "image", subject
-
-
 class WelcomeCardService:
     def __init__(self, ledger, provider, renderer, sender, spool_dir, template_version):
         self.ledger = ledger
@@ -225,14 +213,9 @@ class WelcomeCardService:
         delivery = {**args, "target": target, "namespace": binding[0], "conversation": binding[1],
                     "manual": {**authorize.context, "rule": rule}}
         context = self.ledger.step("manual_context", **delivery)
-        named = getattr(authorize, "subject", None)
-        if automatic:
-            instruction = ("image", record)
-        elif named and target in internal:
-            instruction = named_card_request(context["text"], named)
-        else:
-            instruction = manual_request(context["text"], rule)
-        if instruction is None:
+        instruction = ("image", record) if automatic else manual_request(context["text"], rule)
+        named = getattr(authorize, "named_instruction", None)
+        if instruction is None or (named is not None and instruction != named):
             raise WelcomeError("approval_required")
         requested, subject = instruction
         if not self.provider.matches_subject(subject, record):
