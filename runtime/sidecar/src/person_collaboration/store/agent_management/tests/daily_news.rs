@@ -10,6 +10,9 @@ use chrono::Timelike;
 use chrono_tz::Asia::Shanghai;
 use std::sync::{Arc, Mutex};
 
+// Serialize process-wide settings even while a socket child inherits them.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const NEWS_FLAG: &str = "QINTOPIA_ERHUA_DAILY_NEWS_MANAGEMENT";
 const CAPS: &[&str] = &[
     "erhua.manage_space_configuration",
@@ -757,8 +760,15 @@ async fn isolated_with_policy<F: std::future::Future<Output = Result<()>> + Send
     case: fn(Arc<News>) -> F,
     approve: bool,
 ) -> Result<()> {
-    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = SERIAL.lock().await;
+    // Exact test selectors may run in separate binaries against the same
+    // disposable database. Guard global switches from setup through restore.
+    let database = crate::foundation_test_support::database_url("QINTOPIA_COLLABORATION_TEST")?;
+    let test_pool = crate::person_collaboration::connect_local(&database).await?;
+    let mut exclusive = test_pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('daily_news_test_switches',0))")
+        .execute(&mut *exclusive)
+        .await?;
     let f = Arc::new(News::setup().await?);
     let pool = &f.s.store.pool;
     let original:Vec<(String,bool)>=sqlx::query_as(
@@ -803,6 +813,7 @@ async fn isolated_with_policy<F: std::future::Future<Output = Result<()>> + Send
     }
     sqlx::query("UPDATE qintopia_agent_os.automation_definition_versions SET status='paused',next_run_at=NULL
         WHERE space_id=ANY($1) AND status='active'").bind([f.space,f.ai].as_slice()).execute(pool).await?;
+    exclusive.commit().await?;
     result?
 }
 
@@ -841,6 +852,9 @@ async fn daily_news_restart_and_mid_edit_revocation() -> Result<()> {
 async fn daily_news_profile_through_broker() -> Result<()> {
     const CHILD: &str = "QINTOPIA_NEWS_SOCKET_FIXTURE_CHILD";
     if env::var(CHILD).as_deref() != Ok("1") {
+        // Hold the parent process lock until the child has restored the
+        // database. Only the child enters isolated_with_policy.
+        let _guard = SERIAL.lock().await;
         let name = concat!(module_path!(), "::daily_news_profile_through_broker")
             .split_once("::")
             .unwrap()

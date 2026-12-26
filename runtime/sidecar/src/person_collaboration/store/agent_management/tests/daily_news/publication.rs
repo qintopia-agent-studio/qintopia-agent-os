@@ -92,6 +92,46 @@ impl News {
             "management_reply_invalid"
         );
         assert!(self.news_policy().await?.is_null());
+
+        // A batched arrival cannot prove the reply followed the accepted
+        // preview, or that a competing turn did not interrupt consent. Never
+        // break an inbound tie using insertion order or a random message ID.
+        for interrupted in [false, true] {
+            let event = start().await?;
+            let p = s.call(OWNER, &event, PREPARE, approve.clone()).await?;
+            self.accept_preview(
+                OWNER,
+                &event,
+                p["reply"].as_str().unwrap(),
+                &Uuid::new_v4().to_string(),
+            )
+            .await?;
+            let same_time = if interrupted {
+                s.message(OWNER, "先等一下").await?
+            } else {
+                event
+            };
+            let answer = s.message(OWNER, "可以").await?;
+            let tied = sqlx::query(
+                "UPDATE qintopia_messages.raw_events answer SET received_at=other.received_at
+                 FROM qintopia_messages.raw_events other
+                 WHERE answer.source='qiwe' AND answer.event_id=$1
+                   AND other.source='qiwe' AND other.event_id=$2",
+            )
+            .bind(&answer)
+            .bind(&same_time)
+            .execute(&s.store.pool)
+            .await?;
+            assert_eq!(tied.rows_affected(), 1);
+            assert_eq!(
+                s.call(OWNER, &answer, PREPARE, json!({"action":"check_reply"}))
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                "management_reply_invalid"
+            );
+            assert!(self.news_policy().await?.is_null());
+        }
         Ok(())
     }
 
