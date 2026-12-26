@@ -115,11 +115,16 @@ class ServiceTests(unittest.TestCase):
         ledger = ScriptedLedger(responses)
         return ArrivalService(ledger, self.provider, self.sender, self.temp.name), ledger
 
-    @staticmethod
-    def grant(building=None, target=None, *, formal=False, conversation=None):
-        if building is not None:
-            assert building == "一栋" and target == TARGET and conversation == TURN["chat_id"]
-        return "erhua"
+    class BackgroundGrant:
+        def operator_route(self, sender):
+            return None
+
+        def __call__(self, building=None, target=None, *, formal=False, conversation=None):
+            if building is not None:
+                assert building == "一栋" and target == TARGET and conversation == TURN["chat_id"]
+            return "erhua"
+
+    grant = BackgroundGrant()
 
     def test_no_card_sends_only_date_and_public_text(self):
         c = context()
@@ -191,7 +196,6 @@ class ServiceTests(unittest.TestCase):
         self.assertFalse(self.sender.calls)
 
     def test_formal_waits_for_card_and_for_both_approvals(self):
-        grant = lambda *args, **kwargs: "erhua"
         for has_card, alias in ((False, ""), (True, "微信123456789"), (True, "")):
             self.provider.material.update({"花名": alias, "姓名": "模拟登记名"})
             c = {**context(card=has_card), "phase": "formal"}
@@ -199,7 +203,7 @@ class ServiceTests(unittest.TestCase):
             if has_card:
                 calls.append(("prepare_formal", {"status": "awaiting_approval"}))
             service, ledger = self.service(calls)
-            result = service.process(CASE, grant)
+            result = service.process(CASE, self.grant)
             self.assertEqual(result["status"], "awaiting_approval" if has_card else "awaiting_card")
             self.assertEqual(set(result), {"phase", "status", "parts"})
             if has_card:
@@ -370,7 +374,7 @@ class ProfileTests(unittest.TestCase):
     def test_forged_profile_token_and_model_destinations_rejected(self):
         with self.assertRaises(PermissionError):
             Grant(self.grants_path, "silaoshi", os.geteuid(), self.token, TURN)()
-        for extra in ("profile", "target", "text", "artifact", "path", "url", "phase", "chat_id", "receipt", "approved"):
+        for extra in ("profile", "target", "text", "artifact", "path", "url", "phase", "chat_id", "receipt", "approved", "operator_route", "archive_selection"):
             with self.assertRaises(ValueError):
                 arguments({"case_ref": CASE, extra: "caller-selected"})
 
@@ -379,7 +383,7 @@ class ProfileTests(unittest.TestCase):
         self.config["profiles"]["erhua"]["routes"]["二栋"] = other
         self.save()
         sender = Sender()
-        sender.target_binding = lambda target, profile: ("simulated-qiwe", "other-group")
+        sender.target_binding = lambda target, profile: ("simulated-qiwe", "other-group" if target == other else TURN["chat_id"])
         ledger = ScriptedLedger([("context", {**context(), "conversation": "other-group",
             "building": "二栋", "target": other})])
         service = ArrivalService(ledger, Source(), sender, self.root, refresh_stale=True)
@@ -391,6 +395,18 @@ class ProfileTests(unittest.TestCase):
             read.assert_not_called()
         self.assertEqual([name for name, _ in ledger.calls], ["context"])
         self.assertEqual(sender.calls, [])
+        # The ledger must see the operator's bound destination before it
+        # can report the other building's missing identity or ambiguous card.
+        scoped = {"target": TARGET, "building": "一栋", "namespace": "simulated-qiwe", "conversation": TURN["chat_id"]}
+        def unavailable(operation, **data):
+            self.assertEqual(operation, "context")
+            if data.get("operator_route") != scoped:
+                raise ArrivalError("card_version_ambiguous")
+            raise ArrivalError("case_or_route_not_ready")
+        with patch.object(ledger, "step", side_effect=unavailable) as query:
+            self.assertEqual(host.invoke(envelope, os.geteuid()), {"ok": False, "error": "not_authorized"})
+            self.assertEqual(query.call_args.kwargs["operator_route"], scoped)
+        self.assertFalse(sender.calls)
 
     def test_untrusted_host_cannot_claim_complete_or_supply_instructions(self):
         sent = {"image": "sent", "text": "sent"}

@@ -52,6 +52,7 @@ pub(super) async fn resolve(
     read_basis: bool,
 ) -> Result<Value> {
     let case = req.case_ref.ok_or_else(|| anyhow!("invalid_request"))?;
+    let operator = req.operator_route.as_ref();
     let rows = sqlx::query(&format!("SELECT c.*,events.preview,events.formal,a.revision AS application_revision,a.consent_version,a.field_hash,a.record_ref,
         EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_actions wa
             WHERE wa.case_id=c.id AND wa.phase='formal' AND wa.foundation_basis ? 'arrival_destination'
@@ -74,8 +75,12 @@ pub(super) async fn resolve(
             AND cap.enabled AND $3=ANY(cap.allowed_callers)
         {EVENTS}
         WHERE c.id=$1 AND NOT c.manual_hold
+          AND ($5::uuid IS NULL OR (t.id=$5 AND t.building_code=$6 AND t.namespace=$7 AND t.conversation_ref=$8))
         ORDER BY r.id LIMIT 2 FOR SHARE OF c,a,l,p,ids,v,s,t,r,f,sc,ten,cap"))
-        .bind(case).bind(&scope.tenant).bind(&req.profile).bind(&scope.mode).fetch_all(&mut **tx).await?;
+        .bind(case).bind(&scope.tenant).bind(&req.profile).bind(&scope.mode)
+        .bind(operator.map(|r| r.target)).bind(operator.map(|r| &r.building))
+        .bind(operator.map(|r| &r.namespace)).bind(operator.map(|r| &r.conversation))
+        .fetch_all(&mut **tx).await?;
     ensure!(rows.len() == 1, "case_or_route_not_ready");
     let row = &rows[0];
     let route: Uuid = row.get("route");
@@ -113,6 +118,13 @@ pub(super) async fn resolve(
         "application":row.get::<Uuid,_>("application_id"),"person":row.get::<Uuid,_>("person_id"),
         "identity_link":row.get::<Uuid,_>("identity_link_id"),"identity_version":row.get::<i64,_>("identity_version"),
         "epoch":row.get::<i64,_>("execution_epoch")});
+    crate::resident_welcome::shared::check_manual_history(
+        tx,
+        &scope.tenant,
+        row.get("application_id"),
+        row.get("target"),
+    )
+    .await?;
     let preview = states(tx, case).await?;
     let in_house = snapshot.state == StayState::InHouse && arrival <= snapshot.business_date;
     let formal_due = in_house && row.get::<bool, _>("formal");
@@ -194,7 +206,7 @@ pub(super) async fn resolve(
     } else {
         Value::Null
     };
-    let card = super::archive::current(tx, case, row, scope).await?;
+    let card = super::archive::current(tx, case, row, scope, req).await?;
     let basis = json!({"member":member,"phase":phase,"destination":destination,"case_version":row.get::<i64,_>("version"),
         "field_hash":row.get::<String,_>("field_hash"),"application_revision":row.get::<i64,_>("application_revision"),
         "consent_version":row.get::<i64,_>("consent_version"),"projection_hash":row.get::<String,_>("projection_hash"),

@@ -65,7 +65,10 @@ class Provider(FeishuWelcomeStore):
 
     def _field_files(self, record, field):
         assert record in self.contexts and field == self.card_field
-        return [("simulated-" + record, len(PNG))] if self.contexts[record].get("available") else []
+        if not self.contexts[record].get("available"):
+            return []
+        older = [("simulated-stale", len(PNG))] if record == "recArrival1" else []
+        return older + [("simulated-" + record, len(PNG))]
 
     def _download(self, record, token, directory):
         assert token == "simulated-" + record
@@ -261,6 +264,12 @@ def main():
             with patch.dict(os.environ, env), patch.dict(sys.modules, {"gateway": gateway}):
                 mounted = Registry()
                 plugin.register(mounted)
+                # Missing and out-of-room cases must be indistinguishable
+                # before a source refresh, even with both grants present.
+                for inaccessible in (contexts[1]["case_ref"], "00000000-0000-4000-8000-000000000000"):
+                    denied = json.loads(mounted.tools["qintopia_resident_arrival"]({"case_ref": inaccessible}))
+                    assert denied == {"ok": False, "error": "not_authorized"}, denied
+                assert not sender.calls and not source.reads and not sources[1].reads
                 routes = config['profiles']['erhua']['routes']
                 revoked_building = contexts[0]['building']
                 revoked_target = routes.pop(revoked_building)

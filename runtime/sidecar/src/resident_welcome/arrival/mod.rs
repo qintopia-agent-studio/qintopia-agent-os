@@ -70,9 +70,20 @@ use sqlx::{postgres::PgPoolOptions, PgPool, Postgres, Row, Transaction};
 use std::io::{self, Read};
 use uuid::Uuid;
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OperatorRoute {
+    target: Uuid,
+    building: String,
+    namespace: String,
+    conversation: String,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
+    operator_route: Option<OperatorRoute>,
+    archive_selection: Option<archive::Selection>,
     operation: String,
     phase: Option<String>,
     proof_hash: Option<String>,

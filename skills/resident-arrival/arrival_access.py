@@ -61,7 +61,7 @@ class Grant:
         self.digest = hashlib.sha256(token.encode()).hexdigest() if token else None
         self.context = turn(context) if not worker else None
 
-    def __call__(self, building=None, target=None, *, formal=False, conversation=None):
+    def _profile_grants(self):
         try:
             root = unique_json(private_file(self.path))
             bindings = root["profiles"]
@@ -89,21 +89,39 @@ class Grant:
             routes = value["routes"]
             if not isinstance(routes, dict) or not routes:
                 raise PermissionError
-            if building is not None and (building not in routes or routes[building] != target):
-                raise RouteNotAuthorized("not_authorized")
-            if (building is not None and not self.worker and self.context["chat_type"] == "group"
-                    and self.context["chat_id"] != conversation):
-                raise RouteNotAuthorized("not_authorized")
-            if formal:
-                allowed = value.get("formal_routes")
-                if (self.profile != "erhua" or not isinstance(allowed, dict) or not building or not target
-                        or allowed.get(building) != target):
-                    raise RouteNotAuthorized("not_authorized")
-            return self.profile
-        except RouteNotAuthorized:
-            raise
+            return value
         except (KeyError, TypeError, ValueError, OSError):
             raise PermissionError("not_authorized") from None
+
+    def operator_route(self, sender):
+        if self.worker or self.context["chat_type"] != "group":
+            return None
+        # Resolve from the authenticated turn and local allowlist, never
+        # from the case or a model-provided target. No ambiguous binding.
+        matches = []
+        for building, target in self._profile_grants()["routes"].items():
+            binding = sender.target_binding(target, self.profile)
+            if binding and binding[1] == self.context["chat_id"] and sender.manual_route(target) is None:
+                matches.append({"target": target, "building": building,
+                                "namespace": binding[0], "conversation": binding[1]})
+        if len(matches) != 1:
+            raise RouteNotAuthorized("not_authorized")
+        return matches[0]
+
+    def __call__(self, building=None, target=None, *, formal=False, conversation=None):
+        value = self._profile_grants()
+        routes = value["routes"]
+        if building is not None and (building not in routes or routes[building] != target):
+            raise RouteNotAuthorized("not_authorized")
+        if (building is not None and not self.worker and self.context["chat_type"] == "group"
+                and self.context["chat_id"] != conversation):
+            raise RouteNotAuthorized("not_authorized")
+        if formal:
+            allowed = value.get("formal_routes")
+            if (self.profile != "erhua" or not isinstance(allowed, dict) or not building or not target
+                    or allowed.get(building) != target):
+                raise RouteNotAuthorized("not_authorized")
+        return self.profile
 
 
 def request_host(data, profile, context, *, socket_path, server_uid, credential_file):

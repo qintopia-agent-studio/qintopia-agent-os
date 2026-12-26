@@ -14,6 +14,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+if __package__:
+    from .nats_capture import parse_strict_bounded_json
+else:
+    from nats_capture import parse_strict_bounded_json
+
 
 MAX_IMAGE = 4 * 1024 * 1024
 reply_event = contextvars.ContextVar("qiwe_sensor_history_reply_event", default=None)
@@ -203,7 +208,7 @@ async def post(http, url, token, *, single_result=False, **kwargs):
     async with http.post(
         url, headers={"x-qiwei-token": token}, allow_redirects=False, **kwargs
     ) as resp:
-        result = json.loads(await response_bytes(resp, 65536))
+        result = parse_strict_bounded_json(await response_bytes(resp, 65536), max_bytes=65536)
     if single_result and isinstance(result.get("data"), list) and len(result["data"]) == 1:
         result["data"] = result["data"][0]
     if (

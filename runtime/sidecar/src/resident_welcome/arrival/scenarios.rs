@@ -780,6 +780,25 @@ pub(super) async fn application(f: &Fixture, n: usize) -> Result<()> {
 }
 
 pub(super) async fn original(f: &Fixture, n: usize, material: &str, hash: &str) -> Result<()> {
+    original_file(
+        f,
+        n,
+        material,
+        hash,
+        &format!("simulated-recArrival{n}"),
+        "fixture-v10",
+    )
+    .await
+}
+
+pub(super) async fn original_file(
+    f: &Fixture,
+    n: usize,
+    material: &str,
+    hash: &str,
+    token: &str,
+    template: &str,
+) -> Result<()> {
     let pool = &f.welcome.pool;
     let binding:Uuid=sqlx::query_scalar("SELECT binding_id FROM qintopia_agent_os.application_intake_states WHERE tenant_key=$1 AND record_ref=$2")
         .bind(&f.tenant).bind(format!("recArrival{n}")).fetch_one(pool).await?;
@@ -789,7 +808,7 @@ pub(super) async fn original(f: &Fixture, n: usize, material: &str, hash: &str) 
     .bind(&f.tenant)
     .execute(pool)
     .await?;
-    let mut r = json!({"operation":"open","profile":"silaoshi","internal_only":true,"record":format!("recArrival{n}"),"template":"fixture-v10",
+    let mut r = json!({"operation":"open","profile":"silaoshi","internal_only":true,"record":format!("recArrival{n}"),"template":template,
         "authorization":{"scope":"assigned_work","owner":"silaoshi"},"material":material,"resource":"2".repeat(64),"field_hash":application_hash(&format!("recArrival{n}"))});
     let call = |v| crate::resident_welcome::shared::fixture_step(pool, &f.tenant, binding, v);
     r["work"] = call(r.clone()).await?["work"].clone();
@@ -799,7 +818,7 @@ pub(super) async fn original(f: &Fixture, n: usize, material: &str, hash: &str) 
     r["operation"] = json!("begin_upload");
     assert_eq!(call(r.clone()).await?["started"], true);
     r["operation"] = json!("finish_upload");
-    r["attachment"] = json!(format!("simulated-recArrival{n}"));
+    r["attachment"] = json!(token);
     call(r).await?;
     sqlx::query(
         "UPDATE qintopia_agent_os.collaboration_tenants SET mode='synthetic' WHERE tenant_key=$1",

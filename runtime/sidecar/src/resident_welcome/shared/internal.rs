@@ -22,8 +22,8 @@ fn key(scope: &Scope, application: Uuid, r: &Request) -> String {
 }
 
 // Keep the original key prefix for readback. A changed application or
-// consent may have identical material. Only a preparation that never began
-// uploading can be left behind for a new version. Never rewrite its basis.
+// consent may have identical material. Preserve preparations and completed
+// historical receipts without reopening or overwriting unresolved uploads.
 async fn current_archive(
     tx: &mut Transaction<'_, Postgres>,
     scope: &Scope,
@@ -54,7 +54,7 @@ async fn current_archive(
     // Existing jobs from before versioned keys retain their work and media
     // receipts. Never bypass an unresolved upload by opening another work.
     let prior = sqlx::query(
-        "SELECT idempotency_key,metadata->'internal_card' AS card
+        "SELECT idempotency_key,status,metadata->'internal_card' AS card
         FROM qintopia_agent_os.work_items WHERE work_item_type='welcome_card'
         AND (idempotency_key=$1 OR starts_with(idempotency_key,$1||'/'))
         AND metadata ? 'internal_card' FOR SHARE",
@@ -68,6 +68,33 @@ async fn current_archive(
         let existing: String = row.get("idempotency_key");
         if saved["status"] == "prepared" && saved["source"] != source && existing != current {
             continue;
+        }
+        // A positively reconciled older upload belongs to its original
+        // permission version. Retain it without authorizing reuse or
+        // preventing the producer from registering the current version.
+        if saved["status"] == "registered"
+            && row.get::<&str, _>("status") == "completed"
+            && saved["token_hash"].as_str().is_some_and(sha)
+            && saved["digest"].as_str().is_some_and(sha)
+            && existing != current
+        {
+            let prior = &saved["source"];
+            if let (Some(revision), Some(consent)) = (
+                prior["revision"].as_i64(),
+                prior["consent_version"].as_i64(),
+            ) {
+                let now = (
+                    application.get::<i64, _>("revision"),
+                    application.get::<i64, _>("consent_version"),
+                );
+                if revision <= now.0
+                    && consent <= now.1
+                    && (revision, consent) != now
+                    && (existing == base || existing == format!("{base}/{revision}/{consent}"))
+                {
+                    continue;
+                }
+            }
         }
         let legacy = saved["source"].is_null()
             && saved["status"] == "registered"

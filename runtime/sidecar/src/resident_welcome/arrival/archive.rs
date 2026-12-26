@@ -5,12 +5,35 @@ use serde_json::{json, Value};
 use sqlx::{postgres::PgRow, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+// Sent only on a second read by the private host. The model cannot
+// provide a material digest, choose an attachment or select a phase.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Selection {
+    material: String,
+    attachments: Vec<String>,
+}
+
 pub(super) async fn current(
     tx: &mut Transaction<'_, Postgres>,
     case: Uuid,
     row: &PgRow,
     scope: &Scope,
+    req: &Request,
 ) -> Result<Value> {
+    let proof = req.archive_selection.as_ref();
+    if let Some(selection) = proof {
+        let ids = &selection.attachments;
+        ensure!(
+            super::sha(&selection.material)
+                && !ids.is_empty()
+                && ids.iter().all(|id| super::sha(id))
+                && ids.iter().collect::<std::collections::HashSet<_>>().len() == ids.len(),
+            "card_version_ambiguous"
+        );
+    }
+    let material = proof.map(|s| &s.material);
+    let attachments = proof.map(|s| &s.attachments);
     let cards = sqlx::query("SELECT ar.id,ar.content_hash,ar.metadata,right(u.storage_ref,64) AS token_hash,
         CASE WHEN w.idempotency_key LIKE 'shared-welcome-card/%' THEN split_part(w.idempotency_key,'/',-2) END AS material
         FROM qintopia_agent_os.welcome_artifact_bindings b
@@ -21,11 +44,14 @@ pub(super) async fn current(
           AND ar.metadata->>'shared_archive_resource'=$6
           AND right(u.storage_ref,64) ~ '^[a-f0-9]{64}$'
           AND u.storage_ref=concat('feishu-base://resident-welcome/',b.application_id,'/',ar.id,'/',right(u.storage_ref,64))
+          AND ($8::text IS NULL OR (
+            CASE WHEN w.idempotency_key LIKE 'shared-welcome-card/%' THEN split_part(w.idempotency_key,'/',-2)
+                 ELSE ar.metadata->>'arrival_material' END=$8 AND right(u.storage_ref,64)=ANY($9::text[])))
         ORDER BY ar.created_at DESC,ar.id DESC LIMIT 2 FOR SHARE OF b,ar,u")
         .bind(case).bind(row.get::<Uuid,_>("application_id")).bind(row.get::<i64,_>("version"))
         .bind(row.get::<i64,_>("application_revision")).bind(row.get::<i64,_>("consent_version"))
-        .bind(row.get::<String,_>("resource_sha256")).bind(row.get::<Uuid,_>("target")).fetch_all(&mut **tx).await?;
-    ensure!(cards.len() <= 1, "card_version_ambiguous");
+        .bind(row.get::<String,_>("resource_sha256")).bind(row.get::<Uuid,_>("target"))
+        .bind(material).bind(attachments).fetch_all(&mut **tx).await?;
     // A producer may have archived before the stay and resident were linked.
     // Read only completed, recorded uploads from the same application binding.
     let app: Uuid = row.get("application_id");
@@ -43,9 +69,30 @@ pub(super) async fn current(
             AND w.idempotency_key LIKE concat('internal-card/',b.id,'/',a.id,'/',$3::text,'/%')
             AND ((w.metadata->'internal_card'->'source' @> jsonb_build_object('revision',a.revision,'consent_version',a.consent_version,'field_hash',a.field_hash))
                 OR (w.metadata->'internal_card'->'source' IS NULL AND a.revision=1 AND a.consent_version=1))
+            AND ($5::text IS NULL OR (split_part(w.idempotency_key,'/',5)=$5
+                AND w.metadata->'internal_card'->>'token_hash'=ANY($6::text[])))
         LIMIT 2 FOR SHARE OF w,i,b,sc,a")
-        .bind(&scope.tenant).bind(app).bind(&resource).bind(row.get::<String,_>("property_id")).fetch_all(&mut **tx).await?;
-    ensure!(originals.len() <= 1, "card_version_ambiguous");
+        .bind(&scope.tenant).bind(app).bind(&resource).bind(row.get::<String,_>("property_id"))
+        .bind(material).bind(attachments).fetch_all(&mut **tx).await?;
+    // Two rows are enough to detect ambiguity. Apply the current row's
+    // material and attachment evidence *before* that limit on the next read.
+    // A conflict is never an empty card or authorization to send text.
+    let mismatch = cards.first().zip(originals.first()).is_some_and(|(c, w)| {
+        let state: Value = w.get("card");
+        state["token_hash"] != c.get::<&str, _>("token_hash")
+            || state["digest"] != c.get::<&str, _>("content_hash")
+    });
+    if cards.len() > 1 || originals.len() > 1 || mismatch {
+        ensure!(
+            proof.is_none() && matches!(req.operation.as_str(), "context" | "refresh"),
+            "card_version_ambiguous"
+        );
+        return Ok(json!({"selection_required":true}));
+    }
+    ensure!(
+        proof.is_none() || !cards.is_empty() || !originals.is_empty(),
+        "card_version_ambiguous"
+    );
     if let Some(c) = cards.first() {
         let metadata: Value = c.get("metadata");
         let material = c
@@ -54,13 +101,6 @@ pub(super) async fn current(
         ensure!(material.as_deref().is_none_or(super::sha), "source_changed");
         let token: String = c.get("token_hash");
         let hash: String = c.get("content_hash");
-        if let Some(original) = originals.first() {
-            let state: Value = original.get("card");
-            ensure!(
-                state["token_hash"] == token && state["digest"] == hash,
-                "card_version_ambiguous"
-            );
-        }
         if !metadata["arrival_archive"].is_null() {
             ensure!(
                 originals

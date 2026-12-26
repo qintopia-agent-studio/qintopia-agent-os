@@ -16,6 +16,8 @@ use uuid::Uuid;
 
 #[path = "scenarios.rs"]
 mod scenarios;
+#[path = "takeover_tests.rs"]
+mod takeover_tests;
 
 async fn request(f: &Fixture, n: usize, mut value: Value) -> Result<Value> {
     value["profile"] = json!("erhua");
@@ -225,6 +227,7 @@ async fn resident_arrival_postgres_receipts_and_races() -> Result<()> {
     card(&f, 1, true).await?;
     assert_eq!(start(&f, 1, "image").await?["status"], "sent");
     scenarios::formal_receipts(&f).await?;
+    takeover_tests::manual_history().await?;
     Ok(())
 }
 
@@ -319,6 +322,7 @@ async fn resident_arrival_postgres_admission_and_revocation() -> Result<()> {
     finish(&f, 1, "image", &started, "sent").await?;
     assert!(start(&f, 1, "text").await.is_err());
     scenarios::approval_and_membership().await?;
+    takeover_tests::registered_before_renewal().await?;
     Ok(())
 }
 
@@ -327,12 +331,32 @@ async fn resident_arrival_postgres_admission_and_revocation() -> Result<()> {
 async fn resident_arrival_postgres_current_guards() -> Result<()> {
     let f = configured(true).await?;
     let original = context(&f, 0).await?;
+    let other = context(&f, 1).await?;
     sqlx::query("UPDATE qintopia_agent_os.welcome_source_versions v SET projection=projection-'arrival_date' FROM qintopia_agent_os.welcome_cases c WHERE c.id=$1 AND v.source_instance=c.source_instance AND v.aggregate_id=c.order_id AND v.aggregate_type='order'")
         .bind(case(&f,0)).execute(&f.welcome.pool).await?;
     assert_eq!(
         context(&f, 0).await.unwrap_err().to_string(),
         "arrival_date_required"
     );
+    // Even with a broken projection, the second room cannot distinguish
+    // the first room's error from an inaccessible or missing stay.
+    for key in ["target", "building", "namespace", "conversation"] {
+        let mut route = json!({"target":original["target"],"building":original["building"],
+            "namespace":original["namespace"],"conversation":original["conversation"]});
+        route[key] = if key == "namespace" {
+            json!("unrelated-namespace")
+        } else {
+            other[key].clone()
+        };
+        for operation in ["context", "refresh_route"] {
+            let denied =
+                request(&f, 0, json!({"operation":operation,"operator_route":route})).await;
+            assert!(
+                matches!(denied, Err(e) if e.to_string()=="case_or_route_not_ready"),
+                "{key} {operation}"
+            );
+        }
+    }
     event(
         &f,
         0,
@@ -372,6 +396,7 @@ async fn resident_arrival_postgres_current_guards() -> Result<()> {
     assert!(context(&f, 1).await.is_err());
     scenarios::old_entry_and_epoch().await?;
     scenarios::historical_archive().await?;
+    takeover_tests::changed_photo().await?;
     Ok(())
 }
 
@@ -485,6 +510,8 @@ async fn run_journey(
                             &root,"simulated-read-only".into(),source,property,true)?.order(&order)).await
                 } else if value["fixture"]=="archive" {
                     scenarios::original(f,1,value["material"].as_str().unwrap(),value["digest"].as_str().unwrap()).await?;
+                    // A later attachment for stale input must not replace the confirmed current card.
+                    scenarios::original_file(f,1,&digest(b"previous photo"),&digest(b"previous card"),"simulated-stale","fixture-v10").await?;
                     Ok(json!({}))
                 } else if value["fixture"]=="card" {
                     let n=value["index"].as_u64().unwrap() as usize;

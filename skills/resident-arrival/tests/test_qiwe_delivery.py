@@ -95,3 +95,14 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
             with self.assertRaises((ValueError, ConnectionError)):
                 await self.deliver("欢迎")
         self.assertEqual(len(self.calls), len(invalid))
+
+        # Duplicate keys must not let the last value turn a rejected send
+        # into a success. These replies arrive after the host commits.
+        for content, raw in (
+            ("欢迎", b'{"code":0,"data":[{"isSendSuccess":0,"isSendSuccess":1,"msgUniqueIdentifier":"bad"}]}'),
+            (self.image, b'{"code":1,"code":0,"data":{"isSendSuccess":1,"msgUniqueIdentifier":"bad"}}'),
+        ):
+            self.receipt = raw
+            with self.assertRaises((ValueError, ConnectionError)):
+                await self.deliver(content)
+        self.assertEqual(len(self.calls), len(invalid) + 2)

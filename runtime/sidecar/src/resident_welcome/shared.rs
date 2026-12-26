@@ -204,6 +204,35 @@ async fn authorized_application(
     })
 }
 
+// Manual media deliveries predate stage-specific receipts. A prior send
+// cannot be attributed to one of the two phases. Do not infer that it was
+// unsent, even when the original property binding has since been retired.
+pub(super) async fn check_manual_history(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant: &str,
+    application: Uuid,
+    target: Uuid,
+) -> Result<()> {
+    let bindings: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT b.id FROM qintopia_agent_os.business_property_bindings b
+         JOIN qintopia_agent_os.welcome_targets t
+           ON t.source_instance=b.source_instance AND t.property_id=b.property_id
+         WHERE b.tenant_key=$1 AND t.id=$2",
+    )
+    .bind(tenant)
+    .bind(target)
+    .fetch_all(&mut **tx)
+    .await?;
+    for binding in bindings {
+        for part in ["image", "text"] {
+            if let Some(status) = manual::existing(tx, binding, application, target, part).await? {
+                ensure!(status == "not_sent", "arrival_phase_conflict");
+            }
+        }
+    }
+    Ok(())
+}
+
 // Both archive paths hold the tenant lock before checking the same Feishu
 // cell. A changed template, material or stay key must never conceal a pending
 // upload. The owning work can still reconcile its original token and digest.

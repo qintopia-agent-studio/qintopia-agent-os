@@ -111,4 +111,6 @@ class SimulatedQiWe:
             self.after_upload()
             return Response({"code": 0, "data": {"requestId": request_id}})
         self.calls.append(body)
+        if isinstance(self.receipt, bytes):
+            return Response(self.receipt)
         return Response({"code": 0, "data": [self.receipt] if body["method"] == "/msg/sendHyperText" else self.receipt})
