@@ -2056,9 +2056,15 @@ async def _record_news_preview(config: QiWeConfig, body: Dict[str, Any], result:
             or not isinstance(raw.get("data"), dict)):
         return
     data = raw["data"]
+    # A successful API call cannot override a failed or misdirected individual send.
+    if "isSendSuccess" in data and (type(data["isSendSuccess"]) is not int or data["isSendSuccess"] != 1):
+        return
+    for key in ("toId", "guid"):
+        if key in data and (type(data[key]) not in (int, str) or str(data[key]) != str(params[key])):
+            return
     message = data.get("msgUniqueIdentifier") or data.get("msgServerId")
-    if (type(message) not in (int, str) or str(message) in ("", "0")
-            or len(str(message)) > 240 or any(c.isspace() for c in str(message))):
+    if (type(message) not in (int, str) or str(message) in ("", "0") or str(message).startswith("-")
+            or len(str(message).encode()) > 240 or any(c.isspace() for c in str(message))):
         return
     session = trusted_qiwe_turn_session()
     if (session["conversation_type"] != "direct" or params["toId"] != session["conversation_id"]

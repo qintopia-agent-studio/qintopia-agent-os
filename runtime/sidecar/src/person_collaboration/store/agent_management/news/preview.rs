@@ -185,16 +185,20 @@ fn plan_fields(plan: &Plan) -> Result<Vec<String>> {
     ])
 }
 
-fn plan(p: &Value, op: &str) -> Result<String> {
-    let after: Plan = serde_json::from_value(p["after"].clone())?;
-    let mut fields = plan_fields(&after)?;
-    let action = match op {
+fn plan_action(op: &str) -> Result<&'static str> {
+    Ok(match op {
         "create" => "新建",
         "update" => "修改",
         "pause" => "暂停",
         "resume" => "恢复",
         _ => bail!("invalid_arguments"),
-    };
+    })
+}
+
+fn plan(p: &Value, op: &str) -> Result<String> {
+    let after: Plan = serde_json::from_value(p["after"].clone())?;
+    let mut fields = plan_fields(&after)?;
+    let action = plan_action(op)?;
     if !p["before"].is_null() {
         let before: Plan = serde_json::from_value(p["before"].clone())?;
         for (new, old) in fields.iter_mut().zip(plan_fields(&before)?) {
@@ -219,15 +223,69 @@ fn plan(p: &Value, op: &str) -> Result<String> {
     ))
 }
 
+// A standalone decision has to name the business, target and action.
+// Ambiguous labels or slots can only be confirmed by quoting the receipt.
+fn direct_reply(p: &Proposal, access: &Access) -> Result<Option<String>> {
+    let v = &p.preview;
+    let group = label(&v["group"])?;
+    if p.change["requires_quote"] == true
+        || !access
+            .group(group)
+            .is_ok_and(|g| json!(g.binding) == p.change["binding"])
+    {
+        return Ok(None);
+    }
+    let sentence = match v["action"].as_str() {
+        Some("grant" | "revoke") => {
+            let person = label(&v["applicant_name"])?;
+            if access
+                .applications
+                .iter()
+                .filter(|m| m.name == person)
+                .count()
+                != 1
+            {
+                return Ok(None);
+            }
+            if v["action"] == "grant" {
+                format!("确认把{group}的每日新闻委派给{person}")
+            } else {
+                format!("确认撤销{person}在{group}的每日新闻委派")
+            }
+        }
+        Some("news") => match p.change["intent"]["operation"]
+            .as_str()
+            .context("invalid_arguments")?
+        {
+            "approve_publish" => format!("同意{group}发布每日新闻"),
+            "revoke_publish" => format!("确认撤销{group}的每日新闻发布许可"),
+            op => {
+                let action = plan_action(op)?;
+                let at = v["after"]["schedule"]["time"]
+                    .as_str()
+                    .context("invalid_arguments")?;
+                format!("确认{action}{group}{at}的每日新闻")
+            }
+        },
+        _ => bail!("invalid_arguments"),
+    };
+    Ok(Some(sentence))
+}
+
 // A duplicate sample proposal returns its receipt only. The signed digest stays
 // bound to the first preview, without storing or fetching the articles again.
 pub(in super::super) fn attach_display(
     p: &mut Proposal,
+    access: &Access,
     sample: Option<&str>,
     stored: Option<&Value>,
 ) -> Result<Option<String>> {
     if !natural(&p.change) {
         return Ok(None);
+    }
+    let direct = direct_reply(p, access)?;
+    if let Some(text) = &direct {
+        p.change["direct_reply_hash"] = json!(digest(text.as_bytes()));
     }
     if p.change["intent"]["with_sample"] == true && sample.is_none() {
         let old = stored.context("management_preview_conflict")?;
@@ -254,7 +312,10 @@ pub(in super::super) fn attach_display(
         display.push_str(text);
         display.push('\n');
     }
-    display.push_str("\n尚未变更。如同意，请在十分钟内直接回复“可以”。");
+    display.push_str("\n尚未变更。如同意，请在十分钟内引用这条预览回复“可以”。");
+    if let Some(text) = direct {
+        display.push_str(&format!("如只收到一份这样的预览，也可直接回复「{text}」。"));
+    }
     ensure!(display.chars().count() <= 3500, "news_preview_too_long");
     p.change["display_hash"] = json!(digest(display.as_bytes()));
     Ok(Some(display))

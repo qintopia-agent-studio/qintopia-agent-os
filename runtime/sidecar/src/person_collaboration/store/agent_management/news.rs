@@ -9,9 +9,12 @@ use crate::daily_news::{
 use crate::space_configuration::news as space;
 use chrono::NaiveDate;
 
+mod confirmation;
 mod delivery;
 mod preview;
+pub(super) use confirmation::reply_proof;
 pub(crate) use delivery::record_news_delivery;
+pub(super) use delivery::Reference;
 pub(super) use preview::attach_display;
 
 fn enabled(access: &Access) -> Result<()> {
@@ -52,88 +55,6 @@ pub(super) fn natural(change: &Value) -> bool {
     change["action"] == "news"
         || change["intent"]["capability"] == "daily_news"
         || (change["action"] == "revoke" && change["before"]["capability"] == "daily_news")
-}
-
-pub(super) async fn reply_proof(tx: &mut Tx<'_>, tenant: &str, turn: &Turn) -> Result<String> {
-    // Intent routing is semantic. This is the independent consent boundary:
-    // only a whole affirmative turn, never an embedded, quoted or negated phrase.
-    let answer = turn
-        .text
-        .trim()
-        .trim_end_matches(['。', '！', '!', '.'])
-        .trim();
-    let operations: &[&str] = match answer {
-        "批准发布" | "同意发布" | "确认开通发布" | "确认批准发布" => {
-            &["approve_publish"]
-        }
-        "确认撤销" => &["revoke_publish", "revoke"],
-        "确认撤销发布" | "确认关闭发布" => &["revoke_publish"],
-        "确认撤销委派" | "确认收回授权" => &["revoke"],
-        "确认委派" | "确认授权" => &["grant"],
-        "确认暂停" => &["pause"],
-        "确认恢复" => &["resume"],
-        "确认启用" => &["create", "resume"],
-        "确认修改" | "确认更新" => &["update"],
-        "就这么发" | "以后就这么发" | "好，就这么发" | "嗯，这个可以，以后就这么发" => {
-            &["create", "update", "resume"]
-        }
-        "是"
-        | "是的"
-        | "确认"
-        | "确认保存"
-        | "没问题，就这么办"
-        | "好，就这样"
-        | "行"
-        | "行，就这样"
-        | "可以，就按这个来"
-        | "可以"
-        | "好"
-        | "好的"
-        | "同意"
-        | "没问题"
-        | "就这样"
-        | "就这么办"
-        | "按这个来" => &[],
-        _ => bail!("explicit_reply_required"),
-    };
-    // Only the immediately preceding inbound turn can be the proposal. No
-    // model-provided proposal key. A duplicate can only read its original receipt.
-    let (proof, change, delivered): (String, Value, bool) = sqlx::query_as(
-        "SELECT p.proof_hash,p.change,
-              p.news_delivery_hash IS NOT NULL AND p.news_preview_accepted_at IS NOT NULL
-              AND p.news_preview_accepted_at < $5
-         FROM qintopia_agent_os.agent_management_proposals p
-         JOIN qintopia_messages.messages m ON m.id=p.operation_id AND m.tenant_id=p.tenant_key
-         JOIN qintopia_messages.raw_events r ON r.id=m.raw_event_id
-         WHERE p.tenant_key=$1 AND p.actor_hash=$2 AND m.sender_id=$3 AND m.chat_id=$3
-          AND m.platform='qiwe' AND m.chat_type='direct' AND
-          (p.confirmed_by_message=$4 OR (p.confirmed_by_message IS NULL
-           AND r.received_at<$5 AND p.created_at<$5 AND p.expires_at>clock_timestamp()
-           AND NOT EXISTS (SELECT 1 FROM qintopia_messages.messages n
-              JOIN qintopia_messages.raw_events nr ON n.raw_event_id=nr.id
-              WHERE n.tenant_id=$1 AND n.platform='qiwe' AND n.chat_type='direct'
-               AND n.sender_id=$3 AND n.chat_id=$3 AND n.id NOT IN (m.id,$4)
-               AND nr.received_at>=r.received_at AND nr.received_at<=$5)))
-         ORDER BY p.confirmed_by_message IS NOT NULL DESC LIMIT 1 FOR UPDATE OF p",
-    )
-    .bind(tenant)
-    .bind(&turn.actor_hash)
-    .bind(&turn.sender)
-    .bind(turn.message)
-    .bind(turn.received)
-    .fetch_optional(&mut **tx)
-    .await?
-    .context("management_reply_invalid")?;
-    let operation = change["intent"]["operation"]
-        .as_str()
-        .or_else(|| change["action"].as_str());
-    ensure!(
-        natural(&change)
-            && (operations.is_empty() || operation.is_some_and(|o| operations.contains(&o))),
-        "explicit_reply_required"
-    );
-    ensure!(delivered, "news_preview_delivery_required");
-    Ok(proof)
 }
 
 fn check_rights(access: &Access, g: &Group, operation: &str, patch: &Patch) -> Result<()> {
@@ -262,6 +183,12 @@ pub(super) async fn resolve(
     // and the exact proposed next delivery the administrator will approve.
     if let Some(previous) = before {
         p.change["before"] = json!(previous.clone().configuration());
+    }
+    if plans
+        .iter()
+        .any(|other| other.key != after.key && other.schedule.time == after.schedule.time)
+    {
+        p.change["requires_quote"] = json!(true);
     }
     p.change["authority"] = json!(authority(access, g));
     p.change["approval"] = auth;

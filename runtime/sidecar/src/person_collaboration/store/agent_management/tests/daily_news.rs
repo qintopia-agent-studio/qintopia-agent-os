@@ -25,6 +25,7 @@ struct News {
     space: Uuid,
     target: String,
     ai: Uuid,
+    last_preview: Mutex<std::collections::HashMap<String, String>>,
 }
 
 fn article(id: &str) -> Value {
@@ -77,11 +78,19 @@ impl News {
             space: groups[0].0,
             target: groups[0].1.clone(),
             ai: groups[1].0,
+            last_preview: Mutex::default(),
         })
     }
 
+    async fn quoted_message(&self, who: &str, text: &str) -> Result<String> {
+        let reference = self.last_preview.lock().unwrap().get(who).cloned();
+        self.s
+            .message_with_reference(who, text, reference.as_deref())
+            .await
+    }
+
     async fn reply(&self, who: &str, text: &str) -> Result<Value> {
-        let msg = self.s.message(who, text).await?;
+        let msg = self.quoted_message(who, text).await?;
         self.s
             .call(who, &msg, PREPARE, json!({"action":"check_reply"}))
             .await
@@ -157,7 +166,7 @@ impl News {
         let preview = self.presented(OWNER, action).await?;
         assert_eq!(preview["status"], "awaiting_confirmation");
         assert!(!preview["reply"].as_str().unwrap().contains("确认管理"));
-        let event = self.s.message(OWNER, "好的。").await?;
+        let event = self.quoted_message(OWNER, "好的。").await?;
         let confirm = json!({"action":"check_reply"});
         let saved = self
             .s

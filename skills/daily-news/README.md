@@ -5,7 +5,7 @@
 Agent
 OS 群运营共享能力，由项目负责人管理。首位使用者为二花。获准管理员从普通微信私聊安排外部资讯，群成员按计划收到带出处的文字。居民没有新闻查询工具。社区早报、招募、接龙、天气和舒适区提醒保持独立。
 
-- [管理入口](../person-foundation/README.md)复用人员、有效任职、群绑定、授权范围及一次性提案。首次身份核验保持原流程。新闻计划的日常确认不要求抄码。
+- [管理入口](../person-foundation/README.md)复用人员、有效任职、群绑定、授权范围及一次性提案。首次身份核验保持原流程。新闻计划的日常确认不要求抄码。引用预览即可回复“可以”，也可按预览提示直接说出群和操作。
 - [工作流](../../workflows/daily-news/README.md)定义时窗、停用、投递和追查。业务实现见
   [Sidecar](../../runtime/sidecar/src/daily_news/mod.rs)，[编辑要求](news-editor/SKILL.md)由
   [Sidecar 的编辑器](../../runtime/sidecar/src/daily_news/editor.rs)实现，运行时提示词随 Rust 源码编译。模型只选择受限的来源片段，不接触群、凭据或投递工具。

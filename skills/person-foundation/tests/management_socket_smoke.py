@@ -30,10 +30,12 @@ def main():
     tools = mount()
     query, prepare = ("qintopia_person_management_" + key for key in ("query", "prepare"))
 
-    def turn(sender, text, tool, arguments, *, ok=True):
+    def turn(sender, text, tool, arguments, *, ok=True, reply=None):
         item = {"cmd": 15000, "timestamp": int(time.time()), "msgType": 2, "guid": "sim-device",
                 "senderId": sender, "userId": "sim-receiver", "msgUniqueIdentifier": str(uuid4()),
                 "fromRoomId": 0, "msgData": {"content": text}}
+        if reply is not None:
+            item["msgData"]["reply"] = reply
         parsed = adapter.parse_qiwe_payload({"data": [item]}, direct_allow_all=True, bot_user_id="sim-receiver")
         assert adapter._private_source_valid(parsed, adapter.QiWeConfig(guid=item["guid"], bot_user_id=item["userId"]))
         raw, message, event = build_capture_events(parsed, json.dumps(parsed.payload).encode())
@@ -61,10 +63,13 @@ def main():
         def deliver(proposal, *, chat=owner, raw=None, ok=True, suffix="", guid="sim-device"):
             text = proposal["reply"] + suffix
             posted = []
+            response = raw if raw is not None else {
+                "code": 0, "data": {"msgUniqueIdentifier": str(uuid4()), "isSendSuccess": 1,
+                                     "toId": chat, "guid": guid},
+            }
 
             async def fake_post(body):
                 posted.append(body)
-                response = raw if raw is not None else {"code": 0, "data": {"msgUniqueIdentifier": str(uuid4())}}
                 return adapter.SendResult(success=ok, raw_response=response)
 
             sender._post_qiwe_body = fake_post
@@ -72,6 +77,9 @@ def main():
             assert len(posted) == 1 and result.success is ok
             assert posted[0]["method"] == "/msg/sendText" and posted[0]["params"]["content"] == text
             assert posted[0]["params"]["toId"] == chat
+            data = response.get("data") or {}
+            return {"msgId": data.get("msgUniqueIdentifier") or data.get("msgServerId"),
+                    "content": text, "userId": "sim-receiver", "msgType": 0}
 
         # An in-scope owner has news management without a per-capability grant.
         assert turn(owner, "我给谁授权了？", query, {"view": "grants"})["grants"] == []
@@ -101,14 +109,36 @@ def main():
         deliver(proposal, raw={"code": 0, "data": {}})
         deliver(proposal, raw={"data": {"msgUniqueIdentifier": "no-code"}})
         deliver(proposal, raw={"code": False, "data": {"msgUniqueIdentifier": "wrong-type"}})
+        for bad in ({"isSendSuccess": 0}, {"isSendSuccess": True}, {"isSendSuccess": "1"},
+                    {"toId": peer}, {"guid": "other-device"}, {"msgUniqueIdentifier": -1}):
+            deliver(proposal, raw={"code": 0, "data": {"msgUniqueIdentifier": str(uuid4()), **bad}})
         deliver(proposal, chat=peer)
         deliver(proposal, guid="other-device")
         deliver(proposal, suffix="改写过的内容")
         assert turn(owner, "好的", prepare, confirm, ok=False)["code"] == "news_preview_delivery_required"
         assert not turn(owner, "许可改变了吗？", query, listing)["publication_allowed"]
+        # An older private question may complete after the news preview.
+        # No bare, misdirected, ambiguous or altered response can approve it.
+        ai_approval = {**approve, "group": "AI 群"}
+        previous = None
+        for mode in ("direct_wrong", "bare", "other", "stale", "missing", "sender", "altered", "conflict", "ambiguous"):
+            draft = turn(owner, "让我看看允许 AI 群发布新闻有什么影响。", prepare, ai_approval)
+            current = deliver(draft)
+            unrelated = deliver({"reply": "之前问的场地也需要我查一下吗？"})
+            quote = {"bare": None, "other": unrelated, "stale": previous,
+                     "missing": {"content": current["content"]}, "sender": {**current, "userId": peer},
+                     "altered": {**current, "content": "其他话题"},
+                     "conflict": {**current, "msgUniqueIdentifier": unrelated["msgId"]},
+                     "ambiguous": None, "direct_wrong": unrelated}[mode]
+            answer = "同意AI 群发布每日新闻" if mode in ("ambiguous", "direct_wrong") else "好的"
+            err = turn(owner, answer, prepare, confirm, ok=False, reply=quote)
+            assert err["code"] == "news_preview_reference_required", mode
+            previous = current
+        assert not turn(owner, "AI 群是否授权？", query, {**listing, "group": "AI 群"})["publication_allowed"]
         proposal = turn(owner, "我想再确认一下开通在地群新闻的影响。", prepare, approve)
         deliver(proposal)
-        approved = turn(owner, "同意发布。", prepare, confirm)
+        assert "同意在地群发布每日新闻" in proposal["reply"]
+        approved = turn(owner, "同意在地群发布每日新闻。", prepare, confirm)
         assert approved["status"] == "publication_approved" and not approved["external_send_executed"]
         assert turn(owner, "现在能发了吗？", query, listing)["publication_allowed"]
         preview = turn(owner, "每天七点半给在地群发综合新闻，多关注科技和生活，去掉娱乐。", prepare, create)
@@ -118,8 +148,10 @@ def main():
         assert not turn(owner, "查一下", query, listing)["plans"]
         created = turn(owner, "按刚才的方案重新预览。", prepare, create)
         assert all(v in created["reply"] for v in ("每日新闻计划确认", "在地群", "07:30", "科技和生活", "娱乐", "15 条"))
-        deliver(created)
-        saved = turn(owner, "可以。", prepare, confirm)
+        quote = deliver(created)
+        quote["msgUniqueIdentifier"] = quote.pop("msgId")
+        deliver({"reply": "之前问的场地也需要我查一下吗？"})
+        saved = turn(owner, "可以。", prepare, confirm, reply=quote)
         assert saved["status"] == "saved" and saved["external_send_executed"] is False
         sample = turn(owner, "我先看个样稿。", query, {**listing, "view": "news_preview"})
         assert sample["preview_only"] and sample["text"].startswith("每日新闻") and "模拟资讯社" in sample["text"]
@@ -132,8 +164,8 @@ def main():
         assert proposed["sample"]["preview_only"] and not proposed["sample"]["external_send_executed"]
         assert proposed["sample"]["text"].startswith("在地资讯") and "模拟资讯社" in proposed["sample"]["text"]
         assert proposed["sample"]["text"] in proposed["reply"] and "周一至周五" in proposed["reply"]
-        deliver(proposed)
-        changed = turn(owner, "嗯，这个可以，以后就这么发。", prepare, confirm)
+        quote = deliver(proposed)
+        changed = turn(owner, "嗯，这个可以，以后就这么发。", prepare, confirm, reply=quote)
         assert changed["plan"] == proposed["preview"]["after"] and changed["plan"]["version"] == 2
         assert "sample" not in changed and not changed["external_send_executed"]
         applications = turn(owner, "已核验的同事有哪些？", query, {"view": "applications"})["applications"]
@@ -146,8 +178,8 @@ def main():
         deliver(delegation, suffix="被改写")
         assert turn(owner, "好的。", prepare, confirm, ok=False)["code"] == "news_preview_delivery_required"
         assert turn(peer, "现在能查了吗？", query, listing, ok=False)["code"] == "management_scope_denied"
-        deliver(turn(owner, "请重新预览这份委派。", prepare, grant))
-        allowed = turn(owner, "好的。", prepare, confirm)
+        quote = deliver(turn(owner, "请重新预览这份委派。", prepare, grant))
+        allowed = turn(owner, "好的。", prepare, confirm, reply=quote)
         assert allowed["status"] == "granted"
         view = turn(peer, "在地群发什么？", query, listing)
         assert view["plans"] == [changed["plan"]] and not view["can_approve_publish"]
@@ -156,8 +188,8 @@ def main():
         assert turn(peer, "我看看样稿。", query, {**listing, "view": "news_preview"})["preview_only"]
         withdrawn = turn(owner, "撤回刚才的新闻授权。", prepare, {"action": "revoke", "grant": allowed["grant"]["id"]})
         assert all(v in withdrawn["reply"] for v in ("撤销", "在地群", "预览样稿", "查看计划"))
-        deliver(withdrawn)
-        assert turn(owner, "同意。", prepare, confirm)["status"] == "revoked"
+        quote = deliver(withdrawn)
+        assert turn(owner, "同意。", prepare, confirm, reply=quote)["status"] == "revoked"
         assert turn(peer, "还能看吗？", query, listing, ok=False)["code"] == "management_scope_denied"
         old_query = tools[query]
         del os.environ["QINTOPIA_ERHUA_DAILY_NEWS_MANAGEMENT"]
@@ -177,17 +209,17 @@ def main():
         assert plan["settings"]["template"]["title"] == "在地资讯"
         pause = {"action": "news", "group": "在地群", "plan": plan["key"], "operation": "pause"}
         deliver(turn(owner, "先暂停这期计划。", prepare, pause))
-        assert turn(owner, "确认暂停。", prepare, confirm)["plan"]["paused"]
-        deliver(turn(owner, "恢复原来的新闻计划。", prepare, {**pause, "operation": "resume"}))
-        resumed = turn(owner, "确认恢复。", prepare, confirm)["plan"]
+        assert turn(owner, "确认暂停在地群07:30的每日新闻。", prepare, confirm)["plan"]["paused"]
+        quote = deliver(turn(owner, "恢复原来的新闻计划。", prepare, {**pause, "operation": "resume"}))
+        resumed = turn(owner, "确认恢复。", prepare, confirm, reply=quote)["plan"]
         assert not resumed["paused"] and resumed["next_run_at"]
         assert resumed["settings"] == plan["settings"] and resumed["schedule"] == plan["schedule"]
         assert turn(peer, "现在能看吗？", query, listing, ok=False)["code"] == "management_scope_denied"
         preview = turn(owner, "撤销在地群每日新闻发布许可。", prepare, revoke)
         assert preview["preview"]["impact"]["active_plans"] == 1
         assert "撤销" in preview["reply"] and "已启用 1 条" in preview["reply"]
-        deliver(preview, raw={"code": 200, "data": {"msgServerId": 1234567}})
-        revoked = turn(owner, "确认撤销发布。", prepare, confirm)
+        quote = deliver(preview, raw={"code": 200, "data": {"msgServerId": 1234567}})
+        revoked = turn(owner, "确认撤销发布。", prepare, confirm, reply=quote)
         assert revoked["status"] == "publication_revoked" and not revoked["external_send_executed"]
         final = turn(owner, "确认一下还有什么计划？", query, listing)
         assert not final["publication_allowed"] and final["plans"] == [resumed]

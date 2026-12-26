@@ -115,12 +115,12 @@ fn field(value: &Value, key: &str) -> String {
     }
 }
 
-fn original_text(
+fn original_message(
     payload: &Value,
     t: &TrustedContext,
     source: &str,
     sent: DateTime<Utc>,
-) -> Result<String> {
+) -> Result<(String, news::Reference)> {
     use crate::strict_json::{parse_strict_bounded_str, QIWE_STRING_DATA_LIMITS};
     // QiWe splits batched callbacks before capture. A string-encoded envelope
     // must also contain one unambiguous object, with no duplicate keys.
@@ -163,12 +163,13 @@ fn original_text(
             && t.message_id != guid,
         "trusted_message_evidence_required"
     );
-    raw["msgData"]["content"]
+    let text = raw["msgData"]["content"]
         .as_str()
         .or_else(|| raw["content"].as_str())
         .filter(|s| !s.is_empty() && s.len() <= 32_000)
         .map(str::to_owned)
-        .context("trusted_message_evidence_required")
+        .context("trusted_message_evidence_required")?;
+    Ok((text, news::Reference::from_event(raw, &guid, &receiver)))
 }
 
 struct Turn {
@@ -178,6 +179,7 @@ struct Turn {
     message: Uuid,
     received: DateTime<Utc>,
     text: String,
+    reference: news::Reference,
     version: i64,
     now: DateTime<Utc>,
 }
@@ -222,7 +224,13 @@ pub(crate) async fn invoke(
     invoke_verified(store, gateway, &t, tool, args, source, receipt).await
 }
 
-type Receipt = (Uuid, DateTime<Utc>, String);
+struct Receipt {
+    message: Uuid,
+    received: DateTime<Utc>,
+    text: String,
+    reference: news::Reference,
+}
+
 async fn trusted_receipt(
     store: &Store,
     gateway: &str,
@@ -248,8 +256,13 @@ async fn trusted_receipt(
            AND r.source='qiwe' AND r.ingress_auth_verified AND r.subject='qintopia.qiwe.raw.authenticated'")
         .bind(&store.tenant).bind(&t.sender_id).bind(&t.message_id).fetch_optional(&store.pool).await?;
     let Some(row) = row else { return Ok(None) };
-    let text = original_text(&row.get("payload"), t, source, row.get("sent_at"))?;
-    Ok(Some((row.get("id"), row.get("received_at"), text)))
+    let (text, reference) = original_message(&row.get("payload"), t, source, row.get("sent_at"))?;
+    Ok(Some(Receipt {
+        message: row.get("id"),
+        received: row.get("received_at"),
+        text,
+        reference,
+    }))
 }
 
 async fn invoke_verified(
@@ -259,7 +272,7 @@ async fn invoke_verified(
     tool: &str,
     args: Value,
     source: String,
-    (message, received, text): Receipt,
+    receipt: Receipt,
 ) -> Result<Value> {
     let (mut tx, version, now) = store.begin().await?;
     let gateway = Gateway::load(&mut tx, &store.tenant, gateway, source).await?;
@@ -269,9 +282,10 @@ async fn invoke_verified(
         gateway,
         actor_hash,
         sender: t.sender_id.clone(),
-        message,
-        received,
-        text,
+        message: receipt.message,
+        received: receipt.received,
+        text: receipt.text,
+        reference: receipt.reference,
         version,
         now,
     };

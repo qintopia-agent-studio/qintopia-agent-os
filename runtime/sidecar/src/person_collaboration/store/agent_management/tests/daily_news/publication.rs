@@ -19,7 +19,7 @@ impl News {
                 "platform":"qiwe","chat_type":"direct","chat_id":sender,"sender_id":sender,
                 "message_id":event,"gateway_id":GATEWAY},
             "arguments":{"display_hash":digest(text.as_bytes()),"source_hash":source_hash()?,
-                "delivery_hash":digest(receipt.as_bytes())}});
+                "delivery_hash":digest(format!("sim-device\nsim-receiver\n{receipt}").as_bytes())}});
         let saved = broker_invoke(
             &self.s.store,
             GATEWAY,
@@ -28,6 +28,10 @@ impl News {
         )
         .await?;
         assert_eq!(saved, json!({"recorded":true}));
+        self.last_preview
+            .lock()
+            .unwrap()
+            .insert(sender.to_owned(), receipt.to_owned());
         Ok(())
     }
 
@@ -222,7 +226,7 @@ impl News {
         };
         assert_eq!(set_machine(false).await?.rows_affected(), 1);
         self.preview_publication("在地群", true).await?;
-        let message = s.message(OWNER, "可以。").await?;
+        let message = self.quoted_message(OWNER, "可以。").await?;
         // A subsequent message already persisted by the time the tool runs
         // does not interrupt the original confirmation.
         s.message(OWNER, "谢谢").await?;

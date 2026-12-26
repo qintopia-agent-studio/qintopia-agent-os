@@ -309,6 +309,7 @@ pub(super) async fn prepare<'s>(
     let original = prior.as_ref().map(|r| r.get::<Value, _>("change"));
     let display = news::attach_display(
         &mut p,
+        &access,
         sample.as_ref().and_then(|v| v["text"].as_str()),
         original.as_ref(),
     )?;
@@ -475,7 +476,7 @@ pub(super) async fn confirm(
         "configuration_version_conflict"
     );
     let mut p = resolve(store, tx, access, &action, operation).await?;
-    news::attach_display(&mut p, None, Some(&stored))?;
+    news::attach_display(&mut p, access, None, Some(&stored))?;
     let hash = binding(turn, operation, &p.change)?;
     ensure!(
         p.change == stored
