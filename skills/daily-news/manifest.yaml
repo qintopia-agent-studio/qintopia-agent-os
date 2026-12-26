@@ -1,0 +1,28 @@
+id: skills/daily-news
+type: skill
+name: Daily News
+owner: PatrickLiveCool
+status: draft
+risk_level: high
+description: Governed scheduled external news for authorized group plans.
+source:
+  path: runtime/sidecar/src/daily_news
+  reference: daily-news-v1
+  disposition: adopt
+production_boundary:
+  external_sends: true
+  database_writes: true
+  runtime_profile: false
+  secrets: true
+validation:
+  commands:
+    - pnpm registry:check
+    - pnpm test:sidecar daily_news
+dependencies:
+  - runtime/sidecar
+  - runtime/postgres
+tags:
+  - skill
+  - daily-news
+next_actions:
+  - Keep disabled pending supplier, model, approval and real group acceptance.

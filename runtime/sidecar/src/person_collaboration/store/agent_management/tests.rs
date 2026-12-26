@@ -5,6 +5,7 @@ use crate::person_collaboration::{
     foundation_server::{broker_invoke, parse_broker_request},
     store::StoreMode,
 };
+mod daily_news;
 const GATEWAY: &str = "synthetic-qiwe-one";
 const OWNER: &str = "sim-owner";
 const PEER: &str = "sim-peer";

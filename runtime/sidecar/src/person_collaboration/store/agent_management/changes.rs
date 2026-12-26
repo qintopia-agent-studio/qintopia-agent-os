@@ -27,6 +27,16 @@ pub(super) enum Action {
         #[serde(skip_serializing_if = "Option::is_none")]
         time: Option<String>,
     },
+    News {
+        group: String,
+        operation: String,
+        #[serde(default)]
+        plan: Option<String>,
+        #[serde(default)]
+        patch: Box<crate::daily_news::plans::Patch>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        with_sample: Option<bool>,
+    },
     CheckReply {},
 }
 
@@ -37,13 +47,13 @@ fn tool_for(action: &Action) -> &'static str {
     }
 }
 
-struct Proposal {
-    change: Value,
-    preview: Value,
+pub(super) struct Proposal {
+    pub(super) change: Value,
+    pub(super) preview: Value,
 }
 
 impl Proposal {
-    fn new(
+    pub(super) fn new(
         action: &Action,
         group: Option<(&Access, &Group)>,
         before: Value,
@@ -75,6 +85,7 @@ async fn resolve(
     tx: &mut Tx<'_>,
     access: &Access,
     action: &Action,
+    operation_id: Uuid,
 ) -> Result<Proposal> {
     match action {
         Action::RequestOwner {} | Action::RequestAccess {} => {
@@ -118,12 +129,16 @@ async fn resolve(
             let g = access.group(group)?;
             let actions: &[&str] = match capability.as_str() {
                 "group_operations" => &["view", "history"],
+                "daily_news" if crate::daily_news::management_enabled() => {
+                    crate::daily_news::RIGHTS
+                }
                 "broadcast_plan" if access.simulated => &["view", "change_time", "pause", "resume"],
                 _ => bail!("management_not_supported"),
             };
             ensure!(
                 !permissions.is_empty()
-                    && (capability != "broadcast_plan" || permissions.iter().any(|a| a == "view"))
+                    && (!matches!(capability.as_str(), "broadcast_plan" | "daily_news")
+                        || permissions.iter().any(|a| a == "view"))
                     && permissions.len() <= actions.len()
                     && permissions.iter().enumerate().all(
                         |(i, a)| actions.contains(&a.as_str()) && !permissions[..i].contains(a)
@@ -205,6 +220,7 @@ async fn resolve(
                 .map(|grant| grant.id));
             Ok(p)
         }
+        Action::News { .. } => news::resolve(tx, access, action, operation_id).await,
         Action::CheckReply {} => bail!("invalid_arguments"),
     }
 }
@@ -227,20 +243,16 @@ fn proof(hash: &str) -> Result<String> {
     Ok(format!("{:x}", mac.finalize().into_bytes())[..16].to_owned())
 }
 
-pub(super) async fn prepare(
-    store: &Store,
-    tx: &mut Tx<'_>,
-    turn: &Turn,
-    access: &Access,
+pub(super) async fn prepare<'s>(
+    store: &'s Store,
+    mut tx: Tx<'s>,
+    mut turn: Turn,
+    mut access: Access,
     tool: &str,
     action: Action,
 ) -> Result<Value> {
     ensure!(tool_for(&action) == tool, "agent_tool_denied");
-    ensure!(
-        turn.received > turn.now - Duration::minutes(10)
-            && turn.received <= turn.now + Duration::seconds(5),
-        "trusted_message_expired"
-    );
+    turn.check_fresh()?;
     // The tenant lock serializes first delivery and redelivery. A duplicate
     // never writes an identical row, rotates its code or extends its lifetime.
     let prior = sqlx::query(
@@ -251,7 +263,7 @@ pub(super) async fn prepare(
     .bind(&store.tenant)
     .bind(turn.message)
     .bind(&turn.actor_hash)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(&mut *tx)
     .await?;
     if let Some(row) = &prior {
         if let Some(result) = row.get::<Option<Value>, _>("result") {
@@ -261,11 +273,40 @@ pub(super) async fn prepare(
                 intent["group"] = json!(access.group(name)?.choice);
             }
             ensure!(intent == stored["intent"], "management_preview_conflict");
-            return historical(access, &stored, result);
+            return historical(&access, &stored, result);
         }
     }
-    let p = resolve(store, tx, access, &action).await?;
-    let hash = binding(turn, turn.message, &p.change)?;
+    let p = resolve(store, &mut tx, &access, &action, turn.message).await?;
+    let mut sample = None;
+    if let (
+        None,
+        Action::News {
+            group,
+            with_sample: Some(true),
+            ..
+        },
+    ) = (&prior, &action)
+    {
+        // A sample must succeed before the proposal becomes confirmable. Never
+        // retain the article text, or fetch it again when reading a receipt.
+        let after: crate::daily_news::plans::Plan =
+            serde_json::from_value(p.change["after"].clone())?;
+        let text;
+        (tx, access, turn, text) = news::sample(
+            store,
+            tx,
+            &access,
+            turn,
+            access.group(group)?,
+            &after.settings,
+            after.schedule.zone()?,
+        )
+        .await?;
+        let checked = resolve(store, &mut tx, &access, &action, turn.message).await?;
+        ensure!(checked.change == p.change, "management_preview_conflict");
+        sample = Some(json!({"text":text, "preview_only":true, "external_send_executed":false}));
+    }
+    let hash = binding(&turn, turn.message, &p.change)?;
     let code = proof(&hash)?;
     let expires: DateTime<Utc> = if let Some(row) = prior {
         let expires = row.get("expires_at");
@@ -284,13 +325,16 @@ pub(super) async fn prepare(
          ON CONFLICT DO NOTHING
          RETURNING expires_at")
         .bind(turn.message).bind(&store.tenant).bind(&turn.actor_hash).bind(turn.version)
-        .bind(&p.change).bind(&hash).bind(digest(code.as_bytes())).fetch_optional(&mut **tx)
+        .bind(&p.change).bind(&hash).bind(digest(code.as_bytes())).fetch_optional(&mut *tx)
         .await?.context("management_preview_conflict")?
     };
-    Ok(
-        json!({"status":"awaiting_confirmation","receipt":turn.message,"preview":p.preview,"expires_at":expires,
-        "reply":format!("确认管理 {code}"),"simulated":access.simulated}),
-    )
+    let mut result = json!({"status":"awaiting_confirmation","receipt":turn.message,"preview":p.preview,"expires_at":expires,
+        "reply":if news::natural(&p.change) {"请用下一条本人消息明确同意，例如「可以」「好的」「就这样」；也可以取消或继续修改。".to_string()}else{format!("确认管理 {code}")},"simulated":access.simulated});
+    if let Some(sample) = sample {
+        result["sample"] = sample;
+    }
+    tx.commit().await.context("outcome_unknown")?;
+    Ok(result)
 }
 
 // Read the original result without a new proposal, even when writes are paused.
@@ -333,7 +377,9 @@ fn historical(access: &Access, stored: &Value, mut result: Value) -> Result<Valu
             .iter()
             .find(|g| json!(g.binding) == *binding && json!(g.version) == stored["binding_version"])
             .context("management_scope_denied")?;
-        if stored["action"] == "plan" {
+        if stored["action"] == "news" {
+            news::check_history(access, group, stored)?;
+        } else if stored["action"] == "plan" {
             let operation = stored["intent"]["operation"]
                 .as_str()
                 .context("invalid_arguments")?;
@@ -371,8 +417,16 @@ pub(super) async fn confirm(
     let code = turn
         .text
         .strip_prefix("确认管理 ")
-        .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .context("explicit_reply_required")?;
+        .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    let proof_hash = if let Some(code) = code {
+        digest(code.as_bytes())
+    } else {
+        ensure!(
+            tool == PREPARE && crate::daily_news::management_enabled(),
+            "explicit_reply_required"
+        );
+        news::reply_proof(tx, &store.tenant, turn).await?
+    };
     let row = sqlx::query(
         "SELECT operation_id,expected_version,change,change_hash,created_at,expires_at,
                 confirmed_by_message,result FROM qintopia_agent_os.agent_management_proposals
@@ -380,12 +434,16 @@ pub(super) async fn confirm(
     )
     .bind(&store.tenant)
     .bind(&turn.actor_hash)
-    .bind(digest(code.as_bytes()))
+    .bind(&proof_hash)
     .fetch_optional(&mut **tx)
     .await?
     .context("management_reply_invalid")?;
     let operation: Uuid = row.get("operation_id");
     let stored: Value = row.get("change");
+    ensure!(
+        news::natural(&stored) == code.is_none(),
+        "explicit_reply_required"
+    );
     let action: Action = serde_json::from_value(stored["intent"].clone())?;
     ensure!(tool_for(&action) == tool, "agent_tool_denied");
     if let Some(confirmed) = row.get::<Option<Uuid>, _>("confirmed_by_message") {
@@ -403,13 +461,19 @@ pub(super) async fn confirm(
         turn.version == row.get::<i64, _>("expected_version"),
         "configuration_version_conflict"
     );
-    let p = resolve(store, tx, access, &action).await?;
+    let p = resolve(store, tx, access, &action, operation).await?;
     let hash = binding(turn, operation, &p.change)?;
     ensure!(
-        p.change == stored && row.get::<String, _>("change_hash") == hash && proof(&hash)? == code,
+        p.change == stored
+            && row.get::<String, _>("change_hash") == hash
+            && digest(proof(&hash)?.as_bytes()) == proof_hash,
         "management_preview_conflict"
     );
-    let mut result = apply(store, tx, turn, access, &action, &p.change).await?;
+    let mut result = if let Action::News { group, .. } = &action {
+        news::apply(tx, access, access.group(group)?, operation, &p.change).await?
+    } else {
+        apply(store, tx, turn, access, &action, &p.change).await?
+    };
     result["receipt"] = json!(operation);
     result["simulated"] = json!(access.simulated);
     let saved: Value = sqlx::query_scalar(
@@ -424,6 +488,16 @@ pub(super) async fn confirm(
     .fetch_optional(&mut **tx)
     .await?
     .context("management_reply_expired")?;
+    if let Action::News {
+        group,
+        operation: op,
+        ..
+    } = &action
+    {
+        if crate::daily_news::PUBLICATION_ACTIONS.contains(&op.as_str()) {
+            news::readback_publication(tx, access, access.group(group)?, operation, &saved).await?;
+        }
+    }
     if let Action::Plan { group, .. } = &action {
         ensure!(
             simulated_plan(tx, &store.tenant, access.group(group)?).await? == saved["plan"],

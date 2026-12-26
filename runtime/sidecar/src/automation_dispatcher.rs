@@ -361,7 +361,10 @@ pub(crate) async fn dispatch_once_for_integration_test(
     dispatch_once(pool, now, options, false).await.map(|_| ())
 }
 
-fn schedule_idempotency_key(automation_id: Uuid, scheduled_for: DateTime<Utc>) -> String {
+pub(crate) fn schedule_idempotency_key(
+    automation_id: Uuid,
+    scheduled_for: DateTime<Utc>,
+) -> String {
     format!(
         "automation:{automation_id}:{}",
         scheduled_for.format("%Y-%m-%dT%H:%M:00Z")

@@ -7,12 +7,14 @@ pub(crate) const QIWE_TEXT_TEMPLATE_V1: &str = "qiwe_text_template_v1";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RegisteredRecipe {
     QiweTextTemplateV1,
+    DailyNewsV1,
 }
 
 impl RegisteredRecipe {
     pub(crate) fn key(self) -> &'static str {
         match self {
             Self::QiweTextTemplateV1 => QIWE_TEXT_TEMPLATE_V1,
+            Self::DailyNewsV1 => crate::daily_news::RECIPE,
         }
     }
 }
@@ -24,6 +26,7 @@ pub(crate) fn from_capability_metadata(metadata: &Value) -> Result<RegisteredRec
         .context("deterministic capability has no registered execution recipe")?;
     match recipe {
         QIWE_TEXT_TEMPLATE_V1 => Ok(RegisteredRecipe::QiweTextTemplateV1),
+        crate::daily_news::RECIPE => Ok(RegisteredRecipe::DailyNewsV1),
         _ => bail!("deterministic capability execution recipe is not registered"),
     }
 }

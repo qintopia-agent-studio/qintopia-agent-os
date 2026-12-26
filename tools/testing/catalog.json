@@ -2,6 +2,507 @@
   "schema_version": 1,
   "businesses": [
     {
+      "id": "daily-news",
+      "name": "每日新闻",
+      "aliases": ["二花新闻", "新闻播报", "AI 新闻"],
+      "scenarios": [
+        {
+          "id": "daily-news/private-tools",
+          "name": "二花管理工具挂卸、对话参数和其他智能体隔离",
+          "aliases": [],
+          "executor": "unittest",
+          "target": {
+            "path": "skills/person-foundation/tests",
+            "args": ["-p", "test_daily_news.py", "-v"],
+            "count_strategy": "unittest"
+          },
+          "requires": ["python"],
+          "timeout_seconds": 120,
+          "required": true,
+          "boundary": {
+            "real": ["二花插件注册、参数校验和工具路由"],
+            "simulated": ["可信会话、模型响应与人员服务"]
+          }
+        },
+        {
+          "id": "daily-news/source-contract",
+          "name": "供应商拒绝、空列表与格式变化",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/provider.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::provider::tests::source_contract_denies_error_payload_and_shape_drift",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["供应商拒绝、空列表与格式变化"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/source-options",
+          "name": "栏目、分页与凭据隔离",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/provider.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::provider::tests::source_paging_and_credentials_never_enter_catalog_or_plan",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["栏目、分页与凭据隔离"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/schedule",
+          "name": "工作日与每日的计划时间换算",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::daily_news_schedule_round_trip_and_local_weekdays",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["工作日与每日的计划时间换算"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/settings",
+          "name": "只更新明确字段并限制非法参数",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::everyday_settings_are_partial_and_bounded",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["只更新明确字段并限制非法参数"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/screen",
+          "name": "时效、来源、AI 主题和排除项",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::candidate_checks_time_origin_ai_and_exclusions",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["时效、来源、AI 主题和排除项"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/deduplication",
+          "name": "来源、标题、链接与历史去重",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::source_identity_title_and_history_are_independent",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["来源、标题、链接与历史去重"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/reprint",
+          "name": "更换稿件编号、标题与链接后的转载识别及数字更正",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::syndicated_articles_match_across_titles_and_editions_without_merging_corrections",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["长摘要在本期和历史去重，保留数字更正"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/editor",
+          "name": "编辑不能新增数字、来源或目标",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::editor_cannot_add_words_numbers_links_or_targets",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["编辑不能新增数字、来源或目标"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/templates",
+          "name": "十五条模板和供稿不足",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::full_fifteen_item_template_and_short_edition",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["十五条模板和供稿不足"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/dispatch",
+          "name": "私聊、预览、实际建单与并发领取",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/person_collaboration/store/agent_management/tests/daily_news.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": ["postgres-integration-tests"],
+            "filter": "person_collaboration::store::agent_management::tests::daily_news::daily_news_private_schedule_and_delivery",
+            "args": ["--", "--ignored", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["docker", "postgres", "rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": [
+              "可信私聊处理、授权、版本化群配置与 PostgreSQL 事务",
+              "群运营调度和执行器"
+            ],
+            "simulated": ["人员、群、供稿、模型和平台响应"]
+          }
+        },
+        {
+          "id": "daily-news/two-groups",
+          "name": "两群三个时段的调度、次日转载和一小时窗口",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/person_collaboration/store/agent_management/tests/daily_news/editions.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": ["postgres-integration-tests"],
+            "filter": "person_collaboration::store::agent_management::tests::daily_news::editions::daily_news_two_groups_three_slots_and_following_morning",
+            "args": ["--", "--ignored", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["docker", "postgres", "rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": [
+              "可信私聊处理、授权、版本化群配置与 PostgreSQL 事务",
+              "群运营调度和执行器"
+            ],
+            "simulated": ["人员、群、播报时刻、供稿、模型和平台响应"]
+          }
+        },
+        {
+          "id": "daily-news/plans",
+          "name": "多群多时段、改时、暂停恢复与重名澄清",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/person_collaboration/store/agent_management/tests/daily_news.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": ["postgres-integration-tests"],
+            "filter": "person_collaboration::store::agent_management::tests::daily_news::daily_news_conversational_changes_and_ambiguity",
+            "args": ["--", "--ignored", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["docker", "postgres", "rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": ["可信私聊处理、授权、版本化群配置与 PostgreSQL 事务"],
+            "simulated": ["人员、群、供稿、模型和平台响应"]
+          }
+        },
+        {
+          "id": "daily-news/sample-confirm",
+          "name": "按拟议配置私聊出样，下一条本人消息确认并回读",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/person_collaboration/store/agent_management/tests/daily_news/editions.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": ["postgres-integration-tests"],
+            "filter": "person_collaboration::store::agent_management::tests::daily_news::editions::daily_news_sample_and_conversational_confirmation",
+            "args": ["--", "--ignored", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["docker", "postgres", "rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": ["出样、提案、原始确认、重复回执与撤权复核"],
+            "simulated": ["人员、群、供稿、模型和平台响应"]
+          }
+        },
+        {
+          "id": "daily-news/publication",
+          "name": "主管理员无额外群角色时批准和撤销发布",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/person_collaboration/store/agent_management/tests/daily_news/publication.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": ["postgres-integration-tests"],
+            "filter": "person_collaboration::store::agent_management::tests::daily_news::publication::daily_news_owner_publication_without_local_roles",
+            "args": ["--", "--ignored", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["docker", "postgres", "rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": ["发布许可、策略保留、私聊确认和到期执行"],
+            "simulated": ["人员、群、供稿、模型和平台响应"]
+          }
+        },
+        {
+          "id": "daily-news/scope-term",
+          "name": "跨范围及任职过期不能确认或取数",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/person_collaboration/store/agent_management/tests/daily_news/publication.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": ["postgres-integration-tests"],
+            "filter": "person_collaboration::store::agent_management::tests::daily_news::publication::daily_news_scope_and_appointment_expiry",
+            "args": ["--", "--ignored", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["docker", "postgres", "rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": ["接入范围、任职期限和取数前复核"],
+            "simulated": ["人员、群、供稿、模型和平台响应"]
+          }
+        },
+        {
+          "id": "daily-news/delegate-term",
+          "name": "普通委派按群和期限执行，不能转授发布审批",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/person_collaboration/store/agent_management/tests/daily_news/publication.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": ["postgres-integration-tests"],
+            "filter": "person_collaboration::store::agent_management::tests::daily_news::publication::daily_news_delegation_limits_at_execution",
+            "args": ["--", "--ignored", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["docker", "postgres", "rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": ["本人确认、有效委派执行、群角色失效与委派到期阻断"],
+            "simulated": ["人员、群、供稿、模型和平台响应"]
+          }
+        },
+        {
+          "id": "daily-news/withdraw",
+          "name": "编辑期间撤销发布许可或主管理员任职",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/person_collaboration/store/agent_management/tests/daily_news/publication.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": ["postgres-integration-tests"],
+            "filter": "person_collaboration::store::agent_management::tests::daily_news::publication::daily_news_revoke_publication_and_owner_during_edit",
+            "args": ["--", "--ignored", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["docker", "postgres", "rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": ["发送前复核、阻断与恢复后不重放"],
+            "simulated": ["人员、群、供稿、模型和平台响应"]
+          }
+        },
+        {
+          "id": "daily-news/revocation",
+          "name": "按群委派与撤权后旧确认失效",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/person_collaboration/store/agent_management/tests/daily_news.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": ["postgres-integration-tests"],
+            "filter": "person_collaboration::store::agent_management::tests::daily_news::daily_news_owner_grants_and_revocation",
+            "args": ["--", "--ignored", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["docker", "postgres", "rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": ["可信私聊处理、授权、版本化群配置与 PostgreSQL 事务"],
+            "simulated": ["人员、群、供稿、模型和平台响应"]
+          }
+        },
+        {
+          "id": "daily-news/lost-ack",
+          "name": "超时、停用、无效供稿和回执未知不重发",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/person_collaboration/store/agent_management/tests/daily_news.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": ["postgres-integration-tests"],
+            "filter": "person_collaboration::store::agent_management::tests::daily_news::daily_news_window_pause_replay_and_unknown",
+            "args": ["--", "--ignored", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["docker", "postgres", "rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": [
+              "可信私聊处理、授权、版本化群配置与 PostgreSQL 事务",
+              "群运营调度和执行器"
+            ],
+            "simulated": ["人员、群、供稿、模型和平台响应"]
+          }
+        },
+        {
+          "id": "daily-news/restart",
+          "name": "预留后中断、发送前暂停与恢复检查",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/person_collaboration/store/agent_management/tests/daily_news.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": ["postgres-integration-tests"],
+            "filter": "person_collaboration::store::agent_management::tests::daily_news::daily_news_restart_and_mid_edit_revocation",
+            "args": ["--", "--ignored", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["docker", "postgres", "rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": [
+              "可信私聊处理、授权、版本化群配置与 PostgreSQL 事务",
+              "群运营调度和执行器"
+            ],
+            "simulated": ["人员、群、供稿、模型和平台响应"]
+          }
+        },
+        {
+          "id": "daily-news/profile-broker",
+          "name": "模拟微信消息经二花插件和人员服务持久化新闻计划",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/person_collaboration/store/agent_management/tests/daily_news.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": ["postgres-integration-tests"],
+            "filter": "person_collaboration::store::agent_management::tests::daily_news::daily_news_profile_through_broker",
+            "args": ["--", "--ignored", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["docker", "postgres", "rust", "python"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": [
+              "QiWe 解析、二花插件、Unix 套接字、人员服务、数据库事务和重挂后回读"
+            ],
+            "simulated": ["微信入站、模型意图、新闻源和编辑结果"]
+          }
+        },
+        {
+          "id": "daily-news/http",
+          "name": "先取数再编辑，凭据、目标、调用次数和响应校验",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/provider.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::provider::tests::source_and_editor_round_trip_over_loopback",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["HTTP 请求、分源凭据、响应校验、筛选与编辑呈现"],
+            "simulated": ["本机供稿和编辑服务"]
+          }
+        }
+      ]
+    },
+    {
       "id": "resident-arrival",
       "name": "排房入住预告与自动补卡",
       "aliases": ["二花预告", "无卡文字", "多楼栋补卡"],

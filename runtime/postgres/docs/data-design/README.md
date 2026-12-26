@@ -19,6 +19,8 @@ Agent OS data layer.
 
 ## Versions
 
+- `2026-12-26.002`：[每日新闻](2026-12-26-daily-news.md)
+
 - `2026-12-01.001`：[排房预告与后补卡片](2026-12-01-resident-arrival.md)
 
 - `2026-11-29.001`：[区域温湿度历史](2026-11-29-sensor-history.md)

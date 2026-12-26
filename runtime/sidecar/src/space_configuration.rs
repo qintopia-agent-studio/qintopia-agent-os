@@ -10,6 +10,7 @@ use sqlx::{postgres::PgPool, Postgres, Row, Transaction};
 use url::Url;
 use uuid::Uuid;
 
+pub(crate) mod news;
 const CAPABILITY_KEY: &str = "erhua.manage_space_configuration";
 const EXECUTION_CAPABILITY_KEY: &str = "erhua.execute_space_business";
 const AGENT_TURN_CAPABILITY_KEY: &str = "erhua.space_agent_turn";
@@ -849,6 +850,7 @@ pub(crate) async fn confirm(
         bail!("Space change confirmation code is invalid");
     }
 
+    news::preserve_publication(&mut tx, context.space_id, &intent).await?;
     let applied = apply_intent(
         &mut tx,
         context.space_id,
@@ -1125,10 +1127,12 @@ impl SpaceChangeIntent {
 }
 
 fn parse_and_validate_intent(value: Value) -> Result<SpaceChangeIntent> {
+    news::reject_generic(&value, false)?;
     parse_and_validate_intent_with_bindings(value, false)
 }
 
 fn parse_and_validate_stored_intent(value: Value) -> Result<SpaceChangeIntent> {
+    news::reject_generic(&value, true)?;
     parse_and_validate_intent_with_bindings(value, true)
 }
 
@@ -1796,6 +1800,11 @@ fn validate_active_approval_policy_contract(
         "deterministic" => match deterministic_recipe
             .context("active deterministic automation has no registered execution recipe")?
         {
+            crate::space_capability_recipe::RegisteredRecipe::DailyNewsV1 => {
+                if approval_policy != "space_admin_confirmation" {
+                    bail!("news_not_ready");
+                }
+            }
             crate::space_capability_recipe::RegisteredRecipe::QiweTextTemplateV1 => {
                 if approval_policy != "space_admin_confirmation" {
                     bail!(
@@ -1847,6 +1856,16 @@ async fn validate_active_business_runtime_contract(
     } else {
         None
     };
+    if deterministic_recipe == Some(crate::space_capability_recipe::RegisteredRecipe::DailyNewsV1) {
+        let news: crate::daily_news::Input = serde_json::from_value(definition["input"].clone())
+            .context("news_invalid_definition")?;
+        news.settings.validate()?;
+        if definition["capability_key"] != crate::daily_news::CAPABILITY
+            || !crate::daily_news::ready(&news.settings)
+        {
+            bail!("news_not_ready");
+        }
+    }
     validate_active_approval_policy_contract(execution_mode, deterministic_recipe, approval_policy)
 }
 

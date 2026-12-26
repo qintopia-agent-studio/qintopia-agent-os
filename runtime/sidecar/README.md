@@ -141,6 +141,29 @@ mixed adapter builds fail before Postgres access. A dry run performs no external
 qintopia-message-sidecar run-space-automation-execution-worker --once --dry-run
 ```
 
+## 每日新闻执行
+
+[每日新闻](../../workflows/daily-news/README.md)使用受控配方 `daily_news_v1`
+和默认关闭的
+`erhua.daily_news`，只接受 schedule。固定程序按权限调用供应商、一次受限编辑和 QiWe。与通用 agent_turn 独立，沿用原有授权、编译和运行门禁。失效或缺配置时停止该项，不影响其他配方。
+
+### 新闻运行条件
+
+新闻能力注册不启用任何发布。管理工具见[人员服务说明](../../skills/person-foundation/README.md#每日新闻扩展)。日常调时、调栏目、调模板均通过私聊，以下为受控服务的运行条件，不是管理员对话参数。
+
+- 二花 Profile 和人员服务均须保持已批准的私聊管理入口，并单独挂载新闻扩展。人员服务只对可管理的群读写计划。主管理员凭当前有效任职与范围最终确认，无需群角色。普通委派仍查群角色。
+- 私聊预览和计划执行分别在人员服务和群执行器内取数。两者都要求
+  `QINTOPIA_DAILY_NEWS_ENABLED` 和独立的 `QINTOPIA_DAILY_NEWS_APPROVAL`。
+- `QINTOPIA_DAILY_NEWS_JUHE_KEY` 仅进入预设的供稿请求体。模型端点由
+  `QINTOPIA_DAILY_NEWS_MODEL_URL` 和 `QINTOPIA_DAILY_NEWS_MODEL_HOST`
+  共同约束，须为 HTTPS 的聊天补全端点。
+- `QINTOPIA_DAILY_NEWS_MODEL` 和 `QINTOPIA_DAILY_NEWS_MODEL_KEY`
+  由服务持有，前者指定模型，后者只用于模型认证。不得复用社区早报的开关、投递目标或凭据。
+- 主管理员的发布确认仅调整本群的新闻许可。取数前及发送前，执行器按原管理回执复查身份、任职、范围、群绑定及有效委派。管理工具的当前挂载与后台发布各自独立。
+- 启用计划还要求本群策略、能力授权和独立的 `QINTOPIA_DAILY_NEWS_PUBLISH_APPROVAL`。
+- [群自动化执行器](../../docs/operations/space-automation-runtime-production-runbook.md)核验构建、数据库、运行授权和 QiWe 目标。
+- 工具只对接已批准的运行配置。代码不写入真实环境变量、群授权或定时任务。无法确认发送时按已有工单和期次核对，勿重放。
+
 ## Space Schedule Dispatcher
 
 `run-automation-dispatcher` is the single database-backed scheduler for every Space

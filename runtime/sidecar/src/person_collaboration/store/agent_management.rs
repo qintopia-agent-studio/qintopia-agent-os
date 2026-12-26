@@ -12,6 +12,13 @@ use uuid::Uuid;
 
 mod access;
 mod changes;
+mod news;
+#[cfg(any(
+    feature = "qiwe-staging-adapter",
+    feature = "qiwe-production-adapter",
+    all(test, feature = "postgres-integration-tests")
+))]
+pub(crate) use news::authorize_news_execution;
 mod review;
 #[cfg(all(test, feature = "postgres-integration-tests"))]
 mod tests;
@@ -162,6 +169,17 @@ struct Turn {
     now: DateTime<Utc>,
 }
 
+impl Turn {
+    fn check_fresh(&self) -> Result<()> {
+        ensure!(
+            self.received > self.now - Duration::minutes(10)
+                && self.received <= self.now + Duration::seconds(5),
+            "trusted_message_expired"
+        );
+        Ok(())
+    }
+}
+
 pub(crate) async fn invoke(
     store: &Store,
     gateway: &str,
@@ -254,19 +272,21 @@ async fn invoke_verified(
     };
     let access = Access::load(store, &mut tx, &turn).await?;
     if tool == QUERY {
-        ensure!(
-            turn.received > now - Duration::minutes(10)
-                && turn.received <= now + Duration::seconds(5),
-            "trusted_message_expired"
-        );
+        turn.check_fresh()?;
+        if matches!(
+            args["view"].as_str(),
+            Some("news" | "news_result" | "news_preview")
+        ) {
+            return news::query(store, tx, &access, turn, args).await;
+        }
         return access.query(store, &mut tx, &turn, args).await;
     }
     let action: Action =
         serde_json::from_value(args).map_err(|_| anyhow::anyhow!("invalid_arguments"))?;
-    let result = match action {
-        Action::CheckReply {} => changes::confirm(store, &mut tx, &turn, &access, tool).await?,
-        _ => changes::prepare(store, &mut tx, &turn, &access, tool, action).await?,
-    };
+    if !matches!(action, Action::CheckReply {}) {
+        return changes::prepare(store, tx, turn, access, tool, action).await;
+    }
+    let result = changes::confirm(store, &mut tx, &turn, &access, tool).await?;
     tx.commit().await.context("outcome_unknown")?;
     Ok(result)
 }

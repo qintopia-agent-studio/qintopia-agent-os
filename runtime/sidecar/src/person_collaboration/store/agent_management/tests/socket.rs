@@ -48,6 +48,10 @@ async fn same_profile_through_broker() -> Result<()> {
         "owner"
     );
     env::set_var("QINTOPIA_ERHUA_MANAGEMENT_TOOLS", ALL.join(","));
+    exercise_client(s.store, None).await
+}
+
+pub(super) async fn exercise_client(store: Store, news: Option<(Value, Value)>) -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path().join("m.sock");
     let token = Uuid::new_v4().to_string();
@@ -55,11 +59,16 @@ async fn same_profile_through_broker() -> Result<()> {
     env::set_var("QINTOPIA_FOUNDATION_SOCKET", &path);
     env::set_var("QINTOPIA_FOUNDATION_PROFILE", "erhua");
     env::set_var("QINTOPIA_FOUNDATION_TOKEN", &token);
-    let pool = s.store.pool.clone();
-    let tenant = s.store.tenant.clone();
-    let server = tokio::spawn(crate::person_collaboration::foundation_server::broker(
-        s.store,
-    ));
+    let pool = store.pool.clone();
+    let tenant = store.tenant.clone();
+    let broker = crate::person_collaboration::foundation_server::broker(store);
+    let news_enabled = news.is_some();
+    let server = match news {
+        Some((source, selection)) => {
+            tokio::spawn(crate::daily_news::fixtures(source, selection, broker))
+        }
+        None => tokio::spawn(broker),
+    };
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         while !path.exists() && !server.is_finished() {
             tokio::task::yield_now().await;
@@ -83,13 +92,20 @@ async fn same_profile_through_broker() -> Result<()> {
         .env("QINTOPIA_FOUNDATION_TOKEN", token)
         .env("QINTOPIA_FOUNDATION_GATEWAY_ID", GATEWAY)
         .env("QINTOPIA_ERHUA_PRIVATE_MANAGEMENT", "1")
+        .env(
+            "QINTOPIA_ERHUA_DAILY_NEWS_MANAGEMENT",
+            if news_enabled { "1" } else { "0" },
+        )
         .env("QINTOPIA_ERHUA_MANAGEMENT_TOOLS", ALL.join(","))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
     let mut input = client.stdin.take().unwrap();
     let mut turns = 0;
-    for line in BufReader::new(client.stdout.take().unwrap()).lines() {
+    // A client turn waits for the broker before writing the next line. Keep
+    // the executor available to serve its socket even when called in a task.
+    let mut lines = BufReader::new(client.stdout.take().unwrap()).lines();
+    while let Some(line) = tokio::task::block_in_place(|| lines.next()) {
         let [raw, message]: [Value; 2] = serde_json::from_str(&line?)?;
         let mut raw = RawQiweEvent::from_value(raw)?;
         assert!(!raw.ingress_auth_verified);
@@ -108,7 +124,7 @@ async fn same_profile_through_broker() -> Result<()> {
         writeln!(input, "stored")?;
         turns += 1;
     }
-    let status = client.wait()?;
+    let status = tokio::task::block_in_place(|| client.wait())?;
     server.abort();
     let _ = server.await;
     ensure!(

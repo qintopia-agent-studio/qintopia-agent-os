@@ -9,6 +9,12 @@ mod model;
 mod store;
 pub(crate) mod welcome_model;
 pub use model::{Assignment, Change, Command, Delegation};
+#[cfg(any(
+    feature = "qiwe-staging-adapter",
+    feature = "qiwe-production-adapter",
+    all(test, feature = "postgres-integration-tests")
+))]
+pub(crate) use store::agent_management::authorize_news_execution;
 pub use store::foundation::{
     authorize_current, can_inspect_current, effective_knowledge_in, put_knowledge_in, Authority,
     KnowledgeVersion, KnowledgeWrite,

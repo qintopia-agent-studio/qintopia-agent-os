@@ -1,0 +1,381 @@
+//! Sole network boundary for news. No fallback credentials, URLs from plans or retries.
+use super::*;
+use crate::bounded_http::HttpClient;
+use crate::strict_json::{
+    parse_strict_bounded_slice, parse_strict_bounded_str, registry_json_limits,
+};
+use std::{collections::HashSet, env, time::Duration as Timeout};
+use url::Url;
+use zeroize::Zeroizing;
+
+// Service names are data. URLs, headers and credentials never come from a plan.
+#[derive(Serialize)]
+pub(crate) struct Provider {
+    pub id: &'static str,
+    name: &'static str,
+    pub feeds: &'static [&'static str],
+    #[serde(skip)]
+    endpoint: &'static str,
+    #[serde(skip)]
+    key_variable: &'static str,
+}
+
+pub(crate) const CATALOG: &[Provider] = &[Provider {
+    id: "juhe_850",
+    name: "聚合数据 850",
+    feeds: &[
+        "default", "all", "hot", "tech", "sports", "money", "ent", "auto", "war", "game", "mobile",
+        "digi",
+    ],
+    endpoint: "https://apis.juhe.cn/fapigw/aibrief/list",
+    key_variable: "QINTOPIA_DAILY_NEWS_JUHE_KEY",
+}];
+
+pub(super) fn resolve(s: &Settings) -> Result<&'static Provider> {
+    CATALOG
+        .iter()
+        .find(|p| p.id == s.provider && p.feeds.contains(&s.feed.as_str()))
+        .context("news_provider_unavailable")
+}
+
+fn form_body(key: &str, s: &Settings, page: u8) -> Zeroizing<String> {
+    let mut form = url::form_urlencoded::Serializer::new(String::new());
+    form.append_pair("key", key)
+        .append_pair("page_size", "20")
+        .append_pair("page", &page.to_string());
+    match s.feed.as_str() {
+        "default" if s.category == "ai" => {
+            form.append_pair("type", "tech");
+        }
+        "all" | "default" => {}
+        feed => {
+            form.append_pair("type", feed);
+        }
+    }
+    Zeroizing::new(form.finish())
+}
+
+struct Client {
+    transport: fn(Timeout) -> HttpClient,
+    source: Url,
+    key: Zeroizing<String>,
+    model_key: Zeroizing<String>,
+    endpoint: Url,
+    model: String,
+}
+
+fn variable(key: &str) -> Result<String> {
+    env::var(key)
+        .ok()
+        .filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+        .context("news_not_ready")
+}
+
+impl Client {
+    fn load(provider: &Provider) -> Result<Self> {
+        ensure!(
+            variable("QINTOPIA_DAILY_NEWS_ENABLED")? == "1"
+                && variable("QINTOPIA_DAILY_NEWS_APPROVAL")?
+                    == "approved-daily-news-reads-and-editing",
+            "news_not_ready"
+        );
+        let endpoint =
+            Url::parse(&variable("QINTOPIA_DAILY_NEWS_MODEL_URL")?).context("news_not_ready")?;
+        ensure!(
+            endpoint.scheme() == "https"
+                && endpoint.domain() == Some(variable("QINTOPIA_DAILY_NEWS_MODEL_HOST")?.as_str())
+                && endpoint.username().is_empty()
+                && endpoint.password().is_none()
+                && endpoint.port().is_none()
+                && endpoint.query().is_none()
+                && endpoint.fragment().is_none()
+                && endpoint.path().ends_with("/chat/completions"),
+            "news_not_ready"
+        );
+        Ok(Self {
+            endpoint,
+            transport: HttpClient::production_with_timeout,
+            source: Url::parse(provider.endpoint)?,
+            key: Zeroizing::new(variable(provider.key_variable)?),
+            model_key: Zeroizing::new(variable("QINTOPIA_DAILY_NEWS_MODEL_KEY")?),
+            model: variable("QINTOPIA_DAILY_NEWS_MODEL")?,
+        })
+    }
+
+    fn fetch(&self, s: &Settings, preview: bool) -> Result<Vec<Value>> {
+        let mut result = vec![];
+        let client = (self.transport)(Timeout::from_secs(if preview { 2 } else { 5 }));
+        let pages = if s.category == "ai" && !preview { 2 } else { 1 };
+        for page in 1..=pages {
+            let body = form_body(&self.key, s, page);
+            let response = client
+                .request(
+                    "POST",
+                    &self.source,
+                    &[("Content-Type", "application/x-www-form-urlencoded".into())],
+                    body.as_bytes(),
+                    512 * 1024,
+                )
+                .map_err(|_| anyhow::anyhow!("news_source_failed"))?;
+            ensure!(response.status == 200, "news_source_failed");
+            let data: Value =
+                parse_strict_bounded_slice(&response.body, registry_json_limits(512 * 1024))
+                    .context("news_source_failed")?;
+            let rows = list(&data)?;
+            result.extend_from_slice(rows);
+            if rows.len() < 20 {
+                break;
+            }
+        }
+        Ok(result)
+    }
+
+    fn edit(&self, s: &Settings, items: &[editor::Candidate], preview: bool) -> Result<Value> {
+        let client = (self.transport)(Timeout::from_secs(if preview { 5 } else { 30 }));
+        let data = json!({"category":s.category,"preference":s.preference,"exclude":s.exclude,
+            "limit":s.limit,"template":s.template,"candidates":items});
+        let body = json!({"model":self.model,"messages":[{"role":"system","content":editor::RULES},
+            {"role":"user","content":data.to_string()}],"response_format":{"type":"json_object"}});
+        let auth = Zeroizing::new(format!("Bearer {}", self.model_key.as_str()));
+        let response = client
+            .request(
+                "POST",
+                &self.endpoint,
+                &[
+                    ("Content-Type", "application/json".into()),
+                    ("Authorization", auth.to_string()),
+                ],
+                &serde_json::to_vec(&body)?,
+                64 * 1024,
+            )
+            .map_err(|_| anyhow::anyhow!("news_editor_failed"))?;
+        ensure!(response.status == 200, "news_editor_failed");
+        parse_edit(&response.body)
+    }
+}
+
+fn parse_edit(body: &[u8]) -> Result<Value> {
+    let data = parse_strict_bounded_slice(body, registry_json_limits(64 * 1024))
+        .context("news_editor_invalid")?;
+    let message = &data["choices"][0]["message"];
+    ensure!(
+        data["choices"].as_array().is_some_and(|c| c.len() == 1)
+            && message["tool_calls"].is_null()
+            && message["function_call"].is_null()
+            && matches!(
+                data["choices"][0]["finish_reason"].as_str(),
+                None | Some("stop")
+            ),
+        "news_editor_invalid"
+    );
+    parse_strict_bounded_str(
+        message["content"].as_str().context("news_editor_invalid")?,
+        registry_json_limits(16 * 1024),
+    )
+    .context("news_editor_invalid")
+}
+
+fn list(data: &Value) -> Result<&[Value]> {
+    ensure!(data["error_code"] == 0, "news_source_failed");
+    match &data["result"]["list"] {
+        Value::Array(rows) if rows.len() <= 20 => Ok(rows),
+        Value::Null if data["result"].get("list").is_some() => Ok(&[]),
+        _ => anyhow::bail!("news_source_failed"),
+    }
+}
+
+#[cfg(all(test, feature = "postgres-integration-tests"))]
+tokio::task_local! {
+    pub(crate) static SIMULATED:(Value,Value);
+}
+#[cfg(all(test, feature = "postgres-integration-tests"))]
+pub(crate) async fn fixtures<T>(
+    source: Value,
+    editor: Value,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    SIMULATED.scope((source, editor), future).await
+}
+
+pub(crate) fn simulated() -> bool {
+    #[cfg(all(test, feature = "postgres-integration-tests"))]
+    return SIMULATED.try_with(|_| ()).is_ok();
+    #[cfg(not(all(test, feature = "postgres-integration-tests")))]
+    false
+}
+
+pub(crate) fn ready(settings: &Settings) -> bool {
+    let Ok(provider) = resolve(settings) else {
+        return false;
+    };
+    simulated()
+        || (env::var("QINTOPIA_DAILY_NEWS_PUBLISH_APPROVAL").as_deref()
+            == Ok("approved-production-daily-news")
+            && Client::load(provider).is_ok())
+}
+
+pub(crate) async fn produce(
+    s: Settings,
+    now: DateTime<Utc>,
+    zone: Tz,
+    history: HashSet<String>,
+    preview: bool,
+) -> Result<Edition> {
+    s.validate()?;
+    #[cfg(all(test, feature = "postgres-integration-tests"))]
+    if let Ok((source, selection)) = SIMULATED.try_with(Clone::clone) {
+        let candidates = editor::select(list(&source)?, &s, now, zone, &history)?;
+        return editor::render(&s, now, zone, &candidates, selection);
+    }
+    let client = Client::load(resolve(&s)?)?;
+    produce_with(client, s, now, zone, history, preview).await
+}
+
+async fn produce_with(
+    client: Client,
+    s: Settings,
+    now: DateTime<Utc>,
+    zone: Tz,
+    history: HashSet<String>,
+    preview: bool,
+) -> Result<Edition> {
+    let read = s.clone();
+    let (client, raw) = tokio::time::timeout(
+        Timeout::from_secs(if preview { 2 } else { 12 }),
+        tokio::task::spawn_blocking(move || client.fetch(&read, preview).map(|r| (client, r))),
+    )
+    .await
+    .context("news_source_failed")?
+    .context("news_source_failed")??;
+    let candidates = editor::select(&raw, &s, now, zone, &history)?;
+    tokio::time::timeout(
+        Timeout::from_secs(if preview { 5 } else { 35 }),
+        tokio::task::spawn_blocking(move || {
+            let selection = client.edit(&s, &candidates, preview)?;
+            editor::render(&s, now, zone, &candidates, selection)
+        }),
+    )
+    .await
+    .context("news_editor_failed")?
+    .context("news_editor_failed")?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn source_and_editor_round_trip_over_loopback() -> Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let client = Client {
+            source: Url::parse(&format!("http://{addr}/news"))?,
+            endpoint: Url::parse(&format!("http://{addr}/chat/completions"))?,
+            transport: HttpClient::test_only_with_timeout,
+            key: Zeroizing::new("sim-supplier".into()),
+            model_key: Zeroizing::new("sim-editor".into()),
+            model: "fixture".into(),
+        };
+        let server = async {
+            for stage in ["source", "editor"] {
+                let (stream, _) = listener.accept().await?;
+                let mut stream = BufReader::new(stream);
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    ensure!(
+                        head.len() < 4096 && stream.read_line(&mut head).await? > 0,
+                        "missing HTTP headers"
+                    );
+                }
+                let length: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Content-Length: "))
+                    .context("missing length")?
+                    .parse()?;
+                ensure!(length < 16384, "unexpected request size");
+                let mut body = vec![0u8; length];
+                stream.read_exact(&mut body).await?;
+                let data = String::from_utf8(body)?;
+                let response=if stage=="source"{
+                    assert!(head.starts_with("POST /news HTTP/1.1"));
+                    assert!(!head.contains("Authorization") && !head.contains("sim-editor"));
+                    assert_eq!(data,"key=sim-supplier&page_size=20&page=1&type=tech");
+                    json!({"error_code":0,"result":{"list":[{"id":"sim","title":"模拟大模型应用发布",
+                        "url":"https://example.invalid/n","publish_date":"2026-12-26 07:50:00",
+                        "author_name":"模拟编辑部","summary":"本期包含 3 个案例。"}]}})
+                }else{
+                    assert!(head.starts_with("POST /chat/completions HTTP/1.1"));
+                    assert!(head.contains("Authorization: Bearer sim-editor"));
+                    assert!(!data.contains("sim-supplier") && !data.contains("example.invalid") && !data.contains("sim-editor"));
+                    let payload:Value=serde_json::from_str(&data)?;
+                    assert_eq!(payload["model"],"fixture");
+                    assert!(payload["tools"].is_null());
+                    let fields:Value=serde_json::from_str(payload["messages"][1]["content"].as_str().unwrap())?;
+                    assert_eq!(fields["candidates"][0]["id"],"sim");
+                    assert_eq!(fields["limit"],15);
+                    json!({"choices":[{"finish_reason":"stop","message":{"content":json!({"items":[{"id":"sim","sentences":[0]}]}).to_string()}}]})
+                }.to_string();
+                let response=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len());
+                stream.get_mut().write_all(response.as_bytes()).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let production = produce_with(
+            client,
+            Settings::default().changed(&json!({"category":"ai"}))?,
+            "2026-12-26T00:00:00Z".parse()?,
+            chrono_tz::Asia::Shanghai,
+            HashSet::new(),
+            false,
+        );
+        let (_, edition) = tokio::time::timeout(Timeout::from_secs(6), async {
+            tokio::try_join!(server, production)
+        })
+        .await??;
+        assert!(edition.text.contains("本期包含 3 个案例。"));
+        assert!(edition
+            .text
+            .contains("模拟编辑部 https://example.invalid/n"));
+        for bad in [
+            json!({"choices":[{"message":{"content":"{\"items\":[],\"items\":[]}"}}]}),
+            json!({"choices":[{"message":{"content":"{}","tool_calls":[{}]}}]}),
+            json!({"choices":[{"finish_reason":"length","message":{"content":"{}"}}]}),
+        ] {
+            assert!(parse_edit(&serde_json::to_vec(&bad)?).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn source_contract_denies_error_payload_and_shape_drift() -> Result<()> {
+        assert!(list(&json!({"error_code":10012,"result":{"list":[]}})).is_err());
+        assert!(list(&json!({"error_code":0,"result":{}})).is_err());
+        assert!(list(&json!({"error_code":0,"result":{"list":vec![0;21]}})).is_err());
+        assert!(list(&json!({"error_code":0,"result":{"list":null}}))?.is_empty());
+        assert_eq!(
+            list(&json!({"error_code":0,"result":{"list":[{"id":"sim"}]}}))?.len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn source_paging_and_credentials_never_enter_catalog_or_plan() -> Result<()> {
+        let s = Settings::default();
+        assert_eq!(
+            form_body("sim&key", &s, 1).as_str(),
+            "key=sim%26key&page_size=20&page=1"
+        );
+        let ai = s.changed(&json!({"category":"ai","preference":"模型应用"}))?;
+        assert_eq!(
+            form_body("sim", &ai, 2).as_str(),
+            "key=sim&page_size=20&page=2&type=tech"
+        );
+        let custom = ai.changed(&json!({"feed":"money"}))?;
+        assert!(form_body("sim", &custom, 1).ends_with("&type=money"));
+        let public = json!({"providers":CATALOG,"plan":custom}).to_string();
+        assert!(!public.contains("https://") && !public.contains("JUHE_KEY"));
+        Ok(())
+    }
+}

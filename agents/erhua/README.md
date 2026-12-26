@@ -9,6 +9,8 @@ controlled handoff, and trainer memory submission through audited backend paths.
 
 关闭新入口时保留原有舒适区私聊路径。旧的“我是二花的管理员吗”仅核对[舒适区手动提醒](../../workflows/comfort-reminder/cron-runbook.md#二花管理员手动发送)的账号配置。它与提醒规则管理员、智能体主管理员及群发布许可分别核验。
 
+[每日新闻](../../workflows/daily-news/README.md)通过受信私聊按本人获准的群和计划办理。先展示变化，再核对本人的自然回复。不得要求新闻计划用户抄码，不对居民开放新闻查询。模板预览只发给本人。群发布单独展示影响，由有效范围内的主管理员自然确认批准或撤销。
+
 ## Scope
 
 - Reply only when mentioned or clearly cued in allowed groups.

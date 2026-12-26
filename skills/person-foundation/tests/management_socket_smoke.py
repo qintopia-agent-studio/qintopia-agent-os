@@ -44,10 +44,105 @@ def main():
         response = json.loads(tools[tool]["handler"](arguments))
         if response["ok"] != ok:
             raise AssertionError(response.get("error", {}).get("code", "unexpected_success"))
-        return response.get("result")
+        return response.get("result") if ok else response["error"]
 
     owner, peer = "sim-owner", "sim-peer"
     assert turn(owner, "二花，我是你的管理员么", query, {"view": "self"})["role"] == "owner"
+    if os.environ.get("QINTOPIA_ERHUA_DAILY_NEWS_MANAGEMENT") == "1":
+        # An in-scope owner has news management without a per-capability grant.
+        assert turn(owner, "我给谁授权了？", query, {"view": "grants"})["grants"] == []
+        groups = turn(owner, "我可以管理哪些群？", query, {"view": "groups"})["groups"]
+        assert {group["name"] for group in groups} >= {"在地群", "AI 群"}
+        for group in groups:
+            assert set(group["permissions"]["daily_news"]) == {
+                "view", "create", "change_time", "edit_content", "pause", "resume", "preview", "result",
+                "approve_publish", "revoke_publish"
+            }
+        listing = {"view": "news", "group": "在地群"}
+        assert turn(owner, "在地群的新闻是怎么安排的", query, listing)["plans"] == []
+        turn(peer, "也让我看一下", query, listing, ok=False)
+        create = {"action": "news", "group": "在地群", "operation": "create",
+                  "patch": {"time": "07:30", "settings": {"preference": "科技和生活", "exclude": ["娱乐"]}}}
+        assert turn(owner, "直接建计划。", prepare, create, ok=False)["code"] == "news_publish_not_authorized"
+        initial = turn(owner, "这个群开通新闻了吗？", query, listing)
+        assert not initial["publication_allowed"] and initial["can_approve_publish"]
+        approve = {"action": "news", "group": "在地群", "operation": "approve_publish"}
+        confirm = {"action": "check_reply"}
+        proposal = turn(owner, "允许在在地群发布每日新闻。", prepare, approve)
+        assert proposal["preview"]["impact"]["active_plans"] == 0
+        assert proposal["preview"]["after"]["publication_allowed"]
+        assert "确认管理" not in proposal["reply"]
+        approved = turn(owner, "同意发布。", prepare, confirm)
+        assert approved["status"] == "publication_approved" and not approved["external_send_executed"]
+        assert turn(owner, "现在能发了吗？", query, listing)["publication_allowed"]
+        preview = turn(owner, "每天七点半给在地群发综合新闻，多关注科技和生活，去掉娱乐。", prepare, create)
+        assert preview["preview"]["after"]["settings"]["limit"] == 15
+        assert "确认管理" not in preview["reply"]
+        turn(owner, "先不要，就看看。", prepare, confirm, ok=False)
+        assert not turn(owner, "查一下", query, listing)["plans"]
+        turn(owner, "按刚才的方案重新预览。", prepare, create)
+        saved = turn(owner, "可以。", prepare, confirm)
+        assert saved["status"] == "saved" and saved["external_send_executed"] is False
+        sample = turn(owner, "我先看个样稿。", query, {**listing, "view": "news_preview"})
+        assert sample["preview_only"] and sample["text"].startswith("每日新闻") and "模拟资讯社" in sample["text"]
+        plan = saved["plan"]["key"]
+        update = {"action": "news", "operation": "update", "group": "在地群", "plan": plan,
+                  "with_sample": True, "patch": {"days": [1, 2, 3, 4, 5],
+                  "settings": {"limit": 12, "template": {"title": "在地资讯", "highlights": 3, "sentences": 2}}}}
+        proposed = turn(owner, "改成工作日发，十二条，前三条做重点，每条最多两句，改名在地资讯，先看样。", prepare, update)
+        assert proposed["preview"]["before"] == saved["plan"]
+        assert proposed["sample"]["preview_only"] and not proposed["sample"]["external_send_executed"]
+        assert proposed["sample"]["text"].startswith("在地资讯") and "模拟资讯社" in proposed["sample"]["text"]
+        changed = turn(owner, "嗯，这个可以，以后就这么发。", prepare, confirm)
+        assert changed["plan"] == proposed["preview"]["after"] and changed["plan"]["version"] == 2
+        assert "sample" not in changed and not changed["external_send_executed"]
+        applications = turn(owner, "已核验的同事有哪些？", query, {"view": "applications"})["applications"]
+        assert len(applications) == 1
+        grant = {"action": "grant", "application": applications[0]["application"],
+                 "group": "在地群", "capability": "daily_news", "permissions": ["view", "preview"]}
+        turn(owner, "让这位同事看在地群的新闻计划和样稿。", prepare, grant)
+        allowed = turn(owner, "好的。", prepare, confirm)
+        assert allowed["status"] == "granted"
+        view = turn(peer, "在地群发什么？", query, listing)
+        assert view["plans"] == [changed["plan"]] and not view["can_approve_publish"]
+        revoke = {**approve, "operation": "revoke_publish"}
+        assert turn(peer, "撤销本群新闻发布。", prepare, revoke, ok=False)["code"] == "management_scope_denied"
+        assert turn(peer, "我看看样稿。", query, {**listing, "view": "news_preview"})["preview_only"]
+        turn(owner, "撤回刚才的新闻授权。", prepare, {"action": "revoke", "grant": allowed["grant"]["id"]})
+        assert turn(owner, "同意。", prepare, confirm)["status"] == "revoked"
+        assert turn(peer, "还能看吗？", query, listing, ok=False)["code"] == "management_scope_denied"
+        old_query = tools[query]
+        del os.environ["QINTOPIA_ERHUA_DAILY_NEWS_MANAGEMENT"]
+        tools = mount()
+        assert "news" not in str(tools[query]["schema"])
+        assert not json.loads(old_query["handler"](listing))["ok"]
+        assert turn(owner, "现在我的身份呢", query, {"view": "self"})["role"] == "owner"
+        os.environ["QINTOPIA_ERHUA_DAILY_NEWS_MANAGEMENT"] = "1"
+        tools = mount()
+        assert not json.loads(old_query["handler"](listing))["ok"]
+        assert turn(peer, "再给我看看样稿。", query, {**listing, "view": "news_preview"},
+                    ok=False)["code"] == "management_scope_denied"
+        assert turn(peer, "现在我还能查哪些群？", query, {"view": "groups"})["groups"] == []
+        plan = turn(owner, "在地群现在是怎么发的", query, listing)["plans"][0]
+        assert plan["schedule"]["days"] == [1, 2, 3, 4, 5]
+        assert plan["settings"]["limit"] == 12 and plan["settings"]["template"]["highlights"] == 3
+        assert plan["settings"]["template"]["title"] == "在地资讯"
+        pause = {"action": "news", "group": "在地群", "plan": plan["key"], "operation": "pause"}
+        turn(owner, "先暂停这期计划。", prepare, pause)
+        assert turn(owner, "确认暂停。", prepare, confirm)["plan"]["paused"]
+        turn(owner, "恢复原来的新闻计划。", prepare, {**pause, "operation": "resume"})
+        resumed = turn(owner, "确认恢复。", prepare, confirm)["plan"]
+        assert not resumed["paused"] and resumed["next_run_at"]
+        assert resumed["settings"] == plan["settings"] and resumed["schedule"] == plan["schedule"]
+        assert turn(peer, "现在能看吗？", query, listing, ok=False)["code"] == "management_scope_denied"
+        preview = turn(owner, "撤销在地群每日新闻发布许可。", prepare, revoke)
+        assert preview["preview"]["impact"]["active_plans"] == 1
+        revoked = turn(owner, "确认撤销发布。", prepare, confirm)
+        assert revoked["status"] == "publication_revoked" and not revoked["external_send_executed"]
+        final = turn(owner, "确认一下还有什么计划？", query, listing)
+        assert not final["publication_allowed"] and final["plans"] == [resumed]
+        return
+
     applications = turn(owner, "有哪些申请", query, {"view": "applications"})["applications"]
     grant = {"action": "grant", "application": applications[0]["application"], "group": "AI 群",
              "capability": "group_operations", "permissions": ["view"]}

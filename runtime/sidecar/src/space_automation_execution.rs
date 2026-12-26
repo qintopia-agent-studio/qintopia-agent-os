@@ -28,6 +28,13 @@ use crate::bounded_http::HttpClient;
 use crate::bounded_http::HttpResponse;
 use crate::{config::Cli, db};
 
+#[cfg(any(
+    feature = "qiwe-staging-adapter",
+    feature = "qiwe-production-adapter",
+    all(test, feature = "postgres-integration-tests")
+))]
+pub(crate) mod news;
+
 const WORKER_ID: &str = "space-automation-execution-worker";
 const EXECUTION_CAPABILITY_KEY: &str = "erhua.execute_space_business";
 #[cfg(test)]
@@ -205,6 +212,7 @@ impl AgentTurnChildSpec {
 
 #[derive(Debug, Clone)]
 enum ExecutionPlan {
+    DailyNews(Box<crate::daily_news::Input>),
     Shadow,
     QiweTextTemplate(QiweTextTemplatePlan),
     AgentTurn(AgentTurnPlan),
@@ -252,6 +260,12 @@ enum SendOutcome {
 
 #[derive(Debug, Clone, Copy)]
 enum LiveAuthorizationGate {
+    #[cfg(any(
+        feature = "qiwe-staging-adapter",
+        feature = "qiwe-production-adapter",
+        all(test, feature = "postgres-integration-tests")
+    ))]
+    NewsFetch,
     AgentTurnHandoff,
     #[cfg(any(
         feature = "qiwe-staging-adapter",
@@ -270,6 +284,12 @@ enum LiveAuthorizationGate {
 impl LiveAuthorizationGate {
     fn authorization_state(self) -> &'static str {
         match self {
+            #[cfg(any(
+                feature = "qiwe-staging-adapter",
+                feature = "qiwe-production-adapter",
+                all(test, feature = "postgres-integration-tests")
+            ))]
+            Self::NewsFetch => "news_fetch_authorized",
             Self::AgentTurnHandoff => "handoff_committed",
             #[cfg(any(
                 feature = "qiwe-staging-adapter",
@@ -294,6 +314,12 @@ impl LiveAuthorizationGate {
                 all(test, feature = "postgres-integration-tests")
             ))]
             Self::QiweSend => "sending",
+            #[cfg(any(
+                feature = "qiwe-staging-adapter",
+                feature = "qiwe-production-adapter",
+                all(test, feature = "postgres-integration-tests")
+            ))]
+            Self::NewsFetch => "not_sent",
             Self::AgentTurnHandoff => "not_sent",
             #[cfg(any(
                 feature = "qiwe-staging-adapter",
@@ -481,6 +507,33 @@ async fn execute_one(
                 0,
                 Some(false),
             ))
+        }
+        ExecutionPlan::DailyNews(input) => {
+            #[cfg(any(
+                feature = "qiwe-staging-adapter",
+                feature = "qiwe-production-adapter",
+                all(test, feature = "postgres-integration-tests")
+            ))]
+            {
+                news::execute(pool, cli, &claim, *input).await
+            }
+            #[cfg(not(any(
+                feature = "qiwe-staging-adapter",
+                feature = "qiwe-production-adapter",
+                all(test, feature = "postgres-integration-tests")
+            )))]
+            {
+                let _ = input;
+                terminal_failure(pool, &claim, "qiwe_adapter_not_compiled", false, None).await?;
+                Ok(report_for_claim(
+                    &claim,
+                    true,
+                    "qiwe_adapter_not_compiled",
+                    None,
+                    0,
+                    Some(false),
+                ))
+            }
         }
         ExecutionPlan::AgentTurn(plan) => execute_agent_turn(pool, &claim, plan).await,
         ExecutionPlan::QiweTextTemplate(plan) => {
@@ -954,6 +1007,21 @@ fn validate_claim_and_build_plan_with_readiness(
             match crate::space_capability_recipe::from_capability_metadata(
                 &claim.selected_capability_metadata,
             )? {
+                crate::space_capability_recipe::RegisteredRecipe::DailyNewsV1 => {
+                    if claim.approval_policy != "space_admin_confirmation"
+                        || claim.trigger_kind != "schedule"
+                        || claim.selected_capability_key != crate::daily_news::CAPABILITY
+                        || claim.business_definition["capability_key"]
+                            != crate::daily_news::CAPABILITY
+                        || !claim.automation_key.starts_with("daily_news.")
+                    {
+                        bail!("news_invalid_definition");
+                    }
+                    let input: crate::daily_news::Input =
+                        serde_json::from_value(claim.business_definition["input"].clone())?;
+                    input.settings.validate()?;
+                    Ok(ExecutionPlan::DailyNews(Box::new(input)))
+                }
                 crate::space_capability_recipe::RegisteredRecipe::QiweTextTemplateV1 => {
                     if claim.approval_policy != "space_admin_confirmation" {
                         bail!("QiWe text-template execution requires space_admin_confirmation");
@@ -2060,7 +2128,11 @@ async fn terminal_failure(
     tx.commit().await.context("commit Space automation failure")
 }
 
-#[cfg(any(feature = "qiwe-staging-adapter", feature = "qiwe-production-adapter"))]
+#[cfg(any(
+    feature = "qiwe-staging-adapter",
+    feature = "qiwe-production-adapter",
+    all(test, feature = "postgres-integration-tests")
+))]
 async fn terminal_ambiguous(
     pool: &PgPool,
     claim: &ExecutionClaim,
@@ -2710,7 +2782,7 @@ fn report_for_plan(
 ) -> ExecutionWorkerReport {
     let subject_count = match plan {
         ExecutionPlan::QiweTextTemplate(plan) => plan.subject_user_ids.len(),
-        ExecutionPlan::Shadow | ExecutionPlan::AgentTurn(_) => 0,
+        ExecutionPlan::DailyNews(_) | ExecutionPlan::Shadow | ExecutionPlan::AgentTurn(_) => 0,
     };
     report_for_claim_with_subject_count(
         claim,

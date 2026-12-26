@@ -71,6 +71,7 @@ const BUILTIN_CAPABILITY_KEYS: &[&str] = &[
     "erhua.manage_space_configuration",
     "erhua.execute_space_business",
     "erhua.qiwe_text_template",
+    "erhua.daily_news",
     "erhua.space_agent_turn",
     "erhua.space_subject_identity_lookup",
     "erhua.send_group_message",
@@ -10238,6 +10239,17 @@ fn builtin_capability(capability_key: &str) -> Option<Capability> {
             review_policy: "definition_policy".to_string(),
             enabled: false,
         }),
+        "erhua.daily_news" => Some(Capability {
+            capability_key: capability_key.to_string(),
+            provider_agent: "erhua".to_string(),
+            display_name: "每日新闻".to_string(),
+            description: "按已确认的群计划编辑并发送一期外部新闻".to_string(),
+            allowed_callers: vec!["system".to_string()],
+            allowed_work_item_types: vec!["space_automation_run".to_string()],
+            risk_level: "high".to_string(),
+            review_policy: "space_admin_confirmation".to_string(),
+            enabled: false,
+        }),
         "erhua.qiwe_text_template" => Some(Capability {
             capability_key: capability_key.to_string(),
             provider_agent: "erhua".to_string(),
@@ -11320,7 +11332,17 @@ mod tests {
         let report = capability_list_from_builtin();
 
         assert_eq!(report.source, "builtin");
-        assert_eq!(report.capability_count, 15);
+        assert_eq!(report.capability_count, 16);
+        assert!(report.capabilities.iter().any(|item| {
+            item.capability_key == "erhua.daily_news"
+                && item.provider_agent == "erhua"
+                && item.risk_level == "high"
+                && item.review_policy == "space_admin_confirmation"
+                && !item.enabled
+                && !item.safe_for_non_technical_request
+                && item.allowed_callers == ["system"]
+                && item.allowed_work_item_types == ["space_automation_run"]
+        }));
         assert!(report.capabilities.iter().any(|item| {
             item.capability_key == "silaoshi.application_review"
                 && !item.enabled

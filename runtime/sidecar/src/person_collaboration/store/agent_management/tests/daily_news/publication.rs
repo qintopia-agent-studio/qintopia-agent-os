@@ -1,0 +1,395 @@
+//! Explicit publication decisions, live scope and revocation at both worker gates.
+use super::*;
+use crate::space_automation_execution::news::AFTER_EDIT;
+
+fn permission(group: &str, grant: bool) -> Value {
+    json!({"action":"news","operation":if grant{"approve_publish"}else{"revoke_publish"},"group":group})
+}
+
+impl News {
+    async fn news_policy(&self) -> Result<Value> {
+        let row = sqlx::query_scalar::<_, Value>(
+            "SELECT policy_config FROM qintopia_agent_os.space_policy_versions
+             WHERE space_id=$1 AND definition_key='default' AND status='active'",
+        )
+        .bind(self.space)
+        .fetch_optional(&self.s.store.pool)
+        .await?;
+        Ok(row.unwrap_or(Value::Null))
+    }
+
+    async fn generic_policy_attempt(&self) -> Result<()> {
+        let current = self.news_policy().await?;
+        let mut tx = self.s.store.pool.begin().await?;
+        crate::space_configuration::news::check_generic_policy_isolation(
+            &mut tx, self.space, &current,
+        )
+        .await?;
+        tx.rollback().await?;
+        assert_eq!(self.news_policy().await?, current);
+        Ok(())
+    }
+
+    async fn explicit_publication(self: Arc<Self>) -> Result<()> {
+        let s = &self.s;
+        let pool = &s.store.pool;
+        let memberships = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM qintopia_identity.person_memberships
+             WHERE person_id=$1 AND role IN ('space_admin','business_admin')",
+            )
+            .bind(s.person)
+            .fetch_one(pool)
+        };
+        assert_eq!(memberships().await?, 0);
+        let listing = json!({"view":"news","group":"在地群"});
+        let plan = create("在地群", "07:30");
+        let approve = permission("在地群", true);
+        assert_eq!(
+            s.ask(OWNER, QUERY, listing.clone()).await?["publication_allowed"],
+            false
+        );
+        assert_eq!(
+            s.ask(OWNER, PREPARE, plan.clone())
+                .await
+                .unwrap_err()
+                .to_string(),
+            "news_publish_not_authorized"
+        );
+        assert!(self.news_policy().await?.is_null());
+        let mut mixed = approve.clone();
+        mixed["patch"] = json!({"time":"08:00"});
+        assert!(s.ask(OWNER, PREPARE, mixed).await.is_err());
+        let p = s.ask(OWNER, PREPARE, approve.clone()).await?;
+        assert_eq!(p["preview"]["before"]["publication_allowed"], false);
+        assert_eq!(p["preview"]["impact"]["active_plans"], 0);
+        assert!(self.reply(OWNER, "确认修改").await.is_err());
+        assert!(self.reply(OWNER, "同意发布").await.is_err());
+        assert!(self.news_policy().await?.is_null());
+
+        // A generic policy entry alone is not a confirmed decision by this owner.
+        let other =
+            json!({"identity":"本群原有设置","capability_grants":["erhua.qiwe_text_template"]});
+        let mut raw = other.clone();
+        raw["capability_grants"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("erhua.daily_news"));
+        sqlx::query("INSERT INTO qintopia_agent_os.space_policy_versions
+                (space_id,definition_key,version,policy_config,status,definition_digest,created_by_person_id,activated_at)
+                VALUES($1,'default',1,$2,'active',repeat('a',64),$3,now())")
+            .bind(self.space).bind(&raw).bind(s.person).execute(pool).await?;
+        assert_eq!(
+            s.ask(OWNER, PREPARE, plan.clone())
+                .await
+                .unwrap_err()
+                .to_string(),
+            "news_publish_not_authorized"
+        );
+        // The owner's explicit permission never enables the machine.
+        let set_machine = |enabled: bool| {
+            sqlx::query("UPDATE qintopia_agent_os.capabilities SET enabled=$1 WHERE capability_key='erhua.daily_news'")
+            .bind(enabled).execute(pool)
+        };
+        assert_eq!(set_machine(false).await?.rows_affected(), 1);
+        s.ask(OWNER, PREPARE, approve.clone()).await?;
+        let message = s.message(OWNER, "同意发布。").await?;
+        let confirm = json!({"action":"check_reply"});
+        let saved = s.call(OWNER, &message, PREPARE, confirm.clone()).await?;
+        assert_eq!(saved["policy_version"], 2);
+        self.generic_policy_attempt().await?;
+        assert_eq!(saved["publication_allowed"], true);
+        let repeated = s.call(OWNER, &message, PREPARE, confirm).await?;
+        assert_eq!(repeated["receipt"], saved["receipt"]);
+        assert_eq!(repeated["historical_receipt"], true);
+        assert_eq!(
+            s.ask(OWNER, QUERY, listing.clone()).await?["plans"],
+            json!([])
+        );
+        assert_eq!(
+            s.ask(OWNER, PREPARE, approve)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "management_no_change"
+        );
+        assert_eq!(
+            s.ask(OWNER, PREPARE, plan).await.unwrap_err().to_string(),
+            "news_not_ready"
+        );
+        assert_eq!(
+            s.ask(OWNER, QUERY, listing.clone()).await?["publication_allowed"],
+            true
+        );
+        assert!(!sqlx::query_scalar::<_,bool>("SELECT enabled FROM qintopia_agent_os.capabilities WHERE capability_key='erhua.daily_news'")
+            .fetch_one(pool).await?);
+        set_machine(true).await?;
+        assert_eq!(
+            s.ask(OWNER, QUERY, json!({"view":"news","group":"AI 群"}))
+                .await?["publication_allowed"],
+            false
+        );
+        let (_, work) = self.prepare_due(2).await?;
+        assert_eq!(
+            run_fixture(pool, work, |_, _| Some(true)).await?,
+            "news_platform_confirmed"
+        );
+        // A refusal leaves the existing grant and plan untouched.
+        let proposal = s.ask(OWNER, PREPARE, permission("在地群", false)).await?;
+        assert_eq!(proposal["preview"]["impact"]["active_plans"], 1);
+        assert_eq!(
+            self.reply(OWNER, "先不撤销").await.unwrap_err().to_string(),
+            "explicit_reply_required"
+        );
+        assert_eq!(
+            s.ask(OWNER, QUERY, listing.clone()).await?["publication_allowed"],
+            true
+        );
+        let result = self.publish("在地群", false).await?;
+        assert_eq!(result["policy_version"], 3);
+        assert_eq!(self.news_policy().await?, other);
+        self.generic_policy_attempt().await?;
+        assert_eq!(
+            s.ask(OWNER, QUERY, listing).await?["publication_allowed"],
+            false
+        );
+        let update = json!({"action":"news","operation":"update","group":"在地群","patch":{"settings":{"limit":11}}});
+        assert_eq!(
+            s.ask(OWNER, PREPARE, update).await.unwrap_err().to_string(),
+            "news_publish_not_authorized"
+        );
+        assert_eq!(self.count().await?, 1);
+        assert_eq!(memberships().await?, 0);
+        Ok(())
+    }
+
+    async fn delegated_due(&self, minutes: i64) -> Result<Uuid> {
+        let due = time_before(minutes);
+        let time = due.with_timezone(&Shanghai).format("%H:%M").to_string();
+        let change = create("在地群", &time);
+        self.s.ask(PEER, PREPARE, change).await?;
+        let plan = self.reply(PEER, "可以").await?["plan"].clone();
+        self.due(&plan, due).await
+    }
+
+    async fn delegated_limits(self: Arc<Self>) -> Result<()> {
+        let s = &self.s;
+        let pool = &s.store.pool;
+        let peer = s.enroll(PEER, false).await?;
+        let delegate = |rights: Value| {
+            json!({"action":"grant","application":peer,"group":"在地群",
+            "capability":"daily_news","permissions":rights,"duration_days":1})
+        };
+        for op in ["approve_publish", "revoke_publish"] {
+            assert_eq!(
+                s.ask(OWNER, PREPARE, delegate(json!(["view", op])))
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                "invalid_arguments"
+            );
+        }
+        let membership: Uuid = sqlx::query_scalar(
+            "INSERT INTO qintopia_identity.person_memberships(person_id,community_key,role)
+             VALUES($1,$2,'business_admin') RETURNING id",
+        )
+        .bind(s.colleague)
+        .bind(format!("space:{}", self.space))
+        .fetch_one(pool)
+        .await?;
+        s.ask(OWNER, PREPARE, delegate(json!(["view", "create"])))
+            .await?;
+        // A different private identity cannot consume the owner's pending proposal.
+        assert!(self.reply(PEER, "同意").await.is_err());
+        let grant = self.reply(OWNER, "同意").await?;
+        let id: Uuid = serde_json::from_value(grant["grant"]["id"].clone())?;
+        let live = self.delegated_due(2).await?;
+        assert_eq!(
+            run_fixture(pool, live, |_, _| Some(true)).await?,
+            "news_platform_confirmed"
+        );
+        let role = self.delegated_due(4).await?;
+        let term = self.delegated_due(6).await?;
+        sqlx::query(
+            "UPDATE qintopia_identity.person_memberships SET status='inactive' WHERE id=$1",
+        )
+        .bind(membership)
+        .execute(pool)
+        .await?;
+        assert_eq!(
+            run_fixture(pool, role, |_, _| panic!("inactive local administrator")).await?,
+            "news_authorization_revoked"
+        );
+        sqlx::query("UPDATE qintopia_identity.person_memberships SET status='active' WHERE id=$1")
+            .bind(membership)
+            .execute(pool)
+            .await?;
+        sqlx::query("UPDATE qintopia_agent_os.agent_management_grants SET expires_at=clock_timestamp()-interval '1 second'
+            WHERE id=$1").bind(id).execute(pool).await?;
+        assert!(s
+            .ask(PEER, QUERY, json!({"view":"news","group":"在地群"}))
+            .await
+            .is_err());
+        assert_eq!(
+            run_fixture(pool, term, |_, _| panic!("expired delegation")).await?,
+            "news_authorization_revoked"
+        );
+        assert_eq!(self.count().await?, 1);
+        assert_eq!(
+            s.ask(OWNER, QUERY, json!({"view":"news","group":"在地群"}))
+                .await?["publication_allowed"],
+            true
+        );
+        Ok(())
+    }
+
+    async fn appointment_boundary(self: Arc<Self>) -> Result<()> {
+        let s = &self.s;
+        let pool = &s.store.pool;
+        let (_, outside) = self.prepare_due(3).await?;
+        let (_, expired) = self.prepare_due(4).await?;
+        let original:Uuid=sqlx::query_scalar(
+            "SELECT scope_id FROM qintopia_identity.person_identity_gateways WHERE tenant_key=$1 AND gateway_key=$2")
+            .bind(&s.store.tenant).bind(GATEWAY).fetch_one(pool).await?;
+        sqlx::query(
+            "UPDATE qintopia_identity.person_identity_gateways SET scope_id=(
+                SELECT scope_id FROM qintopia_agent_os.collaboration_scope_bindings
+                WHERE tenant_key=$1 AND conversation_id=$3 AND revoked_at IS NULL)
+             WHERE tenant_key=$1 AND gateway_key=$2",
+        )
+        .bind(&s.store.tenant)
+        .bind(GATEWAY)
+        .bind(self.ai)
+        .execute(pool)
+        .await?;
+        let groups = s.ask(OWNER, QUERY, json!({"view":"groups"})).await?;
+        assert_eq!(groups["groups"].as_array().unwrap().len(), 1);
+        assert_eq!(groups["groups"][0]["name"], "AI 群");
+        for op in [
+            permission("在地群", false),
+            permission("在地群", true),
+            create("在地群", "08:00"),
+        ] {
+            assert_eq!(
+                s.ask(OWNER, PREPARE, op).await.unwrap_err().to_string(),
+                "management_scope_denied"
+            );
+        }
+        assert_eq!(
+            crate::daily_news::fixtures(
+                Value::Null,
+                Value::Null,
+                run_fixture(pool, outside, |_, _| panic!("outside current scope"))
+            )
+            .await?,
+            "news_authorization_revoked"
+        );
+        sqlx::query("UPDATE qintopia_identity.person_identity_gateways SET scope_id=$3 WHERE tenant_key=$1 AND gateway_key=$2")
+            .bind(&s.store.tenant).bind(GATEWAY).bind(original).execute(pool).await?;
+        s.ask(OWNER, PREPARE, permission("在地群", false)).await?;
+        sqlx::query("UPDATE qintopia_agent_os.collaboration_appointments
+            SET valid_from=clock_timestamp()-interval '1 day',valid_until=clock_timestamp()-interval '1 second'
+            WHERE id=$1").bind(s.appointment).execute(pool).await?;
+        assert!(self.reply(OWNER, "确认撤销发布").await.is_err());
+        assert!(s
+            .ask(OWNER, QUERY, json!({"view":"news","group":"在地群"}))
+            .await
+            .is_err());
+        assert_eq!(
+            crate::daily_news::fixtures(
+                Value::Null,
+                Value::Null,
+                run_fixture(pool, expired, |_, _| panic!("expired approver"))
+            )
+            .await?,
+            "news_authorization_revoked"
+        );
+        assert_eq!(self.count().await?, 0);
+        Ok(())
+    }
+
+    async fn revoke_in_flight(self: Arc<Self>) -> Result<()> {
+        let pool = &self.s.store.pool;
+        let (first, work) = self.prepare_due(2).await?;
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let edit = AFTER_EDIT.scope(
+            barrier.clone(),
+            run_fixture(pool, work, |_, _| panic!("sent after revocation")),
+        );
+        let revoke = async {
+            barrier.wait().await;
+            let result = self.publish("在地群", false).await;
+            barrier.wait().await;
+            result
+        };
+        let (status, revoked) = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+            tokio::join!(edit, revoke)
+        })
+        .await?;
+        assert_eq!(revoked?["publication_allowed"], false);
+        assert_eq!(status?, "news_authorization_revoked");
+        let latest = self
+            .s
+            .ask(OWNER, QUERY, json!({"view":"news","group":"在地群"}))
+            .await?;
+        assert_eq!(latest["publication_allowed"], false);
+        assert_eq!(latest["plans"][0]["key"], first["key"]);
+        assert_eq!(
+            self.s
+                .ask(OWNER, QUERY, json!({"view":"news","group":"AI 群"}))
+                .await?["publication_allowed"],
+            true
+        );
+        assert_eq!(self.count().await?, 0);
+        self.publish("在地群", true).await?;
+        assert_eq!(
+            run_fixture(pool, work, |_, _| panic!("replayed on approval")).await?,
+            "no_claimable_space_automation_run"
+        );
+        // Revoke the actual appointment between selection and reservation.
+        let (_, work) = self.prepare_due(6).await?;
+        let edit = AFTER_EDIT.scope(
+            barrier.clone(),
+            run_fixture(pool, work, |_, _| panic!("expired while editing")),
+        );
+        let revoke_role = async {
+            barrier.wait().await;
+            let result=sqlx::query("UPDATE qintopia_agent_os.collaboration_appointments SET status='revoked' WHERE id=$1")
+                .bind(self.s.appointment).execute(pool).await;
+            barrier.wait().await;
+            result
+        };
+        let (status, changed) = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+            tokio::join!(edit, revoke_role)
+        })
+        .await?;
+        assert_eq!(changed?.rows_affected(), 1);
+        assert_eq!(status?, "news_authorization_revoked");
+        assert_eq!(self.count().await?, 0);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+#[ignore = "explicit disposable PostgreSQL required"]
+async fn daily_news_owner_publication_without_local_roles() -> Result<()> {
+    isolated_with_policy(News::explicit_publication, false).await
+}
+
+#[tokio::test]
+#[ignore = "explicit disposable PostgreSQL required"]
+async fn daily_news_delegation_limits_at_execution() -> Result<()> {
+    isolated(News::delegated_limits).await
+}
+
+#[tokio::test]
+#[ignore = "explicit disposable PostgreSQL required"]
+async fn daily_news_scope_and_appointment_expiry() -> Result<()> {
+    isolated(News::appointment_boundary).await
+}
+
+#[tokio::test]
+#[ignore = "explicit disposable PostgreSQL required"]
+async fn daily_news_revoke_publication_and_owner_during_edit() -> Result<()> {
+    isolated(News::revoke_in_flight).await
+}

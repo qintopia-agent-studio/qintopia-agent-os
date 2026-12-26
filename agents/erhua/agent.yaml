@@ -26,6 +26,7 @@ validation:
     - pnpm policy:check
 dependencies:
   - skills/person-foundation
+  - workflows/daily-news
   - workflows/fireplace-alarm
   - skills/qintopia-tuya-sensors
   - skills/qiwe

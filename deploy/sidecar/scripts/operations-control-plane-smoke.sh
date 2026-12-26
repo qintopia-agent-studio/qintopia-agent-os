@@ -78,7 +78,7 @@ run_expect_failure() {
 
 capabilities="$(run_json capabilities operations-capability-list)"
 assert_json "$capabilities" "data['success'] is True"
-assert_json "$capabilities" "data['capability_count'] == 15"
+assert_json "$capabilities" "data['capability_count'] == 16"
 assert_json "$capabilities" "any(item['capability_key'] == 'resident_welcome.coordinate' and item['allowed_callers'] == [] and item['enabled'] is False for item in data['capabilities'])"
 assert_json "$capabilities" "any(item['capability_key'] == 'huabaosi.create_visual_asset' for item in data['capabilities'])"
 assert_json "$capabilities" "any(item['capability_key'] == 'huabaosi.generate_image_asset' and item['risk_level'] == 'high' for item in data['capabilities'])"
@@ -88,6 +88,7 @@ assert_json "$capabilities" "any(item['capability_key'] == 'xiaoman.notify_conve
 assert_json "$capabilities" "any(item['capability_key'] == 'erhua.send_group_message' and item['risk_level'] == 'high' for item in data['capabilities'])"
 assert_json "$capabilities" "any(item['capability_key'] == 'erhua.manage_space_configuration' and item['enabled'] is False and item['review_policy'] == 'space_admin_confirmation' for item in data['capabilities'])"
 assert_json "$capabilities" "any(item['capability_key'] == 'erhua.execute_space_business' and item['enabled'] is False and item['allowed_callers'] == ['erhua', 'system'] and item['allowed_work_item_types'] == ['space_automation_run', 'space_event_shadow_observation'] for item in data['capabilities'])"
+assert_json "$capabilities" "any(item['capability_key'] == 'erhua.daily_news' and item['enabled'] is False and item['allowed_callers'] == ['system'] and item['allowed_work_item_types'] == ['space_automation_run'] for item in data['capabilities'])"
 assert_json "$capabilities" "any(item['capability_key'] == 'erhua.qiwe_text_template' and item['enabled'] is False and item['allowed_callers'] == ['system'] and item['allowed_work_item_types'] == ['space_automation_run'] for item in data['capabilities'])"
 assert_json "$capabilities" "any(item['capability_key'] == 'erhua.space_agent_turn' and item['enabled'] is False and item['allowed_callers'] == ['system'] and item['allowed_work_item_types'] == ['space_agent_turn'] for item in data['capabilities'])"
 assert_json "$capabilities" "any(item['capability_key'] == 'erhua.space_subject_identity_lookup' and item['enabled'] is False and item['risk_level'] == 'low' and item['allowed_callers'] == ['erhua'] and item['allowed_work_item_types'] == ['space_agent_turn'] for item in data['capabilities'])"

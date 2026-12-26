@@ -1,6 +1,12 @@
 registry_version: 1
 domain: workflows
 entries:
+  - id: workflows/daily-news
+    path: workflows/daily-news
+    manifest: workflows/daily-news/workflow.yaml
+    status: draft
+    notes:
+      Shared daily news, scheduled only by Space automation and disabled by default.
   - id: workflows/comfort-reminder
     path: workflows/comfort-reminder
     manifest: workflows/comfort-reminder/workflow.yaml
