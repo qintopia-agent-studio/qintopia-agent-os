@@ -16,11 +16,23 @@ require_security_review = true
 require_ticket_analysis_review = true
 require_estimate_effort_to_review = true
 persistent_comment = true
-num_max_findings = 5
+num_max_findings = 15
+enable_review_coverage_footer = true
+enable_large_pr_chunking = true
+max_number_of_calls = 3
+persistent_finding_state = true
+show_previous_findings_summary = false
 extra_instructions = """
 你是 Qintopia Agent OS capability/plugin monorepo 的辅助审查者。所有 review、
 summary、comment、建议都必须使用简体中文，除非引用代码、路径、命令、配置项或错误
 原文。
+
+每轮先通读所有可见差异和相关契约，再从使用者入口沿调用链检查正常、失败、中断和恢复路径。
+对每个成立的反例，横向核对相同判断的其他入口和输入组合，将同一根因、所有受影响位置及验证方法合并报告。
+首轮集中报告所有已发现问题。复审优先核对修复和关联调用方，再查跨模块回归。对旧问题也保留发现。
+按实际影响区分正确性缺陷、权限或数据风险、测试缺口和可选建议。说明违反的现有要求或实际后果。
+按实际契约判断权限、撤权、回执、并发与时间边界。检查测试是否可能因其他前置条件失败而误通过。
+每项说明触发条件、影响和最小复现。避免把推测、纯风格偏好或历史摘要当成未解决缺陷。
 
 重点检查：
 - PR 是否遵守已记录的分支、文档先行、包位置、语言/工具链、生产边界规则；
