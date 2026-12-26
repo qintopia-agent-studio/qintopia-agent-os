@@ -382,6 +382,29 @@ try {
     "\n1 chunk(s) failed" + state,
   ])
     assert.match(head(b, prefix + c + bad).report.action, /Inspect all/);
+  const excluded = state.replace(
+    "[]",
+    JSON.stringify(["fix.rs", "notes.md", "a`b.rs", "notes.md"])
+  );
+  const onlyState = head(b, prefix + c + excluded).report;
+  assert.equal(onlyState.listed, 3);
+  assert.deepEqual(onlyState.gaps[0].paths, ["fix.rs", "notes.md", "a`b.rs"]);
+  assert.match(onlyState.action, /Inspect all/);
+  const clipped = head(
+    b,
+    prefix +
+      c +
+      "\n**Review coverage:** omitted:\n- `fix.rs`\n- ``a`b.rs``\n... and 1 more\n" +
+      "**Review coverage:** clipped:\n- `runtime/postgres/x.sql`\n" +
+      excluded
+  ).report;
+  assert.equal(clipped.listed, 4);
+  assert.deepEqual(
+    clipped.gaps.map((g) => g.paths),
+    [["`fix.rs`", "``a`b.rs``"], ["`runtime/postgres/x.sql`"], ["notes.md"]]
+  );
+  assert.match(clipped.action, /Inspect all/);
+  assert.equal(head(b, prefix + c + excluded.replace(c, b)).report.listed, 0);
   const incomplete = head(
     b,
     prefix +

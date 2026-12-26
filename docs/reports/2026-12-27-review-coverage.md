@@ -31,6 +31,9 @@ Actions 已在 `fe24e4ba` 上成功执行。
 复审补充了两类用例。仅有提交链接、缺失或损坏完整性记录时逐项复核全部文件。按
 [命令表][commands]让普通提问等已有独立命令单独运行。`/review`、`/improve`、对应别名及未知指令保留串行保护。
 
+实际 `00c007e0` 报告输入 12,477
+tokens，评审日志确认完整差异。复现仅有页脚的三个遗漏被统计为零，补充正文、页脚、截断和旧版组合测试。核对当前版本的两份清单并去重，不能用历史记录替代本轮。
+
 [commands]:
   https://github.com/the-pr-agent/pr-agent/blob/main/pr_agent/agent/command_registry.py
 [queue]:

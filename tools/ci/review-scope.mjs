@@ -63,20 +63,39 @@ export function coverage(guide, head) {
     header.includes("<!-- pr-agent:review:full -->") &&
     (link ?? last?.head_sha) === head &&
     (state === undefined || last?.head_sha === head);
-  const gaps = visible
-    .split("**Review coverage:**")
-    .slice(1)
-    .map((section) => {
-      const [reason, ...lines] = section.trim().split("\n");
-      const paths = [];
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        if (!line.trim().startsWith("- ")) break;
-        paths.push(line.trim().slice(2));
-      }
-      return { reason, paths };
-    });
-  const listed = new Set(gaps.flatMap((gap) => gap.paths));
+  // The rendered list may be truncated. The current run's footer can name
+  // additional files. Keep the first reason and count each path only once.
+  const gaps = [];
+  const listed = new Set();
+  const add = (reason, entries) => {
+    const paths = [];
+    for (const entry of entries) {
+      const name = entry.name;
+      if (typeof name !== "string" || !name || listed.has(name)) continue;
+      listed.add(name);
+      paths.push(entry.display ?? name);
+    }
+    if (paths.length || !entries.length) gaps.push({ reason, paths });
+  };
+  for (const section of visible.split("**Review coverage:**").slice(1)) {
+    const [reason, ...lines] = section.trim().split("\n");
+    const entries = [];
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      if (!line.trim().startsWith("- ")) break;
+      const display = line.trim().slice(2);
+      const span = /^(`+)([^`].*?)\1$/.exec(display);
+      let name = span?.[2] ?? display;
+      if (span && name.startsWith(" ") && name.endsWith(" ")) name = name.slice(1, -1);
+      entries.push({ name, display });
+    }
+    add(reason, entries);
+  }
+  if (identified && Array.isArray(last?.excluded_files) && last.excluded_files.length)
+    add(
+      "Excluded files from the current review state",
+      last.excluded_files.map((name) => ({ name }))
+    );
   return {
     identified,
     listed: listed.size,
