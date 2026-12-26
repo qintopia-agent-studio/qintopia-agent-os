@@ -9,7 +9,7 @@ import os
 import re
 import time
 from collections import OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -461,13 +461,19 @@ class ChartReplies:
         async with http.get(url, allow_redirects=False) as resp:
             if await response_bytes(resp, len(data)) != data:
                 raise ValueError("temporary_bytes_changed")
-        if authorize_media is not None:
-            # The host may query Feishu and the roster. Do not block unrelated
-            # callbacks while it does so, or queue a grant behind another upload.
-            await authorize_media("cdn")
-            if self.registration.locked():
-                raise ValueError("media_registration_busy")
-        async with self.registration:
+        async with AsyncExitStack() as stack:
+            if authorize_media is None:
+                await stack.enter_async_context(self.registration)
+            else:
+                # Check Feishu and the roster outside the shared lock. A lock
+                # can look free while its first waiter is waking up. Only
+                # acquiring without yielding may use this CDN grant.
+                await authorize_media("cdn")
+                try:
+                    async with asyncio.timeout(0):
+                        await stack.enter_async_context(self.registration)
+                except TimeoutError as exc:
+                    raise ValueError("media_registration_busy") from exc
             if check_route is not None:
                 check_route()
             receipt = await post(

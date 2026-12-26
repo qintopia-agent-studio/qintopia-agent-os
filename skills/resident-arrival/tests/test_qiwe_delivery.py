@@ -162,6 +162,42 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.deliver(self.image, verify), "simulated-message")
         self.assertEqual((self.after_upload.call_count, len(self.calls)), (1, 1))
 
+    async def test_released_registration_with_an_earlier_waiter_cannot_queue_cdn_grant(self):
+        charts = self.adapter._chart_replies
+        lock = charts.registration
+        waiting, withdrawn = asyncio.Event(), asyncio.Event()
+        self.after_upload = Mock()
+        upload = charts.upload_for_delivery
+
+        async def earlier_upload():
+            waiting.set()
+            async with lock:
+                withdrawn.set()
+
+        async def handoff(*args, authorize_media, **kwargs):
+            async def grant(step):
+                await authorize_media(step)
+                if step == "cdn":
+                    # The first waiter was woken but has not yet resumed.
+                    lock.release()
+            return await upload(*args, authorize_media=grant, **kwargs)
+
+        def validate():
+            if withdrawn.is_set():
+                raise PermissionError("consent_revoked")
+
+        await lock.acquire()
+        other = asyncio.create_task(earlier_upload())
+        await waiting.wait()
+        with patch.object(charts, "upload_for_delivery", handoff), self.assertRaises(service.BeforeCommit):
+            await self.deliver(self.image, validate)
+        await asyncio.wait_for(other, 2)
+        self.assertTrue(withdrawn.is_set())
+        self.assertEqual((len(self.uploads), self.after_upload.call_count, self.calls), (1, 0, []))
+        self.assertFalse(charts.awaiting_callback())
+        # A fresh authorization can still upload and receive its own callback.
+        self.assertEqual(await self.deliver(self.image), "simulated-message")
+
     async def test_revocation_during_upload_and_precommit_abort_never_send(self):
         with self.assertRaises(service.BeforeCommit):
             await self.deliver(self.image, lambda: (_ for _ in ()).throw(PermissionError()))
