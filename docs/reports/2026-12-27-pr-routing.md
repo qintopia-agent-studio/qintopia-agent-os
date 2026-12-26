@@ -45,6 +45,13 @@
 
 用不同写法复核后续条目、说明段落和页脚去重。完整 Git 路径清单不受报告提示影响。
 
+[第五轮][diagnostic]在临时副本删除 `changes`
+或步骤列表，复现缺项被误报为 YAML 解析错误。按空列表检查不完整的配置，保留具体的顺序和发布检查诊断。
+
+[发布 PR 的正文识别][identity]沿用原有三项条件。复用同一份不符合普通模板的发布正文，分别核对两种合法作者、普通作者和普通分支，并验证缺少生成标记仍按普通模板检查。
+
+原始配置通过。10 份缺项、类型、步骤顺序、执行条件、错误处理或命令异常的临时配置均被拒绝，并给出具体的校验提示。9 种正文与身份组合结果符合预期。
+
 ## 隔离验证
 
 - 对照 `9612379d`、`9c73c038` 和 `4a14da8e`
@@ -63,6 +70,10 @@
 本地 `check:pr:auto`
 首次复验在本文的链接行触发 MD013。使用引用链接后重跑，保留原有行长校验。
 
+[diagnostic]:
+  https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/821#discussion_r5062977241
+[identity]:
+  https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/821#discussion_r5062977247
 [rule]:
   https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/821#discussion_r5062960326
 [cleanup]:

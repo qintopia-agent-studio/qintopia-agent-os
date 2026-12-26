@@ -410,6 +410,19 @@ for (const [tier, packages, commands] of [
   if (tier !== "full")
     assert.ok(!ran.includes("check:runtime") && !ran.includes("check:light"));
 }
+const repo = "org/project";
+const generated = {
+  state: "open",
+  base: { ref: "master", sha },
+  head: {
+    repo: { full_name: repo },
+    sha: "b".repeat(40),
+    ref: "release-please--branches--master--components--qintopia-agent-os",
+  },
+  body: "This PR was generated with [Release Please]",
+  user: { login: "github-actions[bot]" },
+};
+
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "change-selection-"));
 try {
   const git = (...args) =>
@@ -424,14 +437,28 @@ try {
     .replace("```text\n\n", "```text\npnpm check\n")
     .replace("Notes:", "Notes: local only");
   const eventFile = path.join(scratch, "event.json");
-  for (const [body, code] of [
+  const {
+    body: marker,
+    head: { ref: release },
+    user: { login: bot },
+  } = generated;
+  for (const [body, code, login = "contributor", ref = "feat/example"] of [
     ["", 1],
     [template, 1],
     [completed, 0],
+    [marker, 0, bot, release],
+    [marker, 0, "app/github-actions", release],
+    [marker, 1, bot],
+    [marker, 1, "contributor", release],
+    [marker, 1],
+    [template, 1, bot, release],
   ]) {
     fs.writeFileSync(
       eventFile,
-      JSON.stringify({ action: "edited", pull_request: { body } })
+      JSON.stringify({
+        action: "edited",
+        pull_request: { body, user: { login }, head: { ref } },
+      })
     );
     const run = spawnSync("bash", ["-ec", bodyStep.run], {
       env: {
@@ -441,7 +468,10 @@ try {
       },
       encoding: "utf8",
     });
-    assert.equal(run.status, code, run.stderr);
+    assert.equal(run.status, code, `${login} ${ref}: ${run.stderr}`);
+    if (code === 1) assert.match(run.stderr, /PR body check failed/);
+    else if (body === marker) assert.match(run.stdout, /skipped for Release Please/);
+    else assert.match(run.stdout, /PR body check passed/);
   }
   fs.unlinkSync(eventFile);
   const commit = () => {
@@ -793,18 +823,6 @@ try {
 }
 
 import { dispatchChecks } from "./dispatch-release-checks.mjs";
-const repo = "org/project";
-const generated = {
-  state: "open",
-  base: { ref: "master", sha },
-  head: {
-    repo: { full_name: repo },
-    sha: "b".repeat(40),
-    ref: "release-please--branches--master--components--qintopia-agent-os",
-  },
-  body: "This PR was generated with [Release Please]",
-  user: { login: "github-actions[bot]" },
-};
 function simulate({
   pr = generated,
   file = ".release-please-manifest.json",

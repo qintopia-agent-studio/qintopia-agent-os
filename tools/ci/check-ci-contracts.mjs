@@ -646,15 +646,18 @@ if (ciWorkflow) {
         errors.push(`.github/workflows/ci.yml: jobs.changes must output ${outputName}`);
       }
     }
-    const detectChangesStep = parsedWorkflow?.jobs?.changes?.steps?.find(
+    const steps = parsedWorkflow?.jobs?.changes?.steps;
+    const changesSteps = Array.isArray(steps) ? steps : [];
+    const detectChangesStep = changesSteps.find(
       (step) => step?.name === "Detect changed files"
     );
-    const changesSteps = parsedWorkflow.jobs.changes.steps;
-    const bodyStep = changesSteps.find((step) => step.name === "Validate PR body");
+    const bodyStep = changesSteps.find((step) => step?.name === "Validate PR body");
     if (
-      bodyStep?.run !== packageJson.scripts["pr:check-body"] ||
-      bodyStep?.if !== "${{ github.event_name == 'pull_request' }}" ||
-      bodyStep?.["continue-on-error"] ||
+      !bodyStep ||
+      !detectChangesStep ||
+      bodyStep.run !== packageJson.scripts["pr:check-body"] ||
+      bodyStep.if !== "${{ github.event_name == 'pull_request' }}" ||
+      bodyStep["continue-on-error"] ||
       changesSteps.indexOf(bodyStep) >= changesSteps.indexOf(detectChangesStep)
     ) {
       errors.push(
