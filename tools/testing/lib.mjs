@@ -329,6 +329,7 @@ export function runProcess(
     timeoutMs = 120_000,
     display = true,
     outputLimit = MAX_OUTPUT,
+    cleanup = false,
   } = {}
 ) {
   if (
@@ -360,7 +361,9 @@ export function runProcess(
       detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
     });
-    activeStops.add(stop);
+    // Let bounded teardown finish on SIGINT/SIGTERM. Its own timeout and
+    // output limit still apply, and the overall exit code remains 130.
+    if (!cleanup) activeStops.add(stop);
     const append = (name, chunk) => {
       const text = chunk.toString();
       if (name === "stdout") stdout += text;
@@ -645,6 +648,7 @@ export async function resetDatabase(database) {
 export async function stopDatabase(database) {
   if (!database) return { skipped: true };
   const inspect = await runProcess(["docker", "volume", "inspect", database.volume], {
+    cleanup: true,
     env: database.composeEnv,
     timeoutMs: 15_000,
     display: false,
@@ -674,13 +678,14 @@ export async function stopDatabase(database) {
     [...database.base, "down", "--volumes", "--remove-orphans"],
     {
       env: database.composeEnv,
+      cleanup: true,
       timeoutMs: 60_000,
       display: false,
     }
   );
   const volumes = await runProcess(
     ["docker", "volume", "ls", "--quiet", "--filter", "name=" + database.volume],
-    { env: database.composeEnv, timeoutMs: 15000, display: false }
+    { env: database.composeEnv, timeoutMs: 15000, display: false, cleanup: true }
   );
   const removed =
     volumes.code === 0 &&

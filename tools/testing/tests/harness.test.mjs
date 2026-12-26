@@ -260,6 +260,25 @@ test("compile each repeated exact target once and execute individual filters", a
     assert.equal(fallback.failures.size, 0);
     assert.deepEqual(batches(selected, fallback.binaries).flat(), selected);
   }
+  const short = structuredClone(selected);
+  short[0].scenario.timeout_seconds = 1;
+  const firstId = short[0].scenario.id;
+  const overflow = await buildTests(short, async (argv, options) => {
+    assert.equal(options.timeoutMs, 1000);
+    return { code: null, outputTooLarge: true, durationMs: 480 };
+  });
+  assert.equal(overflow.binaries.size, 0);
+  assert.equal(overflow.failures.size, 0);
+  assert.deepEqual([...overflow.spent], [[firstId, 480]]);
+  for (const result of [
+    { code: null, timedOut: true, durationMs: 999 },
+    { code: 0, stdout: artifact, durationMs: 1000 },
+  ]) {
+    const budget = await buildTests(short, async () => result);
+    assert.equal(budget.binaries.size, 0);
+    assert.equal(budget.failures.size, 1);
+    assert.equal(budget.failures.get(firstId).timedOut, true);
+  }
   const other = structuredClone(selected.slice(0, 2));
   for (const { scenario } of other) {
     scenario.target.features = [];
@@ -349,7 +368,11 @@ test("interrupt stops both active process groups without waiting for their timeo
       [process.execPath, "-e", "setInterval(() => {}, 60000)"],
       { display: false, timeoutMs: 4000 }
     ));
+    const cleanup = runProcess([process.execPath, "-e", "process.stdout.write('complete')"],
+      {display:false,cleanup:true,timeoutMs:4000});
     process.emit("SIGTERM");
+    const proof = await cleanup;
+    if (proof.code !== 0 || proof.stdout !== "complete" || !proof.interrupted) process.exit(4);
     const results = await Promise.all(pending);
     if (await reset !== 130) process.exit(3);
     if (!results.every(r => r.interrupted && !r.timedOut && !r.launchError && r.code !== 0)) process.exit(2);

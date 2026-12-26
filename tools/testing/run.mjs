@@ -113,7 +113,7 @@ async function business(selected) {
         { timeoutMs: 900000 }
       );
     }
-    const { binaries, failures } = await buildTests(
+    const { binaries, failures, spent } = await buildTests(
       hasCargoConfig(repoRoot, pythonEnvironment()) ? [] : selected
     );
     const plan = batches(selected, binaries);
@@ -162,13 +162,15 @@ async function business(selected) {
         scenario.id.replaceAll("/", "-") + ".xml"
       );
       const command = commandForScenario(feature, scenario, worker, junitFile);
+      const buildMs = spent.get(scenario.id) ?? 0;
       const result =
         compileFailure ??
         (await runProcess(command.argv, {
           env: command.env,
           cwd: command.cwd,
-          timeoutMs: scenario.timeout_seconds * 1000,
+          timeoutMs: scenario.timeout_seconds * 1000 - buildMs,
         }));
+      if (!compileFailure) result.durationMs += buildMs;
       const counts = (!compileFailure
         ? runCount(result, scenario.target.count_strategy, junitFile)
         : null) ?? {

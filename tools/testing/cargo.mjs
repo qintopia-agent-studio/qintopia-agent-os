@@ -86,10 +86,13 @@ export async function buildTests(selected, run = runProcess) {
   }
   const binaries = new Map();
   const failures = new Map();
+  const spent = new Map();
   for (const group of groups.values()) {
     if (group.length < 2) continue;
     if (wasInterrupted()) throw new HarnessError("Interrupted", 130);
-    const { manifest, features = [] } = group[0].target;
+    const first = group[0];
+    const { manifest, features = [] } = first.target;
+    const timeoutMs = first.timeout_seconds * 1000;
     console.log("Preparing", group.length, "exact tests:", manifest, features);
     const result = await run(
       [
@@ -103,12 +106,26 @@ export async function buildTests(selected, run = runProcess) {
         "--no-run",
         "--message-format=json-render-diagnostics",
       ],
-      { env: pythonEnvironment(), timeoutMs: 900000, display: false }
+      { env: pythonEnvironment(), timeoutMs, display: false }
     );
     if (result.stderr) process.stdout.write(sanitizeText(result.stderr));
     if (result.interrupted || wasInterrupted())
       throw new HarnessError("Interrupted", 130);
-    if (result.code !== 0 || result.timedOut || result.outputTooLarge) {
+    // The first cargo test previously paid for compilation. Charge it once,
+    // even on fallback. Never pass a zero (= unlimited) timeout to runProcess.
+    const elapsed = Math.max(0, result.durationMs ?? 0);
+    if (result.timedOut || elapsed >= timeoutMs) {
+      failures.set(first.id, {
+        ...result,
+        stdout: "",
+        timedOut: true,
+        launchError: "Cargo test compilation timed out",
+      });
+      continue;
+    }
+    if (result.outputTooLarge || result.code === 0) spent.set(first.id, elapsed);
+    if (result.outputTooLarge) continue;
+    if (result.code !== 0) {
       // Attach bounded diagnostics to each affected scenario, not a copy of
       // the entire compiler stream. Other features can still run.
       const failure = {
@@ -125,7 +142,7 @@ export async function buildTests(selected, run = runProcess) {
     const binary = soleBinary(result.stdout, manifest);
     if (binary) for (const scenario of group) binaries.set(scenario.id, binary);
   }
-  return { binaries, failures };
+  return { binaries, failures, spent };
 }
 
 export function batches(selected, binaries) {
