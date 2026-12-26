@@ -3,7 +3,11 @@ import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 const git = (...args) =>
-  execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  execFileSync("git", args, {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    maxBuffer: 32 * 1024 * 1024,
+  });
 const commit = (ref) =>
   git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").trim();
 const names = (base, head) =>
@@ -82,7 +86,8 @@ export function coverage(guide, head) {
     }
     if (paths.length || !entries.length) gaps.push({ reason, paths });
   };
-  for (const section of visible
+  const current = identified ? visible : "";
+  for (const section of current
     .split(/^[ \t]*(?:⚠️?\s*)?\*\*Review coverage:\*\*/m)
     .slice(1)) {
     const [reason, ...lines] = section.trim().split("\n");

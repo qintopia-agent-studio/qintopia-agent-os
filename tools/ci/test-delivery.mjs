@@ -451,6 +451,54 @@ try {
   );
   assert.equal(incomplete.report.listed, 1);
   assert.match(incomplete.report.action, /Inspect all/);
+  // Exercise a real git diff larger than execFileSync's default pipe buffer.
+  // Populate the scratch index only; no long working-tree paths are needed.
+  const blob = git("rev-parse", c + ":fix.rs");
+  const long = "x".repeat(215);
+  const files = Array.from(
+    { length: 2500 },
+    (_, i) => long + "/" + long + "/" + String(i).padStart(4, "0") + ".rs"
+  );
+  assert.ok(Buffer.byteLength(files.join("\0")) > 1024 * 1024);
+  execFileSync("git", ["update-index", "-z", "--index-info"], {
+    cwd: scratch,
+    input: files.map((name) => "100644 " + blob + "\t" + name + "\0").join(""),
+  });
+  const large = git(
+    "-c",
+    "user.name=CI",
+    "-c",
+    "user.email=ci@example.invalid",
+    "-c",
+    "commit.gpgsign=false",
+    "commit-tree",
+    git("write-tree"),
+    "-p",
+    c,
+    "-m",
+    "long paths"
+  );
+  const list = JSON.parse(
+    execFileSync(
+      process.execPath,
+      [path.resolve("tools/ci/review-scope.mjs"), c, large],
+      { cwd: scratch, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 }
+    )
+  );
+  assert.deepEqual(list.all, files);
+
+  for (const stale of [
+    prefix + b + "\n**Review coverage:** missed\n- old.rs\n",
+    prefix + b + "\n**Review coverage:** missed\n- old.rs\n" + excluded,
+    prefix + c + "\n**Review coverage:** missed\n- old.rs\n" + excluded.replace(c, b),
+    "<!-- pr-agent:review:full -->\n**Review coverage:** missed\n- unbound.rs\n",
+  ]) {
+    const { report } = head(a + ".." + b, stale);
+    assert.equal(report.headMatches, false);
+    assert.equal(report.listed, 0);
+    assert.deepEqual(report.gaps, []);
+    assert.match(report.action, /Inspect all/);
+  }
   const agent = read("pr-agent");
   const writers = agent.jobs["pr-agent"].concurrency;
   assert.equal(writers.queue, "max");
