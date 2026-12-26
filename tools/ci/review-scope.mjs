@@ -19,14 +19,17 @@ export function scope(baseRef, headRef, previousRef) {
   const all = names(fork, head);
   if (!all.length) throw Error("Empty PR diff");
   let priority = all;
-  if (previousRef) {
+  const previous = /^([a-f0-9]{40})\.\.([a-f0-9]{40})$/.exec(previousRef ?? "");
+  if (previous?.[1] === base && previous[2] !== head) {
     try {
-      const previous = commit(previousRef);
+      const old = commit(previous[2]);
       if (
-        git("merge-base", previous, head).trim() === previous &&
-        git("merge-base", base, previous).trim() === fork
-      )
-        priority = names(previous, head);
+        git("merge-base", old, head).trim() === old &&
+        git("merge-base", base, old).trim() === fork
+      ) {
+        const changes = names(old, head);
+        if (changes.length) priority = changes;
+      }
     } catch {
       console.warn("Previous revision unavailable; reviewing the full diff.");
     }
@@ -34,6 +37,7 @@ export function scope(baseRef, headRef, previousRef) {
   return {
     base,
     head,
+    revision: base + ".." + head,
     all,
     priority,
     preview:
@@ -44,11 +48,12 @@ export function scope(baseRef, headRef, previousRef) {
   };
 }
 
-// Use the last run for revision identity, never past findings for coverage.
+// PR-Agent v1 binds a head only, not the base. Extract hints to investigate,
+// never a list of files to trust or exclude.
 export function coverage(guide, head) {
   const [visible, state, ...other] = guide
     .replaceAll("\r\n", "\n")
-    .split("<!-- pr-agent-review-state:");
+    .split(/^<!-- pr-agent-review-state:/m);
   let last;
   if (!other.length && state?.startsWith("v1\n") && state.trimEnd().endsWith("\n-->")) {
     try {
@@ -77,13 +82,15 @@ export function coverage(guide, head) {
     }
     if (paths.length || !entries.length) gaps.push({ reason, paths });
   };
-  for (const section of visible.split("**Review coverage:**").slice(1)) {
+  for (const section of visible
+    .split(/^[ \t]*(?:⚠️?\s*)?\*\*Review coverage:\*\*/m)
+    .slice(1)) {
     const [reason, ...lines] = section.trim().split("\n");
     const entries = [];
     for (const line of lines) {
       if (!line.trim()) continue;
       if (!line.trim().startsWith("- ")) break;
-      const display = line.trim().slice(2);
+      const display = line.trim().slice(2).replace(/<hr>$/, "");
       const span = /^(`+)([^`].*?)\1$/.exec(display);
       let name = span?.[2] ?? display;
       if (span && name.startsWith(" ") && name.endsWith(" ")) name = name.slice(1, -1);
@@ -97,7 +104,8 @@ export function coverage(guide, head) {
       last.excluded_files.map((name) => ({ name }))
     );
   return {
-    identified,
+    headMatches: identified,
+    baseVerified: false,
     listed: listed.size,
     gaps,
     action:
@@ -109,7 +117,7 @@ export function coverage(guide, head) {
       gaps.length ||
       /chunk\(s\) failed|\.\.\. and \d+ more/.test(visible)
         ? "Inspect all files: unbound or incomplete report"
-        : "No listed gaps; verify the full checklist",
+        : "Inspect all files: no base recorded by PR-Agent",
   };
 }
 
@@ -118,7 +126,9 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   const guide = args.at(-1) === "--guide";
   if (guide) args.pop();
   if (args.length < 2 || args.length > 3)
-    throw Error("Usage: review-scope.mjs <base> <head> [previous] [--guide]");
+    throw Error(
+      "Usage: review-scope.mjs <base> <head> [previous-base..previous-head] [--guide]"
+    );
   const plan = scope(...args);
   console.log(
     JSON.stringify(

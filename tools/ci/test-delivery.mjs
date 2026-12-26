@@ -333,16 +333,28 @@ try {
     );
   const prefix = "<!-- pr-agent:review:full -->\n/commit/";
   const result = head(
-    b,
+    a + ".." + b,
     prefix + c + "\n**Review coverage:** files missing:\n- `fix.rs`\n"
   );
   assert.deepEqual(result.all, ["fix.rs", "notes.md", "runtime/postgres/x.sql"]);
   assert.deepEqual(result.priority, ["fix.rs"]);
   assert.deepEqual(result.report.gaps[0].paths, ["`fix.rs`"]);
-  assert.equal(result.report.identified, true);
+  assert.equal(result.report.headMatches, true);
   assert.match(result.report.action, /Inspect all/);
   assert.match(head(b, prefix + b).report.action, /Inspect all/);
   assert.match(head(b, prefix + c + "\n... and 12 more").report.action, /Inspect all/);
+  assert.equal(result.revision, a + ".." + c);
+  // The same head from a different target cannot establish coverage.
+  for (const old of [
+    b,
+    c,
+    b + ".." + c,
+    b + ".." + b,
+    a + ".." + c,
+    a + ".." + "0".repeat(40),
+  ]) {
+    assert.deepEqual(head(old, prefix + c).priority, result.all);
+  }
   const missing = head("0".repeat(40), prefix + c);
   assert.deepEqual(missing.priority, result.all);
   const spaced = head(
@@ -362,11 +374,33 @@ try {
     }) +
     "\n-->";
   assert.equal(
-    head(b, "<!-- pr-agent:review:full -->" + state).report.identified,
+    head(b, "<!-- pr-agent:review:full -->" + state).report.headMatches,
     true
   );
-  assert.equal(head(b, prefix + b + state).report.identified, false);
-  assert.match(head(b, prefix + c + state).report.action, /No listed gaps/);
+  assert.equal(head(b, prefix + b + state).report.headMatches, false);
+  const retargeted = head(b + ".." + c, prefix + c + state);
+  assert.equal(retargeted.report.headMatches, true);
+  assert.equal(retargeted.report.baseVerified, false);
+  assert.deepEqual(retargeted.priority, result.all);
+  assert.match(retargeted.report.action, /Inspect all files: no base recorded/);
+  for (const path of [
+    "a **Review coverage:** b.md",
+    "a <!-- pr-agent-review-state: b.md",
+    "a file.md",
+  ]) {
+    const report = head(
+      a + ".." + b,
+      prefix +
+        c +
+        "\n⚠️ **Review coverage:** omitted:\n- `" +
+        path +
+        "`<hr>\n" +
+        state.replace("[]", JSON.stringify([path]))
+    ).report;
+    assert.equal(report.headMatches, true);
+    assert.equal(report.listed, 1);
+    assert.deepEqual(report.gaps[0].paths, ["`" + path + "`"]);
+  }
   for (const bad of [
     "",
     state.slice(0, -4),
@@ -381,7 +415,10 @@ try {
     "\n... and 12 more" + state,
     "\n1 chunk(s) failed" + state,
   ])
-    assert.match(head(b, prefix + c + bad).report.action, /Inspect all/);
+    assert.match(
+      head(b, prefix + c + bad).report.action,
+      /Inspect all files: unbound or incomplete/
+    );
   const excluded = state.replace(
     "[]",
     JSON.stringify(["fix.rs", "notes.md", "a`b.rs", "notes.md"])

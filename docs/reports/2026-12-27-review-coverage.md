@@ -34,6 +34,8 @@ Actions 已在 `fe24e4ba` 上成功执行。
 实际 `00c007e0` 报告输入 12,477
 tokens，评审日志确认完整差异。复现仅有页脚的三个遗漏被统计为零，补充正文、页脚、截断和旧版组合测试。核对当前版本的两份清单并去重，不能用历史记录替代本轮。
 
+同一头提交换目标分支可能增加差异。优先阅读顺序仅在已核实的基线与历史匹配时生效。报告缺乏基线，只提取线索。测试包含文件名内的标记、改换目标分支、缺旧对象及未记录基线。
+
 [commands]:
   https://github.com/the-pr-agent/pr-agent/blob/main/pr_agent/agent/command_registry.py
 [queue]:
