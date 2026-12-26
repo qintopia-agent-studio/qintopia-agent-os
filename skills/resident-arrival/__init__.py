@@ -172,7 +172,12 @@ class ArrivalGateway:
             writer.write(json.dumps({"target": target, "member_hash": member_hash, "observed": observed}).encode() + b"\n")
             await writer.drain()
             return
-        if set(header) != {"target", "namespace", "chat", "part", "size", "attempt", "digest"}:
+        fields = {"target", "namespace", "chat", "part", "size", "attempt", "digest"}
+        if header.get("part") == "image":
+            fields.add("media_checks")
+            if header.get("media_checks") is not True:
+                raise PermissionError("media_checks_required")
+        if set(header) != fields:
             raise ValueError("invalid_arrival_header")
         attempt = header["attempt"]
         part, size = header["part"], header["size"]
@@ -184,11 +189,14 @@ class ArrivalGateway:
         if sha256(data).hexdigest() != header["digest"] or (part == "image" and not data.startswith(b"\x89PNG\r\n\x1a\n")):
             raise ValueError("arrival_content_mismatch")
 
-        async def authorize():
+        async def authorize(step="commit"):
             check_route()
-            writer.write(json.dumps({"ready": attempt, "digest": header["digest"]}).encode() + b"\n")
+            request = {"ready": attempt, "digest": header["digest"]}
+            if step != "commit":
+                request["media"] = step
+            writer.write(json.dumps(request).encode() + b"\n")
             await writer.drain()
-            if access.unique_json(await reader.readline()) != {"commit": attempt}:
+            if access.unique_json(await reader.readline()) != {step: attempt}:
                 raise PermissionError("arrival_not_committed")
             check_route()
 

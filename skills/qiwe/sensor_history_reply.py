@@ -434,12 +434,14 @@ class ChartReplies:
                 ):
                     waiting.set_result(fields)
 
-    async def upload_for_delivery(self, http, q, data, filename, hosts, media_type, *, check_route=None):
+    async def upload_for_delivery(
+        self, http, q, data, filename, hosts, media_type, *, check_route=None, authorize_media=None
+    ):
         """Share transport and callback correlation only. Each caller checks its own grant."""
         from aiohttp import FormData
 
-        if check_route is not None:
-            check_route()
+        if authorize_media is not None:
+            await authorize_media("stage")
         md5 = hashlib.md5(data).hexdigest()
         upload = FormData()
         upload.add_field("method", "/cloud/cloudUpload")
@@ -459,8 +461,13 @@ class ChartReplies:
         async with http.get(url, allow_redirects=False) as resp:
             if await response_bytes(resp, len(data)) != data:
                 raise ValueError("temporary_bytes_changed")
+        if authorize_media is not None:
+            # The host may query Feishu and the roster. Do not block unrelated
+            # callbacks while it does so, or queue a grant behind another upload.
+            await authorize_media("cdn")
+            if self.registration.locked():
+                raise ValueError("media_registration_busy")
         async with self.registration:
-            # The route may be revoked during readback or while waiting for the lock.
             if check_route is not None:
                 check_route()
             receipt = await post(

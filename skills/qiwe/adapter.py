@@ -2624,7 +2624,7 @@ class QiWeAdapter(BasePlatformAdapter):
                 # distinguishes the two uploads of the same resident card.
                 filename = attempt + ".png"
                 fields = await self._chart_replies.upload_for_delivery(
-                    http, q, data, filename, hosts, "image/png", check_route=check_route
+                    http, q, data, filename, hosts, "image/png", check_route=check_route, authorize_media=authorize
                 )
                 body = self._build_rich_message_body(
                     "image", chat,

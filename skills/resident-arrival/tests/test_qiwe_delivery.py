@@ -84,7 +84,8 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
 
     async def test_revoke_route_while_receiving_image_prevents_upload(self):
         header = {"target": self.target, "namespace": "simulated-qiwe", "chat": "building-1",
-                  "part": "image", "size": len(PNG), "attempt": str(uuid4()), "digest": service.sha(PNG)}
+                  "part": "image", "size": len(PNG), "attempt": str(uuid4()), "digest": service.sha(PNG),
+                  "media_checks": True}
         self.after_upload = Mock()
         checked = asyncio.Event()
         check = self.gateway.check
@@ -117,16 +118,61 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
                     writer.close()
                     await writer.wait_closed()
 
+    async def test_image_permission_cannot_skip_a_step_or_commit_a_message(self):
+        attempt = str(uuid4())
+        header = {"target": self.target, "namespace": "simulated-qiwe", "chat": "building-1",
+                  "part": "image", "size": len(PNG), "attempt": attempt, "digest": service.sha(PNG)}
+        for replies, expected in (([], (0, 0)), (["commit"], (0, 0)), (["stage", "stage"], (1, 0)),
+                                  (["stage", "cdn", "cdn"], (1, 1))):
+            with self.subTest(replies=replies):
+                self.uploads.clear()
+                self.after_upload = Mock()
+                reader, writer = await asyncio.open_unix_connection(self.path)
+                try:
+                    # A legacy request lacks the handshake marker altogether.
+                    request = dict(header, media_checks=True) if replies else header
+                    writer.write(json.dumps(request).encode() + b"\n" + PNG)
+                    await writer.drain()
+                    for step in replies:
+                        self.assertTrue(await asyncio.wait_for(reader.readline(), 2))
+                        writer.write(json.dumps({step: attempt}).encode() + b"\n")
+                        await writer.drain()
+                    self.assertEqual(await asyncio.wait_for(reader.read(1), 2), b"")
+                    self.assertEqual((len(self.uploads), self.after_upload.call_count), expected)
+                    self.assertFalse(self.calls)
+                    self.assertFalse(self.adapter._chart_replies.awaiting_callback())
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+    async def test_busy_callback_does_not_queue_permission_or_block_other_images(self):
+        registered = self.adapter._chart_replies.registration
+        staged = asyncio.Event()
+        self.after_stage = staged.set
+        self.after_upload = Mock()
+        async with registered:
+            with self.assertRaises(service.BeforeCommit):
+                await self.deliver(self.image)
+        self.assertTrue(staged.is_set())
+        self.assertEqual((len(self.uploads), self.after_upload.call_count, self.calls), (1, 0, []))
+
+        def verify():
+            self.assertFalse(registered.locked())
+
+        self.assertEqual(await self.deliver(self.image, verify), "simulated-message")
+        self.assertEqual((self.after_upload.call_count, len(self.calls)), (1, 1))
+
     async def test_revocation_during_upload_and_precommit_abort_never_send(self):
         with self.assertRaises(service.BeforeCommit):
             await self.deliver(self.image, lambda: (_ for _ in ()).throw(PermissionError()))
+        self.assertEqual((self.uploads, self.calls), ([], []))
         def revoke():
             self.config["enabled"] = False
             self.save()
         self.after_upload = revoke
         with self.assertRaises(service.BeforeCommit):
             await self.deliver(self.image)
-        self.assertEqual(len(self.uploads), 2)
+        self.assertEqual(len(self.uploads), 1)
         self.assertEqual(self.calls, [])
 
         # Revocation while the temporary file is being read back must stop CDN submission.
@@ -136,7 +182,7 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
         self.after_upload = Mock()
         with self.assertRaises(service.BeforeCommit):
             await self.deliver(self.image)
-        self.assertEqual((len(self.uploads), self.after_upload.call_count, len(self.calls)), (3, 0, 0))
+        self.assertEqual((len(self.uploads), self.after_upload.call_count, len(self.calls)), (2, 0, 0))
 
         # Also exercise a revocation after readback, as the CDN registration lock is released.
         self.config["enabled"] = True
@@ -150,7 +196,7 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(service.BeforeCommit):
             await self.deliver(self.image)
         self.assertFalse(lock.locked())
-        self.assertEqual((len(self.uploads), self.after_upload.call_count, len(self.calls)), (4, 0, 0))
+        self.assertEqual((len(self.uploads), self.after_upload.call_count, len(self.calls)), (3, 0, 0))
         self.assertFalse(self.adapter._chart_replies.awaiting_callback())
 
     async def test_reconnect_after_abrupt_exit_preserves_live_or_non_socket_paths(self):
@@ -187,9 +233,13 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
                                     ("image", "remove", "approval"), ("text", "withdraw", "approval"),
                                     ("text", "withdraw", "attachment"), ("image", "remove", "attachment"),
                                     ("text", "replace", "attachment"), ("image", "revoke", "row"),
-                                    ("text", "revoke", "row"), ("image", "limit", "upload")):
+                                    ("text", "revoke", "row"), ("image", "limit", "upload"),
+                                    ("image", "withdraw", "staged"), ("image", "revoke", "staged"),
+                                    ("image", "remove", "staged"), ("image", "withdraw", "before_stage")):
             with self.subTest(part=part, stage=stage, change=change):
                 self.calls.clear()
+                self.uploads.clear()
+                self.adapter.qiwe.max_reply_chars = 128
                 source = Source()
                 source.attachments = [service.sha(TOKEN.encode())]
                 prior = {} if part == "image" else {"image": "sent"}
@@ -254,14 +304,25 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
                 send = self.adapter.send_resident_arrival
                 present = self.adapter.arrival_member_present
 
-                if stage == "upload":
-                    def shrink_limit():
+                def staged():
+                    if stage == "staged":
+                        ready.set()
+                        change_source()
+
+                def submitted():
+                    ready.set()
+                    if stage == "upload":
                         self.adapter.qiwe.max_reply_chars = 2
                         changed.set()
-                    self.after_upload = shrink_limit
+
+                self.after_stage = staged
+                self.after_upload = Mock(side_effect=submitted)
 
                 async def sending(*args):
-                    ready.set()
+                    if part == "text" or stage == "before_stage":
+                        ready.set()
+                    if stage == "before_stage":
+                        change_source()
                     return await send(*args)
 
                 async def checking(*args):
@@ -281,7 +342,41 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([c["method"] for c in self.calls], [])
                 self.assertEqual(outcomes, ["not_sent"])
                 self.assertEqual(failure, "channel_not_committed")
-        self.assertEqual(len(self.uploads), 5)
+                self.assertEqual(len(self.uploads), int(part == "image" and stage != "before_stage"))
+                self.assertEqual(self.after_upload.call_count,
+                                 int(part == "image" and stage not in ("before_stage", "staged")))
+                self.assertFalse(self.adapter._chart_replies.awaiting_callback())
+
+    async def test_preview_withdrawal_after_staging_does_not_reach_cdn(self):
+        from test_arrival import CASE, Source, TOKEN, context
+
+        source = Source()
+        source.attachments = [service.sha(TOKEN.encode())]
+        state = dict(context({"text": "sent"}, card=True), phase="preview", target=self.target,
+                     conversation="building-1")
+        attempt = str(uuid4())
+        outcomes = []
+
+        def step(operation, **data):
+            if operation == "context":
+                return state
+            if operation == "begin":
+                self.assertEqual(data["part"], "image")
+                state["parts"]["image"] = "sending"
+                return {"status": "started", "attempt": attempt}
+            self.assertEqual(operation, "finish")
+            outcomes.append((data["part"], data["attempt"], data["outcome"]))
+
+        grant = Mock(return_value="erhua")
+        grant.operator_route.return_value = None
+        worker = service.ArrivalService(Mock(step=step), source, self.sender, self.root)
+        self.after_stage = lambda: setattr(source, "consent", False)
+        self.after_upload = Mock()
+        with self.assertRaisesRegex(service.ArrivalError, "channel_not_committed"):
+            await asyncio.wait_for(asyncio.to_thread(worker.process, CASE, grant), timeout=5)
+        self.assertFalse(source.consent)
+        self.assertEqual(outcomes, [("image", attempt, "not_sent")])
+        self.assertEqual((len(self.uploads), self.after_upload.call_count, self.calls, self.queries), (1, 0, [], []))
 
     async def test_pair_requires_lossless_text_before_first_claim(self):
         from test_arrival import CASE, Source, TOKEN, context

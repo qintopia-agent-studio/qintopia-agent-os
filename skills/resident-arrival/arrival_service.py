@@ -130,6 +130,9 @@ class QiWeSender:
                 raise ArrivalError("source_changed")
             header = {"target": target, "namespace": namespace, "chat": chat, "size": len(data),
                       "digest": content_hash, "part": part, "attempt": attempt}
+            # Older outlets reject this field before transmitting any media.
+            if part == "image":
+                header["media_checks"] = True
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 client.settimeout(125)
                 client.connect(self.path)
@@ -137,11 +140,17 @@ class QiWeSender:
                     raise PermissionError("gateway_identity_mismatch")
                 client.sendall(json.dumps(header).encode() + b"\n" + data)
                 with client.makefile("rb") as stream:
-                    if unique_json(stream.readline(1024)) != {"ready": attempt, "digest": content_hash}:
-                        raise ArrivalError("source_changed")
-                    validate()
-                    committing = True
-                    client.sendall(json.dumps({"commit": attempt}).encode() + b"\n")
+                    steps = ("stage", "cdn", "commit") if part == "image" else ("commit",)
+                    for step in steps:
+                        expected = {"ready": attempt, "digest": content_hash}
+                        if step != "commit":
+                            expected["media"] = step
+                        if unique_json(stream.readline(1024)) != expected:
+                            raise ArrivalError("source_changed")
+                        validate()
+                        # A media permission cannot commit a group message.
+                        committing = step == "commit"
+                        client.sendall(json.dumps({step: attempt}).encode() + b"\n")
                     reply = unique_json(stream.readline(1024))
                     if reply["attempt"] != attempt:
                         raise ValueError("mismatched_receipt")
