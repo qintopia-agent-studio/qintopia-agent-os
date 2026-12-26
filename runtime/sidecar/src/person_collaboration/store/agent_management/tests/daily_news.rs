@@ -25,6 +25,7 @@ struct News {
     space: Uuid,
     target: String,
     ai: Uuid,
+    start_minute: DateTime<Utc>,
     last_preview: Mutex<std::collections::HashMap<String, String>>,
 }
 
@@ -39,14 +40,6 @@ fn article(id: &str) -> Value {
 
 fn pick(id: &str) -> Value {
     json!({"items":[{"id":id,"sentences":[0]}]})
-}
-
-fn time_before(minutes: i64) -> DateTime<Utc> {
-    (Utc::now() - Duration::minutes(minutes))
-        .with_second(0)
-        .unwrap()
-        .with_nanosecond(0)
-        .unwrap()
 }
 
 fn create(group: &str, time: &str) -> Value {
@@ -78,6 +71,11 @@ impl News {
             space: groups[0].0,
             target: groups[0].1.clone(),
             ai: groups[1].0,
+            start_minute: Utc::now()
+                .with_second(0)
+                .unwrap()
+                .with_nanosecond(0)
+                .unwrap(),
             last_preview: Mutex::default(),
         })
     }
@@ -463,7 +461,7 @@ impl News {
                 .to_string(),
             "management_scope_denied"
         );
-        let due = time_before(4);
+        let due = self.time_before(4);
         let time = due.with_timezone(&Shanghai).format("%H:%M").to_string();
         self.presented(
             PEER,
@@ -511,8 +509,13 @@ impl News {
         Ok(())
     }
 
+    // Distinct offsets must stay distinct even when a case crosses a minute boundary.
+    fn time_before(&self, minutes: i64) -> DateTime<Utc> {
+        self.start_minute - Duration::minutes(minutes)
+    }
+
     async fn prepare_due(&self, minutes: i64) -> Result<(Value, Uuid)> {
-        let due = time_before(minutes);
+        let due = self.time_before(minutes);
         let p = self
             .save(create(
                 "在地群",
@@ -571,6 +574,21 @@ impl News {
             "news_already_reserved"
         );
         assert_eq!(self.count().await?, 1);
+        // The newer rejected work item is useful operationally, but cannot
+        // replace the original edition or turn an unknown receipt into a skip.
+        let latest = self
+            .s
+            .ask(
+                OWNER,
+                QUERY,
+                json!({"view":"news_result","group":"在地群","plan":revised["key"]}),
+            )
+            .await?;
+        assert_eq!(latest["execution"]["work_item"], json!(duplicate));
+        let dated = self.evidence("在地群", &revised, due).await?;
+        assert_eq!(dated["work_item"], json!(work));
+        assert!(dated["edition"].is_string() && dated["receipt_event"].is_string());
+        assert_eq!(dated, result["execution"]);
         let (_, no_feed) = self.prepare_due(4).await?;
         let status = crate::daily_news::fixtures(
             json!({"error_code":10012}),
@@ -688,7 +706,7 @@ impl News {
 
     async fn scenario(self: Arc<Self>) -> Result<()> {
         let s = &self.s;
-        let due = time_before(2);
+        let due = self.time_before(2);
         let plan = self
             .save(create(
                 "在地群",

@@ -336,7 +336,7 @@ impl News {
     }
 
     async fn delegated_due(&self, minutes: i64) -> Result<Uuid> {
-        let due = time_before(minutes);
+        let due = self.time_before(minutes);
         let time = due.with_timezone(&Shanghai).format("%H:%M").to_string();
         let change = create("在地群", &time);
         self.presented(PEER, change).await?;

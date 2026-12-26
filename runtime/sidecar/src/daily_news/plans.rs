@@ -259,7 +259,7 @@ pub(crate) async fn result(
          WHERE w.space_id=$1 AND a.definition_key=$2 AND w.work_item_type='space_automation_run'
            AND w.source_type='space_automation_schedule'
            AND ($3::date IS NULL OR ((w.payload#>>'{trigger,scheduled_for_utc}')::timestamptz AT TIME ZONE a.timezone)::date=$3)
-         ORDER BY w.created_at DESC LIMIT 1")
+         ORDER BY ($3::date IS NOT NULL AND e.id IS NOT NULL) DESC, w.created_at DESC LIMIT 1")
         .bind(space).bind(&plan.key).bind(date).fetch_optional(&mut **tx).await?;
     Ok(row.unwrap_or_else(
         || json!({"state":"no_execution_evidence","group_visibility":"unverified"}),

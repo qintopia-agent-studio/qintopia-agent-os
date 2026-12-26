@@ -236,7 +236,12 @@ impl News {
         Ok(())
     }
 
-    async fn evidence(&self, group: &str, plan: &Value, due: DateTime<Utc>) -> Result<Value> {
+    pub(super) async fn evidence(
+        &self,
+        group: &str,
+        plan: &Value,
+        due: DateTime<Utc>,
+    ) -> Result<Value> {
         let result = self
             .s
             .ask(
