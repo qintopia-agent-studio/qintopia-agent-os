@@ -74,15 +74,16 @@ Before starting dependent jobs, `changes` runs the same PR body validator as
 whenever an identical successful run cannot be proven.
 
 CI and the local review inventory enumerate both sides of renames, deletions and
-submodule changes. Documentation keeps formatting, policy, secrets, commit and PR
-checks. Markdown samples in test and fixture directories need their owning tests.
-Reviewed instructions in those directories keep documentation checks. Reviewed Python
-workflows retain native tests, workflow checks and QiWe tests. Test-only changes in
-multiple registered packages run the union of those suites. Mixed implementation changes
-keep the broader fallback. Unknown code and shared contracts get full validation. An
-ordinary suite failure preserves the failure status and lets independent suites run.
-Cancellation interrupts the waiting step and signals its active test harness for
-cleanup. Business and recovery jobs remain separately visible.
+submodule changes. Only regular files qualify for narrower checks. A symlink or gitlink
+on either side requires full validation. Documentation keeps formatting, policy,
+secrets, commit and PR checks. Markdown samples in test and fixture directories need
+their owning tests. Reviewed instructions in those directories keep documentation
+checks. Reviewed Python workflows retain native tests, workflow checks and QiWe tests.
+Test-only changes in multiple registered packages run the union of those suites. Mixed
+implementation changes keep the broader fallback. Unknown code and shared contracts get
+full validation. An ordinary suite failure preserves the failure status and lets
+independent suites run. Cancellation interrupts the waiting step and signals its active
+test harness for cleanup. Business and recovery jobs remain separately visible.
 
 Heavy checks are risk-tiered separately. Sidecar, Postgres, deploy sidecar script, or CI
 workflow changes run `rust-quality-baseline` with Rust 1.96 and the

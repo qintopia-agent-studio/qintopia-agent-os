@@ -1,4 +1,4 @@
-import { changedPaths } from "./changed-paths.mjs";
+import { changedFiles } from "./changed-paths.mjs";
 import { pathToFileURL } from "node:url";
 
 // Only packages with reviewed native tests may take the Python-only path.
@@ -73,8 +73,11 @@ export function plan(files, force = false) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const [base, head, mode] = process.argv.slice(2);
   const force = mode === "full";
-  const files = force ? [] : changedPaths(base, head);
-  const p = plan(files, force);
+  const files = force ? [] : changedFiles(base, head);
+  const p = plan(
+    files.map((file) => file.path),
+    force || files.some((file) => !file.regular)
+  );
   console.log("tier=" + p.tier);
   console.log("heavy=" + p.heavy);
   console.log("business=" + p.business);

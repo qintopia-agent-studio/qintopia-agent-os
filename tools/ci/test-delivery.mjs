@@ -551,6 +551,35 @@ try {
   assert.deepEqual(linkPlan.all, ["README.md", "extension"]);
   assert.deepEqual(linkPlan.priority, ["extension"]);
   assert.match(detect(linkBase, linkHead).stdout, /heavy=true/);
+
+  // Changing a gitlink or symlink under a test-like name must never narrow CI.
+  const blob = git("rev-parse", c + ":fix.rs");
+  const pair = (mode, oid) => {
+    git("read-tree", c);
+    git("update-index", "--add", "--cacheinfo", `100644,${blob},${morning}`);
+    git("update-index", "--add", "--cacheinfo", `${mode},${oid},${comfort}`);
+    return commitIndex(c);
+  };
+  const regular = pair("100755", blob);
+  const submodule = pair("160000", a);
+  const symlink = pair("120000", blob);
+  assert.ok(detect(c, regular).stdout.includes("business=" + testUnion));
+  for (const [base, tip] of [
+    [c, submodule],
+    [submodule, c],
+    [submodule, pair("160000", b)],
+    [c, symlink],
+    [symlink, c],
+    [regular, symlink],
+    [submodule, regular],
+  ]) {
+    const run = detect(base, tip);
+    assert.equal(run.status, 0, run.stderr);
+    assert.match(run.stdout, /^business=all$/m);
+    assert.match(run.stdout, /^tier=full$/m);
+    assert.match(run.stdout, /^heavy=true$/m);
+    assert.match(run.stdout, /^recovery=true$/m);
+  }
   git("read-tree", c);
 
   const head = (previous, guide) =>
@@ -719,7 +748,6 @@ try {
   assert.match(incomplete.report.action, /Inspect all/);
   // Exercise a real git diff larger than execFileSync's default pipe buffer.
   // Populate the scratch index only; no long working-tree paths are needed.
-  const blob = git("rev-parse", c + ":fix.rs");
   const long = "x".repeat(215);
   const files = Array.from(
     { length: 2500 },
