@@ -340,6 +340,7 @@ try {
   assert.deepEqual(result.priority, ["fix.rs"]);
   assert.deepEqual(result.report.gaps[0].paths, ["`fix.rs`"]);
   assert.equal(result.report.identified, true);
+  assert.match(result.report.action, /Inspect all/);
   assert.match(head(b, prefix + b).report.action, /Inspect all/);
   assert.match(head(b, prefix + c + "\n... and 12 more").report.action, /Inspect all/);
   const missing = head("0".repeat(40), prefix + c);
@@ -356,13 +357,31 @@ try {
   );
   const state =
     "\n<!-- pr-agent-review-state:v1\n" +
-    JSON.stringify({ last_run: { head_sha: c, complete: true } }) +
+    JSON.stringify({
+      last_run: { head_sha: c, complete: true, kind: "full", excluded_files: [] },
+    }) +
     "\n-->";
   assert.equal(
     head(b, "<!-- pr-agent:review:full -->" + state).report.identified,
     true
   );
   assert.equal(head(b, prefix + b + state).report.identified, false);
+  assert.match(head(b, prefix + c + state).report.action, /No listed gaps/);
+  for (const bad of [
+    "",
+    state.slice(0, -4),
+    state + state,
+    state.replace("v1", "v2"),
+    state.replace("true", "false"),
+    state.replace('"full"', '"partial"'),
+    state.replace("[]", '["fix.rs"]'),
+    state.replace("excluded_files", "unknown"),
+    "\n**Review coverage:** missing entries\n" + state,
+    "\n**Review coverage:** omitted\n- fix.rs\n" + state,
+    "\n... and 12 more" + state,
+    "\n1 chunk(s) failed" + state,
+  ])
+    assert.match(head(b, prefix + c + bad).report.action, /Inspect all/);
   const incomplete = head(
     b,
     prefix +
@@ -380,7 +399,33 @@ try {
     writers.group,
     /github\.event\.pull_request\.number\s*\|\|\s*github\.event\.issue\.number/
   );
-  assert.doesNotMatch(writers.group, /event_name|comment\.id/);
+  const readers = [
+    ...writers.group.matchAll(/startsWith\(github\.event\.comment\.body, '(\/\w+)'\)/g),
+  ].map((m) => m[1]);
+  assert.deepEqual(readers, [
+    "/ask",
+    "/describe",
+    "/update_changelog",
+    "/config",
+    "/settings",
+    "/help",
+    "/similar_issue",
+    "/add_docs",
+    "/generate_labels",
+  ]);
+  // Check the actual event guard, operator order and fallback as well as the prefixes.
+  assert.equal(
+    writers.group.replace(/\s+/g, " "),
+    "${{ github.event_name == 'issue_comment' && (" +
+      readers.map((c) => `startsWith(github.event.comment.body, '${c}')`).join(" || ") +
+      ") && format('pr-agent-command-{0}', github.event.comment.id) || " +
+      "format('review-publisher-{0}', github.event.pull_request.number || github.event.issue.number || github.ref) }}"
+  );
+  const independent = (body) => readers.some((c) => body.toLowerCase().startsWith(c));
+  for (const ask of ["/ask why?", "/ASK_LINE question", "/help", "/describe_pr"])
+    assert.ok(independent(ask));
+  for (const writer of ["/review", "/review_pr", "/improve_code", "/improve", "/other"])
+    assert.ok(!independent(writer));
   const group = agent.concurrency.group;
   assert.match(group, /github\.event_name/);
   assert.match(group, /github\.event\.pull_request\.number/);

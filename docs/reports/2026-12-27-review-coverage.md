@@ -26,8 +26,13 @@ tokens，指出列表留空行、旧提交不可用两种清单问题。两项�
 
 本地独立工具 actionlint 1.7.12 不识别 `queue: max`。仓库未使用它作门禁。按
 [GitHub 作业并发文档][queue]在发布作业使用等待队列，取消旧版仅在上层自动工作流。用实际 GitHub
-Actions 执行验证是否接受此语法。
+Actions 已在 `fe24e4ba` 上成功执行。
 
+复审补充了两类用例。仅有提交链接、缺失或损坏完整性记录时逐项复核全部文件。按
+[命令表][commands]让普通提问等已有独立命令单独运行。`/review`、`/improve`、对应别名及未知指令保留串行保护。
+
+[commands]:
+  https://github.com/the-pr-agent/pr-agent/blob/main/pr_agent/agent/command_registry.py
 [queue]:
   https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idconcurrency
 

@@ -33,9 +33,22 @@ jobs:
     # Serialize writers of the same persistent guide. Unrelated comments
     # cannot replace an automatic run, including while it waits to start.
     concurrency:
-      group:
-        review-publisher-${{ github.event.pull_request.number ||
-        github.event.issue.number || github.ref }}
+      # Commands unrelated to the guide run independently. Unknown commands
+      # stay serialized, as do /review, /improve and their aliases.
+      group: >-
+        ${{ github.event_name == 'issue_comment' &&
+        (startsWith(github.event.comment.body, '/ask') ||
+        startsWith(github.event.comment.body, '/describe') ||
+        startsWith(github.event.comment.body, '/update_changelog') ||
+        startsWith(github.event.comment.body, '/config') ||
+        startsWith(github.event.comment.body, '/settings') ||
+        startsWith(github.event.comment.body, '/help') ||
+        startsWith(github.event.comment.body, '/similar_issue') ||
+        startsWith(github.event.comment.body, '/add_docs') ||
+        startsWith(github.event.comment.body, '/generate_labels')) &&
+        format('pr-agent-command-{0}', github.event.comment.id) ||
+        format('review-publisher-{0}', github.event.pull_request.number ||
+        github.event.issue.number || github.ref) }}
       queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 10

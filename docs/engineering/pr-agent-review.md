@@ -100,10 +100,11 @@ the release PR current.
 
 Cancel obsolete automatic runs on the same PR. Slash commands and ignored comments have
 separate concurrency identities so that an issue comment cannot cancel the required pull
-request run. Jobs that can publish a review share a per-PR FIFO queue. The automatic
-workflow can still cancel its own superseded revision. Manual commands cannot overwrite
-a newer automatic result from a simultaneous run. Release Please dispatch remains
-independent.
+request run. Known non-review commands such as `/ask` run independently. Publishers
+(including `/review` and `/improve`) and unknown commands share a per-PR FIFO queue. The
+automatic workflow can still cancel its own superseded revision. Manual commands cannot
+overwrite a newer automatic result from a simultaneous run. Release Please dispatch
+remains independent.
 
 The third-party PR-Agent Action is pinned to a full commit SHA. Upgrade it through a
 normal PR after reviewing the upstream release.

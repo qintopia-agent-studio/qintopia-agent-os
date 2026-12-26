@@ -46,13 +46,13 @@ export function scope(baseRef, headRef, previousRef) {
 
 // Use the last run for revision identity, never past findings for coverage.
 export function coverage(guide, head) {
-  const [visible, state] = guide
+  const [visible, state, ...other] = guide
     .replaceAll("\r\n", "\n")
     .split("<!-- pr-agent-review-state:");
   let last;
-  if (state?.startsWith("v1\n")) {
+  if (!other.length && state?.startsWith("v1\n") && state.trimEnd().endsWith("\n-->")) {
     try {
-      last = JSON.parse(state.slice(3).split("\n-->")[0]).last_run;
+      last = JSON.parse(state.trimEnd().slice(3, -4)).last_run;
     } catch {
       // A damaged footer cannot establish which revision was reviewed.
     }
@@ -83,13 +83,14 @@ export function coverage(guide, head) {
     gaps,
     action:
       !identified ||
-      gaps.some((g) => !g.paths.length) ||
-      (last && (last.complete !== true || last.kind === "partial")) ||
+      last?.complete !== true ||
+      last.kind !== "full" ||
+      !Array.isArray(last.excluded_files) ||
+      last.excluded_files.length ||
+      gaps.length ||
       /chunk\(s\) failed|\.\.\. and \d+ more/.test(visible)
         ? "Inspect all files: unbound or incomplete report"
-        : gaps.length
-          ? "Review omitted and clipped paths and their callers"
-          : "No listed gaps; verify the full checklist",
+        : "No listed gaps; verify the full checklist",
   };
 }
 
