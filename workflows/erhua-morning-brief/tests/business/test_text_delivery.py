@@ -275,6 +275,12 @@ def _brief_command(sidecar: str) -> list[str]:
         str(FIXTURES / "activity-one.json"),
         "--news-fixture",
         str(FIXTURES / "qunmind-ai-report.md"),
+        # This delivery fixture contains five items. Disable live RSS even
+        # if it becomes incomplete. A separate test exercises mocked top-up.
+        "--news-limit",
+        "5",
+        "--news-feed-url",
+        "https://offline.invalid/feed",
         "--weather-fixture",
         str(FIXTURES / "weather.json"),
         "--sidecar-bin",
@@ -582,6 +588,8 @@ def test_text_delivery(scenario: dict[str, Any]) -> None:
         )
         assert brief.get("success") is True
         assert brief.get("activity_publishable_count") == 1
+        assert brief.get("ai_news_item_count") == 5
+        assert brief.get("ai_news_source") == "qunmind_public_only"
         brief_text = brief.get("morning_brief_text")
         assert isinstance(brief_text, str) and brief_text.strip()
         assert brief.get("external_send_executed") is False
@@ -782,4 +790,3 @@ def test_morning_brief_cron_declaration() -> None:
     case_dir = _run_dir() / "erhua-morning-brief" / "cron-contract"
     case_dir.mkdir(parents=True, exist_ok=True)
     _record_step(case_dir, [], "review_cron_registry", declaration)
-

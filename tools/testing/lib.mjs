@@ -60,8 +60,7 @@ const passthroughEnv = [
 ];
 
 let interrupted = false;
-let activeChild = null;
-let activeStop = null;
+const activeStops = new Set();
 
 function killTree(child, signal = "SIGTERM") {
   if (!child?.pid) return;
@@ -77,16 +76,12 @@ function killTree(child, signal = "SIGTERM") {
   }
 }
 
-process.on("SIGINT", () => {
+function interrupt() {
   interrupted = true;
-  if (activeStop) activeStop();
-  else killTree(activeChild);
-});
-process.on("SIGTERM", () => {
-  interrupted = true;
-  if (activeStop) activeStop();
-  else killTree(activeChild);
-});
+  for (const stop of activeStops) stop();
+}
+process.on("SIGINT", interrupt);
+process.on("SIGTERM", interrupt);
 
 export function wasInterrupted() {
   return interrupted;
@@ -365,8 +360,7 @@ export function runProcess(
       detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
     });
-    activeChild = child;
-    activeStop = stop;
+    activeStops.add(stop);
     const append = (name, chunk) => {
       const text = chunk.toString();
       if (name === "stdout") stdout += text;
@@ -388,8 +382,7 @@ export function runProcess(
       settled = true;
       if (timer) clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
-      activeChild = null;
-      activeStop = null;
+      activeStops.delete(stop);
       resolve({
         argv,
         code: null,
@@ -408,8 +401,7 @@ export function runProcess(
       settled = true;
       if (timer) clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
-      activeChild = null;
-      activeStop = null;
+      activeStops.delete(stop);
       resolve({
         argv,
         code,
@@ -562,6 +554,8 @@ export async function startDatabase(database) {
   };
   writeJson(path.join(runDir, "context.json"), context);
   Object.assign(database, { databaseUrl, port, context });
+  if ((await databaseSql(database, "qintopia_test", "SELECT 1")) !== "1")
+    throw new HarnessError("Disposable business database is not ready");
   return database;
 }
 
@@ -590,7 +584,7 @@ export async function migrateDatabase(database, runContext) {
   return result;
 }
 
-export async function databaseSql(database, name, sql) {
+export async function databaseSql(database, name, ...sql) {
   const result = await runProcess(
     [
       ...database.base,
@@ -604,40 +598,52 @@ export async function databaseSql(database, name, sql) {
       name,
       "-v",
       "ON_ERROR_STOP=1",
-      "-Atc",
-      sql,
+      "-XqAt",
+      ...sql.flatMap((statement) => ["-c", statement]),
     ],
     { env: database.composeEnv, timeoutMs: 30_000, display: false }
   );
-  if (result.code !== 0)
+  if (
+    result.code !== 0 ||
+    result.timedOut ||
+    result.outputTooLarge ||
+    result.interrupted
+  )
     throw new HarnessError(
       "Disposable database operation failed: " + sanitizeText(result.stderr)
     );
   return result.stdout.trim();
 }
 
-export async function resetDatabase(database) {
-  const marker = await databaseSql(
-    database,
-    "qintopia_test",
-    "SELECT run_id FROM public.harness_run"
-  );
-  if (marker !== database.runId)
+const markerQuery = "SELECT run_id FROM public.harness_run";
+
+function verifyOwner(database, marker) {
+  if (!database.runId || marker !== database.runId)
     throw new HarnessError("Database run marker mismatch; refusing reset");
+}
+
+export async function prepareTemplate(database) {
+  verifyOwner(database, await databaseSql(database, "qintopia_test", markerQuery));
   await databaseSql(
     database,
-    "qintopia_test",
-    `
-    DO $reset$ DECLARE item record; BEGIN
-      FOR item IN SELECT nspname FROM pg_namespace WHERE nspname LIKE 'qintopia_%' LOOP
-        EXECUTE format('DROP SCHEMA %I CASCADE', item.nspname);
-      END LOOP;
-    END $reset$;
-    DROP TABLE IF EXISTS public._sqlx_migrations;
-    DROP TABLE public.harness_run;
-  `
+    "postgres",
+    "CREATE DATABASE qintopia_seed TEMPLATE qintopia_test ALLOW_CONNECTIONS false"
   );
-  await migrateDatabase(database, { runId: database.runId, runDir: database.runDir });
+}
+
+export async function resetDatabase(database) {
+  verifyOwner(database, await databaseSql(database, "qintopia_test", markerQuery));
+  // Separate -c arguments keep DROP/CREATE out of a transaction. Never
+  // terminate other sessions to force a reset on a database still in use.
+  const marker = await databaseSql(
+    database,
+    "postgres",
+    "DROP DATABASE qintopia_test",
+    "CREATE DATABASE qintopia_test TEMPLATE qintopia_seed",
+    "\\connect qintopia_test",
+    markerQuery
+  );
+  verifyOwner(database, marker);
 }
 
 export async function stopDatabase(database) {
@@ -676,21 +682,25 @@ export async function stopDatabase(database) {
       display: false,
     }
   );
-  const remains =
-    spawnSync("docker", ["volume", "inspect", database.volume], {
-      cwd: repoRoot,
-      env: database.composeEnv,
-      stdio: "ignore",
-      timeout: 15000,
-    }).status === 0;
+  const volumes = await runProcess(
+    ["docker", "volume", "ls", "--quiet", "--filter", "name=" + database.volume],
+    { env: database.composeEnv, timeoutMs: 15000, display: false }
+  );
+  const removed =
+    volumes.code === 0 &&
+    !volumes.timedOut &&
+    !volumes.outputTooLarge &&
+    !volumes.stdout.trim().split(/\s+/).includes(database.volume);
   return {
     owned: true,
     downCode: down.code,
-    volumeRemoved: !remains,
+    volumeRemoved: removed,
     error:
       down.code !== 0 || down.timedOut || down.launchError
         ? "Compose teardown did not complete successfully"
-        : undefined,
+        : !removed
+          ? "Could not verify volume removal"
+          : undefined,
   };
 }
 
@@ -708,11 +718,14 @@ export function commandForScenario(feature, scenario, runContext, junitFile) {
     QINTOPIA_OPERATIONS_APPLY_SMOKE_ENABLE: "1",
   };
   const env = pythonEnvironment({ ...baseEnv });
+  if (runContext.tempDir && scenario.executor === "cargo") {
+    for (const key of ["TMPDIR", "TEMP", "TMP"]) env[key] = runContext.tempDir;
+  }
   if (target.pythonpath?.length)
     env.PYTHONPATH = target.pythonpath
       .map((entry) => assertRelativePath(entry, "pythonpath"))
       .join(path.delimiter);
-  if (runContext.databaseUrl) {
+  if (runContext.databaseUrl && scenario.requires.includes("postgres")) {
     env.QINTOPIA_SIDECAR_DATABASE_URL = runContext.databaseUrl;
     env.QINTOPIA_SIDECAR_MIGRATIONS_DIR = path.join(
       repoRoot,
@@ -720,6 +733,13 @@ export function commandForScenario(feature, scenario, runContext, junitFile) {
     );
   }
   let argv;
+  const binary = runContext.binaries?.get(scenario.id);
+  if (binary && scenario.executor === "cargo") {
+    const cwd = path.resolve(repoRoot, path.dirname(target.manifest));
+    env.CARGO_MANIFEST_DIR = cwd;
+    env.CARGO_MANIFEST_PATH = path.resolve(repoRoot, target.manifest);
+    return { argv: [binary, target.filter, ...target.args.slice(1)], cwd, env };
+  }
   if (scenario.executor === "pytest") {
     argv = [
       venvPython,

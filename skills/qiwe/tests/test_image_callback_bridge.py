@@ -2,7 +2,6 @@ import asyncio
 import hashlib
 import json
 import os
-import sys
 import tempfile
 import unittest
 import uuid
@@ -80,7 +79,7 @@ class QiWeImageCallbackBridgeTests(unittest.TestCase):
         path = directory / ("b" * 40) / "sidecar" / "qintopia-message-sidecar"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
-            f"#!{sys.executable}\n"
+            "#!/usr/bin/env python3\n"
             "import os, sys, time\n"
             f"time.sleep({delay!r})\n"
             "body = sys.stdin.buffer.read()\n"
@@ -116,7 +115,7 @@ class QiWeImageCallbackBridgeTests(unittest.TestCase):
         )
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
-            f"#!{sys.executable}\n"
+            "#!/usr/bin/env python3\n"
             "import os, sys\n"
             "body = sys.stdin.buffer.read()\n"
             "expected = ['process-qiwe-image-send-callback', '--apply']\n"

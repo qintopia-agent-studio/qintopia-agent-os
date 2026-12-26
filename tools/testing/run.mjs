@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { batches, buildTests } from "./cargo.mjs";
 import {
   HarnessError,
   repoRoot,
@@ -22,6 +24,7 @@ import {
   databaseSpec,
   startDatabase,
   migrateDatabase,
+  prepareTemplate,
   resetDatabase,
   stopDatabase,
   doctorChecks,
@@ -93,7 +96,7 @@ async function business(selected) {
     errors: [],
     started_at: new Date().toISOString(),
   };
-  let database = null;
+  const workers = [context];
   let exitCode = 0;
   fs.writeFileSync(path.join(runDir, ".env"), "# Empty local test environment\n");
   writeJson(path.join(runDir, "context.json"), { run_id: runId, run_dir: runDir });
@@ -109,24 +112,51 @@ async function business(selected) {
         ["cargo", "build", "--locked", "--manifest-path", "runtime/sidecar/Cargo.toml"],
         { timeoutMs: 900000 }
       );
-      database = databaseSpec(context);
-      await startDatabase(database);
-      await migrateDatabase(database, context);
-      context.databaseUrl = database.databaseUrl;
     }
-    for (const { feature, scenario } of selected) {
+    const binaries = await buildTests(selected);
+    const plan = batches(selected, binaries);
+    if (plan.some((batch) => batch.length > 1)) {
+      const second = {
+        runId: runId + "-2",
+        runDir: ensureDir(path.join(runDir, "worker-2")),
+        allureResults: context.allureResults,
+      };
+      fs.writeFileSync(
+        path.join(second.runDir, ".env"),
+        "# Empty local test environment\n"
+      );
+      workers.push(second);
+    }
+    for (const [index, worker] of workers.entries()) {
+      if (wasInterrupted()) throw new HarnessError("Interrupted", 130);
+      worker.binaries = binaries;
+      if (workers.length > 1)
+        worker.tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "qt-"));
+      const count = plan.filter((batch) =>
+        batch[index]?.scenario.requires.includes("postgres")
+      ).length;
+      if (!count) continue;
+      const database = databaseSpec(worker);
+      worker.database = database;
+      await startDatabase(database);
+      await migrateDatabase(database, worker);
+      if (count > 1) await prepareTemplate(database);
+      worker.databaseUrl = database.databaseUrl;
+    }
+    async function execute({ feature, scenario }, worker, number) {
       if (wasInterrupted()) throw new HarnessError("Interrupted", 130);
       console.log(
-        `\n[${summary.results.length + 1}/${selected.length}] ${feature.name} · ${scenario.name}`
+        `\n[${number}/${selected.length}] ${feature.name} · ${scenario.name}`
       );
-      if (
-        database &&
-        summary.results.some((r) => r.requires_postgres) &&
-        scenario.requires.includes("postgres")
-      )
-        await resetDatabase(database);
-      const junitFile = path.join(runDir, scenario.id.replaceAll("/", "-") + ".xml");
-      const command = commandForScenario(feature, scenario, context, junitFile);
+      const usesDatabase = scenario.requires.includes("postgres");
+      if (usesDatabase && worker.used) await resetDatabase(worker.database);
+      if (usesDatabase) worker.used = true;
+      if (wasInterrupted()) throw new HarnessError("Interrupted", 130);
+      const junitFile = path.join(
+        worker.runDir,
+        scenario.id.replaceAll("/", "-") + ".xml"
+      );
+      const command = commandForScenario(feature, scenario, worker, junitFile);
       const result = await runProcess(command.argv, {
         env: command.env,
         cwd: command.cwd,
@@ -170,19 +200,32 @@ async function business(selected) {
       else if (status === "failed") exitCode = Math.max(exitCode, 1);
       else if (status === "skipped" && scenario.required)
         exitCode = Math.max(exitCode, 2);
-      summary.results.push({
+      const record = {
         scenario_id: scenario.id,
         requires_postgres: scenario.requires.includes("postgres"),
         name: scenario.name,
         status,
         counts,
+        worker: worker.runId,
         duration_ms: result.durationMs,
         boundary: scenario.boundary,
-      });
+      };
       console.log(
         `${status.toUpperCase()} ${scenario.name} (${counts.executed} executed, ${counts.skipped} skipped)`
       );
+      return record;
+    }
+    for (const batch of plan) {
+      const offset = summary.results.length;
+      const results = await Promise.allSettled(
+        batch.map((item, i) => execute(item, workers[i], offset + i + 1))
+      );
+      // Promise.allSettled preserves input order even when the second worker finishes first.
+      for (const result of results)
+        if (result.status === "fulfilled") summary.results.push(result.value);
       writeSummary(context, summary);
+      const failure = results.find((r) => r.status === "rejected");
+      if (failure) throw failure.reason;
     }
   } catch (error) {
     exitCode = error.code === 130 ? 130 : 2;
@@ -213,29 +256,45 @@ async function business(selected) {
         counts: { total: 0, executed: 0, skipped: 0, failed: 0 },
       });
     }
-    try {
-      if (database) {
-        const logs = await runProcess(
-          [...database.base, "logs", "--no-color", "postgres"],
-          { env: database.composeEnv, display: false, timeoutMs: 15000 }
-        );
-        fs.writeFileSync(
-          path.join(runDir, "postgres.log"),
-          sanitizeText(logs.stdout + logs.stderr)
-        );
-      }
-      summary.cleanup = await stopDatabase(database);
-      if (
-        summary.cleanup.error ||
-        (summary.cleanup.owned && summary.cleanup.downCode !== 0) ||
-        summary.cleanup.volumeRemoved === false
-      ) {
-        summary.errors.push(summary.cleanup.error || "Database cleanup incomplete");
+    for (const worker of workers) {
+      const { database } = worker;
+      try {
+        if (worker.tempDir) fs.rmSync(worker.tempDir, { recursive: true, force: true });
+      } catch (error) {
+        summary.errors.push("Temporary directory cleanup: " + error.message);
         if (exitCode !== 130) exitCode = 2;
       }
-    } catch (error) {
-      summary.errors.push("Cleanup: " + error.message);
-      if (exitCode !== 130) exitCode = 2;
+      try {
+        if (database) {
+          const logs = await runProcess(
+            [...database.base, "logs", "--no-color", "postgres"],
+            { env: database.composeEnv, display: false, timeoutMs: 15000 }
+          );
+          fs.writeFileSync(
+            path.join(worker.runDir, "postgres.log"),
+            sanitizeText(logs.stdout + logs.stderr)
+          );
+        }
+      } catch (error) {
+        summary.errors.push("PostgreSQL log: " + error.message);
+        if (exitCode !== 130) exitCode = 2;
+      }
+      try {
+        const cleanup = await stopDatabase(database);
+        if (worker === context) summary.cleanup = cleanup;
+        else summary.second_cleanup = cleanup;
+        if (
+          cleanup.error ||
+          (cleanup.owned && cleanup.downCode !== 0) ||
+          cleanup.volumeRemoved === false
+        ) {
+          summary.errors.push(cleanup.error || "Database cleanup incomplete");
+          if (exitCode !== 130) exitCode = 2;
+        }
+      } catch (error) {
+        summary.errors.push("Cleanup: " + error.message);
+        if (exitCode !== 130) exitCode = 2;
+      }
     }
     try {
       summary.report = await generateAllureReport(runDir);

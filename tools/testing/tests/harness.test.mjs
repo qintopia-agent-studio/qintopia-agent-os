@@ -188,3 +188,125 @@ test("a foreign database ownership marker prevents reset before any mutation", a
   };
   await assert.rejects(resetDatabase(database), /marker mismatch; refusing reset/);
 });
+
+test("compile each repeated exact target once and execute individual filters", async () => {
+  const { buildTests, batches } = await import("../cargo.mjs");
+  const { catalog } = validateCatalog();
+  const selected = selectScenarios(catalog)
+    .filter(
+      ({ scenario: s }) =>
+        s.executor === "cargo" &&
+        s.requires.includes("postgres") &&
+        s.target.features?.join() === "postgres-integration-tests"
+    )
+    .slice(0, 3);
+  assert.equal(selected.length, 3);
+  const binary = path.join(
+    repoRoot,
+    "runtime/sidecar/target/debug/deps/qintopia_message_sidecar-1234"
+  );
+  const artifact = JSON.stringify({
+    reason: "compiler-artifact",
+    profile: { test: true },
+    manifest_path: path.join(repoRoot, "runtime/sidecar/Cargo.toml"),
+    target: { kind: ["bin"], name: "qintopia-message-sidecar" },
+    executable: binary,
+  });
+  let calls = 0;
+  const binaries = await buildTests(selected, async (argv) => {
+    calls++;
+    assert.ok(argv.includes("--locked") && argv.includes("--no-run"));
+    assert.ok(argv.includes("postgres-integration-tests"));
+    return { code: 0, stdout: artifact };
+  });
+  assert.equal(calls, 1);
+  assert.deepEqual(
+    batches(selected, binaries).map((x) => x.length),
+    [2, 1]
+  );
+  for (const { feature, scenario } of selected) {
+    const command = commandForScenario(feature, scenario, {
+      binaries,
+      runDir: "/tmp/test",
+      runId: "unit",
+    });
+    assert.deepEqual(command.argv, [
+      binary,
+      scenario.target.filter,
+      ...scenario.target.args.slice(1),
+    ]);
+    assert.equal(command.cwd, path.join(repoRoot, "runtime/sidecar"));
+  }
+  const mixed = structuredClone(selected);
+  mixed[1].scenario.target.features = [];
+  const separate = await buildTests(mixed, async () => ({ code: 0, stdout: artifact }));
+  assert.equal(separate.has(mixed[1].scenario.id), false);
+  assert.deepEqual(
+    batches(mixed, separate).map((x) => x.length),
+    [1, 1, 1]
+  );
+  const fallback = await buildTests(selected, async () => ({
+    code: 0,
+    stdout: artifact + "\n" + artifact,
+  }));
+  assert.equal(fallback.size, 0);
+  assert.deepEqual(batches(selected, fallback).flat(), selected);
+  await assert.rejects(
+    buildTests(selected, async () => ({ code: 101 })),
+    /compilation failed/
+  );
+});
+
+test("template reset checks both the old and the new ownership marker", async () => {
+  const database = {
+    runId: "owner",
+    composeEnv: safeEnvironment(),
+    base: [
+      process.execPath,
+      "-e",
+      `
+      const sql = process.argv.slice(1);
+      if(!sql.includes("DROP DATABASE qintopia_test")) process.stdout.write("owner");
+      else if(sql.includes("CREATE DATABASE qintopia_test TEMPLATE qintopia_seed") && sql.at(-1) === "SELECT run_id FROM public.harness_run") process.stdout.write("foreign");
+      else process.exit(91);
+    `,
+      "--",
+    ],
+  };
+  await assert.rejects(resetDatabase(database), /marker mismatch; refusing reset/);
+});
+
+test("interrupt stops both active process groups without waiting for their timeouts", async () => {
+  const result = await runProcess(
+    [
+      process.execPath,
+      "--input-type=module",
+      "-e",
+      `
+    import { runProcess } from "./tools/testing/lib.mjs";
+    const pending = [1, 2].map(() => runProcess(
+      [process.execPath, "-e", "setInterval(() => {}, 60000)"],
+      { display: false, timeoutMs: 4000 }
+    ));
+    process.emit("SIGTERM");
+    const results = await Promise.all(pending);
+    if (!results.every(r => r.interrupted && !r.timedOut && !r.launchError && r.code !== 0)) process.exit(2);
+  `,
+    ],
+    { timeoutMs: 10000, display: false }
+  );
+  assert.equal(result.code, 0, result.stderr);
+});
+
+test("a scenario without PostgreSQL cannot use a previous scenario's database", () => {
+  const { catalog } = validateCatalog();
+  const { feature, scenario } = selectScenarios(catalog).find(
+    ({ scenario: s }) => !s.requires.includes("postgres")
+  );
+  const cmd = commandForScenario(feature, scenario, {
+    runId: "one",
+    runDir: "/tmp/test",
+    databaseUrl: "postgres://127.0.0.1:3333/qintopia_test",
+  });
+  assert.equal(cmd.env.QINTOPIA_SIDECAR_DATABASE_URL, undefined);
+});
