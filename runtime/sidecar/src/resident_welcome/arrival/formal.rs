@@ -136,6 +136,8 @@ pub(super) async fn check_history(
         .as_i64()
         .ok_or_else(|| anyhow!("source_changed"))?;
     let rows=sqlx::query("SELECT a.target_id,a.phase,a.part,a.status,a.foundation_basis,a.execution_epoch,a.receipt_hash,
+            NOT EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_actions txt
+                WHERE txt.case_id=a.case_id AND txt.target_id=a.target_id AND txt.phase='formal' AND txt.part='text') AS text_unclaimed,
             (a.status='retryable' AND a.receipt_hash IS NULL AND EXISTS(
                 SELECT 1 FROM qintopia_agent_os.work_item_events e
                 WHERE e.work_item_id=a.work_item_id AND e.event_type='arrival_formal_result'
@@ -146,9 +148,10 @@ pub(super) async fn check_history(
             OR (a.phase='formal' AND a.status='retryable' AND a.foundation_basis ? 'arrival_destination'))
         FOR SHARE OF a")
         .bind(case).fetch_all(&mut **tx).await?;
-    // A prior success is read-only. It may accompany the matching, provably
-    // unsubmitted part, including during and after its new claim. It cannot
-    // make a dormant case eligible for a new action by itself.
+    // The host must claim before any external send. No text action means it
+    // never reached that boundary. Once an action exists, require its exact
+    // pre-channel result or the current epoch's attempt. A confirmed image
+    // stays read-only and its content is rechecked before granting the text.
     let continuing_text = formal
         && rows.iter().any(|r| {
             r.get::<&str, _>("phase") == "formal"
@@ -176,7 +179,8 @@ pub(super) async fn check_history(
                 .get::<Option<&str>, _>("receipt_hash")
                 .is_some_and(super::sha)
             && basis["arrival_content"].is_object()
-            && continuing_text;
+            && formal
+            && (row.get::<bool, _>("text_unclaimed") || continuing_text);
         ensure!(
             json!(row.get::<Uuid, _>("target_id")) == destination["target"]
                 && (prior.is_null()
@@ -503,4 +507,43 @@ pub(super) async fn finish(
         );
     }
     Ok(json!({"status":if state=="retryable" {"prepared"} else {req.outcome.as_deref().unwrap()}}))
+}
+
+#[cfg(test)]
+#[test]
+fn formal_verification_accepts_long_utf8_fields_only_in_private_proofs() -> Result<()> {
+    // Two valid 1,500-character cells already exceed the old 8 KiB frame.
+    let fields = json!({"name":"模拟登记名","nickname":"小林","phone":"","consent":true,
+        "interests":"阅读。".repeat(500),"occupation":"绘画。".repeat(500)});
+    let hash = digest(&serde_json::to_vec(&json!({
+        "fields":fields,"valid":true,"consent_active":true
+    }))?);
+    let mut input = json!({"profile":"erhua","case_ref":Uuid::new_v4(),"phase":"formal",
+        "operation":"prepare_formal","display_name":"小林","verification_fields":fields});
+    let read = |v: &Value| super::read_request(serde_json::to_vec(v)?.as_slice());
+    assert!(serde_json::to_vec(&input)?.len() > 8192);
+    let current = json!({"field_hash":hash});
+    for operation in ["prepare_formal", "begin"] {
+        input["operation"] = json!(operation);
+        assert_eq!(verified_name(&read(&input)?, &current)?, "小林");
+    }
+    input["verification_fields"]["occupation"] = json!("耕读。".repeat(500));
+    assert_eq!(
+        verified_name(&read(&input)?, &current)
+            .unwrap_err()
+            .to_string(),
+        "source_changed"
+    );
+    input["phase"] = json!("preview");
+    assert!(matches!(read(&input),Err(e) if e.to_string()=="invalid_request"));
+    input["phase"] = json!("formal");
+    input["operation"] = json!("finish");
+    assert!(matches!(read(&input),Err(e) if e.to_string()=="invalid_request"));
+    input["operation"] = json!("begin");
+    input["display_name"] = json!("x".repeat(8193));
+    assert!(matches!(read(&input),Err(e) if e.to_string()=="invalid_request"));
+    input["display_name"] = json!("小林");
+    input["verification_fields"]["occupation"] = json!("x".repeat(128 * 1024));
+    assert!(matches!(read(&input),Err(e) if e.to_string()=="invalid_request"));
+    Ok(())
 }

@@ -370,8 +370,23 @@ async fn formal_without_preview(f: &Fixture) -> Result<()> {
         "attempt":second["attempt"],"outcome":"sent","receipt":digest(b"confirmed")});
     request(f, 1, sent.clone()).await?;
     request(f, 1, sent).await?;
+    // Simulate a stop after image confirmation but before the first text claim.
+    bump_epoch(f).await?;
+    assert!(context(f, 1).await.is_err());
+    event(
+        f,
+        1,
+        "pms.stay.checked_in",
+        "live",
+        StayState::InHouse,
+        None,
+    )
+    .await?;
+    let restored = context(f, 1).await?;
+    assert_eq!(restored["parts"], json!({"image":"sent"}));
+    assert_eq!(request(f, 1, args.clone()).await?["status"], "sent");
     let changed = json!({"operation":"prepare_formal","phase":"formal",
-        "basis_hash":args["basis_hash"],"display_name":"新伙伴","verification_fields":args["verification_fields"]});
+        "basis_hash":restored["basis_hash"],"display_name":"新伙伴","verification_fields":args["verification_fields"]});
     assert_eq!(
         request(f, 1, changed).await.unwrap_err().to_string(),
         "source_changed"
@@ -578,7 +593,106 @@ pub(super) async fn bump_epoch(f: &Fixture) -> Result<()> {
     Ok(())
 }
 
+async fn confirmation_after_preview() -> Result<()> {
+    let f = configured(true).await?;
+    let pool = &f.welcome.pool;
+    let steward = f.stewards[0];
+    let reviewer = f.stewards[1];
+    assign(&f.people, &f.owner, reviewer, scope(&f, 0), None).await?;
+    setting(&f, 0, "direct", &["image", "text"], None, 0).await?;
+    let preview = start(&f, 0, "text").await?;
+    finish(&f, 0, "text", &preview, "sent").await?;
+    card(&f, 0, false).await?;
+    event(
+        &f,
+        0,
+        "pms.stay.checked_in",
+        "live",
+        StayState::InHouse,
+        None,
+    )
+    .await?;
+    assert_eq!(context(&f, 0).await?["phase"], "preview");
+    // Change only publication, preserving the rule author's route binding.
+    let update="UPDATE qintopia_agent_os.collaboration_grants g SET decision_mode=$3,reviewer_person_id=$4
+        FROM qintopia_agent_os.agent_collaborations c JOIN qintopia_agent_os.collaboration_appointments a ON a.id=c.appointment_id
+        WHERE g.collaboration_id=c.id AND g.tenant_key=$1 AND a.person_id=$2 AND g.action_key='publish' AND g.status='active'";
+    let updated = sqlx::query(update)
+        .bind(&f.tenant)
+        .bind(steward)
+        .bind("confirmation")
+        .bind(reviewer)
+        .execute(pool)
+        .await?;
+    assert_eq!(updated.rows_affected(), 1);
+    assert!(
+        request(&f, 0, json!({"operation":"context","phase":"preview"}))
+            .await
+            .is_err()
+    );
+    assert_eq!(prepare(&f, 0).await?["status"], "awaiting_approval");
+    let pair = artifacts(&f, 0).await?;
+    assert_eq!(pair.len(), 2);
+    approve(&f, 0, &pair[0], reviewer).await?;
+    assert_eq!(prepare(&f, 0).await?["status"], "awaiting_approval");
+    approve(&f, 0, &pair[1], reviewer).await?;
+    let mut args = image_request(&f, 0).await?;
+    let image = request(&f, 0, args.clone()).await?;
+    request(
+        &f,
+        0,
+        json!({"operation":"finish","phase":"formal","part":"image","attempt":image["attempt"],
+        "outcome":"sent","receipt":digest(b"confirmed")}),
+    )
+    .await?;
+    // Restoring direct publication must not resurrect an older preview.
+    sqlx::query(update)
+        .bind(&f.tenant)
+        .bind(steward)
+        .bind("autonomous")
+        .bind(None::<Uuid>)
+        .execute(pool)
+        .await?;
+    let c = context(&f, 0).await?;
+    assert_eq!(c["phase"], "formal");
+    assert_eq!(c["parts"], json!({"image":"sent"}));
+    let fresh = prepare(&f, 0).await?;
+    args["part"] = json!("text");
+    args["artifact"] = Value::Null;
+    args["basis_hash"] = c["basis_hash"].clone();
+    args["proof_hash"] = fresh["proof_hash"].clone();
+    args["content_hash"] = json!(digest(fresh["text"].as_str().unwrap().as_bytes()));
+    let text = request(&f, 0, args).await?;
+    assert_eq!(text["status"], "started");
+    request(
+        &f,
+        0,
+        json!({"operation":"finish","phase":"formal","part":"text","attempt":text["attempt"],
+        "outcome":"sent","receipt":digest(b"confirmed-text")}),
+    )
+    .await?;
+    assert!(
+        request(&f, 0, json!({"operation":"context","phase":"preview"}))
+            .await
+            .is_err()
+    );
+    let pending = request(&f, 0, json!({"operation":"pending"})).await?;
+    assert!(!pending["cases"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(case(&f, 0))));
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM qintopia_agent_os.resident_arrival_parts WHERE case_id=$1",
+    )
+    .bind(case(&f, 0))
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(count, 1);
+    Ok(())
+}
+
 pub(super) async fn old_entry_and_epoch() -> Result<()> {
+    confirmation_after_preview().await?;
     let f = configured(true).await?;
     let pool = &f.welcome.pool;
     let case_ref = case(&f, 0);
@@ -754,6 +868,31 @@ pub(super) async fn historical_archive() -> Result<()> {
     assert_eq!(linked["card"]["artifact"], a.or(b)?["artifact"]);
     assert_eq!(linked["card"]["digest"], hash);
     assert_eq!(linked["card"]["material"], material);
+    // The same application and original may remain current after the stay
+    // changes version. Only its binding is new. The prior send is immutable.
+    let issued = start(&f, 0, "image").await?;
+    finish(&f, 0, "image", &issued, "sent").await?;
+    sqlx::query("UPDATE qintopia_agent_os.welcome_cases SET version=version+1 WHERE id=$1")
+        .bind(case_ref)
+        .execute(pool)
+        .await?;
+    let newer = context(&f, 0).await?;
+    assert_eq!(newer["card"]["archive_work"], json!(work));
+    let new_link = json!({"operation":"associate","phase":"preview","basis_hash":newer["basis_hash"],
+        "content_hash":hash,"proof_hash":digest(b"simulated-recArrival0")});
+    let bound = request(&f, 0, new_link.clone()).await?;
+    assert_ne!(bound["artifact"], linked["card"]["artifact"]);
+    assert!(request(&f, 0, new_link).await.is_err());
+    let fresh = context(&f, 0).await?;
+    assert_eq!(fresh["card"]["artifact"], bound["artifact"]);
+    assert_eq!(fresh["card"]["digest"], hash);
+    assert_eq!(fresh["parts"], json!({"image":"sent"}));
+    assert_eq!(start(&f, 0, "image").await?["status"], "sent");
+    let old:Uuid=sqlx::query_scalar("SELECT p.attempt_id FROM qintopia_agent_os.resident_arrival_parts p
+        JOIN qintopia_agent_os.welcome_artifact_bindings b ON b.artifact_id=p.artifact_id AND b.case_id=p.case_id
+        WHERE p.case_id=$1 AND p.artifact_id=$2 AND p.part='image' AND p.status='sent'")
+        .bind(case_ref).bind(id(&linked["card"]["artifact"])).fetch_one(pool).await?;
+    assert_eq!(old, id(&issued["attempt"]));
     // Revoking and re-granting consent never revives an unversioned archive.
     sqlx::query("UPDATE qintopia_agent_os.welcome_applications SET consent_version=consent_version+2 WHERE id=$1")
         .bind(app).execute(pool).await?;
@@ -812,6 +951,13 @@ async fn prepared_before_consent_change() -> Result<()> {
     assert_ne!(id(&current["work"]), old);
     assert!(current["upload_status"].is_null());
     assert_eq!(call(open.clone()).await?["work"], current["work"]);
+    let mut parallel = open.clone();
+    parallel["template"] = json!("next-template");
+    parallel["work"] = call(parallel.clone()).await?["work"].clone();
+    parallel["digest"] = json!(digest(b"new-template"));
+    parallel["operation"] = json!("register");
+    call(parallel.clone()).await?;
+    parallel["operation"] = json!("begin_upload");
     args["work"] = current["work"].clone();
     args["operation"] = json!("register");
     call(args.clone()).await?;
@@ -827,6 +973,19 @@ async fn prepared_before_consent_change() -> Result<()> {
         .await?;
     assert_eq!(active["status"], "uploading");
     assert_eq!(active["attempt"], permit["attempt"]);
+    assert_eq!(
+        call(parallel).await.unwrap_err().to_string(),
+        "source_changed"
+    );
+    assert_eq!(call(open.clone()).await?["upload_status"], "uploading");
+    for (key, value) in [
+        ("template", "next-template".to_owned()),
+        ("material", digest(b"new-material")),
+    ] {
+        let mut other = open.clone();
+        other[key] = json!(value);
+        assert_eq!(call(other).await.unwrap_err().to_string(), "source_changed");
+    }
     // With an outstanding upload, a later revision cannot create another attempt.
     sqlx::query(change)
         .bind(case(&f, 0))

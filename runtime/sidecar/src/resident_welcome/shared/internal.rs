@@ -112,6 +112,7 @@ pub(super) async fn archive(
 ) -> Result<Value> {
     check(r)?;
     let (app, key, source) = current_archive(tx, scope, r).await?;
+    check_pending_upload(tx, scope, app, r, &key).await?;
     let work = if r.operation == "open" {
         create_profile_work(
             tx,

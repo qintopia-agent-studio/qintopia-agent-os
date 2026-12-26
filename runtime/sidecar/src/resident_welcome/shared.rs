@@ -204,6 +204,45 @@ async fn authorized_application(
     })
 }
 
+// Both archive paths hold the tenant lock before checking the same Feishu
+// cell. A changed template, material or stay key must never conceal a pending
+// upload. The owning work can still reconcile its original token and digest.
+async fn check_pending_upload(
+    tx: &mut Transaction<'_, Postgres>,
+    scope: &Scope,
+    application: Uuid,
+    r: &Request,
+    key: &str,
+) -> Result<()> {
+    if !matches!(r.operation.as_str(), "open" | "register" | "begin_upload") {
+        return Ok(());
+    }
+    let other: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+          SELECT 1 FROM qintopia_agent_os.work_items w
+          WHERE w.work_item_type='welcome_card' AND w.idempotency_key<>$1
+            AND w.metadata->'internal_card' @> $2
+            AND w.metadata->'internal_card'->>'status' IN ('uploading','unknown')
+          UNION ALL
+          SELECT 1 FROM qintopia_agent_os.welcome_upload_intents u
+          JOIN qintopia_agent_os.welcome_artifact_bindings b ON b.artifact_id=u.artifact_id
+          JOIN qintopia_agent_os.artifacts ar ON ar.id=u.artifact_id
+          JOIN qintopia_agent_os.work_items w ON w.id=ar.work_item_id
+          WHERE b.application_id=$3 AND ar.metadata->>'shared_archive_resource'=$4
+            AND u.status IN ('uploading','unknown') AND w.idempotency_key<>$1
+            AND coalesce(w.metadata->'shared_upload_claim'->>'binding',$5)=$5)",
+    )
+    .bind(key)
+    .bind(json!({"binding":scope.binding,"application":application,"resource":r.resource}))
+    .bind(application)
+    .bind(&r.resource)
+    .bind(scope.binding.to_string())
+    .fetch_one(&mut **tx)
+    .await?;
+    ensure!(!other, "source_changed");
+    Ok(())
+}
+
 async fn known_attachments(
     tx: &mut Transaction<'_, Postgres>,
     scope: &Scope,
@@ -346,6 +385,7 @@ async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
         "shared-welcome-card/{case}/{version}/{revision}/{}/{}/{}",
         req.template, req.material, req.resource
     );
+    check_pending_upload(&mut tx, scope, basis.get("application_id"), req, &key).await?;
     let work: Uuid = if req.operation == "open" {
         create_profile_work(
             &mut tx,

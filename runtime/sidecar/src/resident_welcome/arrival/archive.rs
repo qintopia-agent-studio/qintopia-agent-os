@@ -93,7 +93,7 @@ pub(super) async fn current(
     );
     Ok(
         json!({"archive_work":w.get::<Uuid,_>("id"),"digest":state["digest"],"token_hash":state["token_hash"],
-        "material":material,"template_hash":template}),
+        "material":material,"template_hash":template,"case_version":row.get::<i64,_>("version")}),
     )
 }
 
@@ -127,7 +127,10 @@ pub(super) async fn associate(
     );
     let original: Uuid = serde_json::from_value(card["archive_work"].clone())?;
     let app: Uuid = serde_json::from_value(current["destination"]["application"].clone())?;
-    let key = format!("arrival-original/{case}/{original}");
+    // Bind each verified stay version separately. The original upload and
+    // the receipts pointing to the old artifact remain immutable.
+    let version: i64 = serde_json::from_value(card["case_version"].clone())?;
+    let key = format!("arrival-original/{case}/{original}/{version}");
     let work = create_profile_work(tx, &key, "welcome_card", "erhua", "erhua", "completed").await?;
     let artifact = Uuid::new_v4();
     let storage = format!(

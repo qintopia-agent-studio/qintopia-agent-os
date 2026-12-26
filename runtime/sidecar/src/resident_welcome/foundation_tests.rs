@@ -1132,6 +1132,16 @@ async fn shared_profile_ledger_reuses_card_and_fences_parts_after_unknown() -> R
     let replies = [first?, second?];
     assert_ne!(replies[0]["started"], replies[1]["started"]);
     let attempt = replies.iter().find(|v| v["started"] == true).unwrap()["attempt"].clone();
+    // Changing the work key or switching to the pre-stay archive cannot
+    // start a second upload to the same application cell.
+    let mut other = workflow_request.clone();
+    other["template"] = json!("different-template");
+    assert_eq!(
+        call(other.clone()).await.unwrap_err().to_string(),
+        "source_changed"
+    );
+    other["internal_only"] = json!(true);
+    assert_eq!(call(other).await.unwrap_err().to_string(), "source_changed");
     r["operation"] = json!("cancel_unstarted_upload");
     r["attempt"] = attempt;
     assert_eq!(call(r.clone()).await?["released"], true);

@@ -200,12 +200,40 @@ async fn host_request() -> Result<Value> {
     } else {
         live_pool(&database).await?
     };
-    let mut bytes = Vec::new();
-    io::stdin().take(8193).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 8192, "invalid_request");
-    super::protocol::parse_unique_bounded(&bytes, 8192)?;
-    let req: Request = serde_json::from_slice(&bytes)?;
+    let req = read_request(io::stdin())?;
     handle(&pool, &scope, &req).await
+}
+
+fn read_request(input: impl Read) -> Result<Request> {
+    // Only the private host's intake projection can exceed the usual
+    // control envelope. Ten bounded Feishu cells can be multi-byte UTF-8.
+    const CONTROL_MAX: usize = 8192;
+    const PRIVATE_MAX: usize = 128 * 1024;
+    let mut bytes = Vec::new();
+    input
+        .take((PRIVATE_MAX + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= PRIVATE_MAX, "invalid_request");
+    let req: Request =
+        serde_json::from_value(super::protocol::parse_unique_bounded(&bytes, PRIVATE_MAX)?)?;
+    if bytes.len() > CONTROL_MAX {
+        ensure!(
+            req.profile == "erhua"
+                && req.phase.as_deref() == Some("formal")
+                && matches!(req.operation.as_str(), "prepare_formal" | "begin"),
+            "invalid_request"
+        );
+        let fields = req
+            .verification_fields
+            .as_ref()
+            .filter(|v| v.is_object())
+            .ok_or_else(|| anyhow!("invalid_request"))?;
+        ensure!(
+            bytes.len() <= CONTROL_MAX + serde_json::to_vec(fields)?.len(),
+            "invalid_request"
+        );
+    }
+    Ok(req)
 }
 
 async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
@@ -316,7 +344,8 @@ pub(super) async fn pending(
                 SELECT 1 FROM qintopia_agent_os.resident_arrival_parts p WHERE p.case_id=c.id AND p.part='text' AND p.status='sent')))
                 AND (SELECT count(*) FROM qintopia_agent_os.resident_arrival_parts p WHERE p.case_id=c.id AND p.status='sent')<2
                 AND NOT EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_actions a JOIN qintopia_agent_os.welcome_targets b ON b.id=a.target_id
-                    WHERE a.case_id=c.id AND b.kind='building' AND a.phase='preview' AND a.status='succeeded'))
+                    WHERE a.case_id=c.id AND b.kind='building' AND a.status='succeeded'
+                    AND (a.phase='preview' OR (a.phase='formal' AND a.foundation_basis ? 'arrival_destination'))))
             OR (events.formal AND v.projection->>'state'='InHouse'
                 AND (SELECT count(*) FROM qintopia_agent_os.welcome_actions a WHERE a.case_id=c.id AND a.target_id=t.id AND a.phase='formal' AND a.status='succeeded')<2))
             ORDER BY c.id LIMIT 100", events=context::EVENTS))

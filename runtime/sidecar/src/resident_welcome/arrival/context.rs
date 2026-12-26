@@ -53,6 +53,9 @@ pub(super) async fn resolve(
 ) -> Result<Value> {
     let case = req.case_ref.ok_or_else(|| anyhow!("invalid_request"))?;
     let rows = sqlx::query(&format!("SELECT c.*,events.preview,events.formal,a.revision AS application_revision,a.consent_version,a.field_hash,a.record_ref,
+        EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_actions wa
+            WHERE wa.case_id=c.id AND wa.phase='formal' AND wa.foundation_basis ? 'arrival_destination'
+              AND wa.status IN ('sending','unknown','succeeded','retryable')) AS formal_started,
         v.projection,v.projection_hash,s.execution_epoch,t.id AS target,t.version AS target_version,t.building_code,t.namespace,t.conversation_ref,
         r.id AS route,r.version AS route_version,r.authority_person,r.authority_grant,r.resource_sha256,f.scope_id
         FROM qintopia_agent_os.welcome_cases c
@@ -115,30 +118,6 @@ pub(super) async fn resolve(
     let formal_due = in_house && row.get::<bool, _>("formal");
     let current_preview =
         super::formal::preview_is_current(tx, case, &destination, &preview).await?;
-    let late = in_house && current_preview && preview["text"] == "sent";
-    let formal = match req.phase.as_deref() {
-        Some("formal") => true,
-        Some("preview") => false,
-        _ => formal_due && (!late || preview["image"] == "sent"),
-    };
-    ensure!(formal || current_preview, "changed_stay_requires_review");
-    let phase = if formal { "formal" } else { "preview" };
-    let parts = super::formal::check_history(tx, case, &destination, formal, &preview).await?;
-    if formal {
-        // A late preview image is its own promised part. A concurrent formal
-        // request must not close it out or overtake an unconfirmed attempt.
-        ensure!(
-            formal_due && (!late || preview["image"] == "sent"),
-            "arrival_phase_conflict"
-        );
-    } else {
-        ensure!(
-            row.get::<bool, _>("preview")
-                && ((snapshot.state == StayState::Reserved && arrival >= snapshot.business_date)
-                    || late),
-            "reservation_required"
-        );
-    }
     let author: Uuid = row.get("authority_person");
     let target_scope: Uuid = row.get("scope_id");
     let rule = authorize_current(
@@ -161,6 +140,35 @@ pub(super) async fn resolve(
         "publish",
     )
     .await?;
+    // A preview may only be supplemented under standing publication rights.
+    // A confirmed formal pair does not authorize the preview or reopen it.
+    let late = in_house
+        && current_preview
+        && preview["text"] == "sent"
+        && row.get::<bool, _>("preview")
+        && publish.status == "autonomous"
+        && !row.get::<bool, _>("formal_started");
+    let formal_ready = formal_due && (!late || preview["image"] == "sent");
+    let formal = match req.phase.as_deref() {
+        Some("formal") => true,
+        Some("preview") => false,
+        _ => formal_ready,
+    };
+    ensure!(formal || current_preview, "changed_stay_requires_review");
+    let phase = if formal { "formal" } else { "preview" };
+    let parts = super::formal::check_history(tx, case, &destination, formal, &preview).await?;
+    if formal {
+        // A late preview image is its own promised part. A concurrent formal
+        // request must not close it out or overtake an unconfirmed attempt.
+        ensure!(formal_ready, "arrival_phase_conflict");
+    } else {
+        ensure!(
+            row.get::<bool, _>("preview")
+                && ((snapshot.state == StayState::Reserved && arrival >= snapshot.business_date)
+                    || late),
+            "reservation_required"
+        );
+    }
     ensure!(
         rule.status == "autonomous"
             && rule.grant_id == Some(row.get("authority_grant"))
