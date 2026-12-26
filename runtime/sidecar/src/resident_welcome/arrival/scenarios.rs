@@ -142,6 +142,41 @@ pub(super) async fn approval_and_membership() -> Result<()> {
     formal_without_preview(&f).await
 }
 
+// A member departure cannot commit between the final eligibility decision
+// and the durable send claim. Use a second connection without timing sleeps.
+async fn membership_lock(f: &Fixture, args: &Value) -> Result<()> {
+    let pool = &f.welcome.pool;
+    let mut tx = pool.begin().await?;
+    crate::resident_welcome::foundation::decision_for_eligible_case(
+        pool,
+        &mut tx,
+        case(f, 1),
+        target(f, 1),
+        "formal",
+        id(&args["artifact"]),
+        "synthetic",
+    )
+    .await?;
+    let departure = "SELECT identity_link_id FROM qintopia_agent_os.welcome_members
+        WHERE target_id=$1 AND current FOR UPDATE NOWAIT";
+    let err = sqlx::query(departure)
+        .bind(target(f, 1))
+        .fetch_all(pool)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.as_database_error().and_then(|db| db.code()).as_deref(),
+        Some("55P03")
+    );
+    tx.rollback().await?;
+    assert!(!sqlx::query(departure)
+        .bind(target(f, 1))
+        .fetch_all(pool)
+        .await?
+        .is_empty());
+    Ok(())
+}
+
 async fn formal_without_preview(f: &Fixture) -> Result<()> {
     setting(f, 1, "direct", &["image", "text"], None, 0).await?;
     event(
@@ -157,6 +192,7 @@ async fn formal_without_preview(f: &Fixture) -> Result<()> {
     // A pre-commit cancellation can be retried. Its stale result cannot
     // finish the new attempt or overwrite its confirmed receipt.
     let args = image_request(f, 1).await?;
+    membership_lock(f, &args).await?;
     let first = request(f, 1, args.clone()).await?;
     let mut cancelled = json!({"operation":"finish","phase":"formal","part":"image",
         "attempt":first["attempt"],"outcome":"not_sent"});
@@ -174,12 +210,19 @@ async fn formal_without_preview(f: &Fixture) -> Result<()> {
         "attempt":second["attempt"],"outcome":"sent","receipt":digest(b"confirmed")});
     request(f, 1, sent.clone()).await?;
     request(f, 1, sent).await?;
+    let changed = json!({"operation":"prepare_formal","phase":"formal",
+        "basis_hash":args["basis_hash"],"display_name":"模拟小满"});
+    assert_eq!(
+        request(f, 1, changed).await.unwrap_err().to_string(),
+        "source_changed"
+    );
     // A new restriction between parts pauses only the outstanding text.
     setting(f, 1, "review", &["image", "text"], None, 1).await?;
     assert_eq!(prepare(f, 1).await?["status"], "awaiting_approval");
     assert_eq!(request(f, 1, args).await?["status"], "sent");
     let current = context(f, 1).await?;
     assert_eq!(current["parts"], json!({"image":"sent"}));
+    resume_same_welcome(f, &current, id(&second["attempt"])).await?;
     let unexpected: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM qintopia_agent_os.resident_arrival_parts WHERE case_id=$1
          UNION ALL SELECT 1 FROM qintopia_agent_os.work_items
@@ -189,6 +232,51 @@ async fn formal_without_preview(f: &Fixture) -> Result<()> {
     .fetch_one(&f.welcome.pool)
     .await?;
     assert!(!unexpected);
+    Ok(())
+}
+
+async fn resume_same_welcome(f: &Fixture, current: &Value, image_attempt: Uuid) -> Result<()> {
+    let items = artifacts(f, 1).await?;
+    let image = items.iter().find(|v| v["kind"] == "welcome_card").unwrap();
+    let text = items.iter().find(|v| v["kind"] == "welcome_text").unwrap();
+    let steward = f.stewards[1];
+    approve(f, 1, image, steward).await?;
+    assert_eq!(prepare(f, 1).await?["status"], "awaiting_approval");
+    let approval = approve(f, 1, text, steward).await?;
+    let ready = prepare(f, 1).await?;
+    assert_eq!(ready["status"], "ready");
+    let mut args = json!({"operation":"begin","phase":"formal","part":"text",
+        "basis_hash":current["basis_hash"],"display_name":"模拟小禾","proof_hash":ready["proof_hash"],
+        "content_hash":digest(ready["text"].as_str().unwrap().as_bytes())});
+    f.welcome
+        .foundation_revoke_approval(&f.tenant, steward, id(&approval["approval_ref"]), 1)
+        .await?;
+    assert_eq!(prepare(f, 1).await?["status"], "awaiting_approval");
+    assert!(request(f, 1, args.clone()).await.is_err());
+    approve(f, 1, text, steward).await?;
+    let renewed = prepare(f, 1).await?;
+    assert_eq!(renewed["status"], "ready");
+    assert_ne!(renewed["proof_hash"], ready["proof_hash"]);
+    assert!(request(f, 1, args.clone()).await.is_err());
+    args["proof_hash"] = renewed["proof_hash"].clone();
+    let claim = request(f, 1, args.clone()).await?;
+    assert_eq!(claim["status"], "started");
+    let sent = json!({"operation":"finish","phase":"formal","part":"text",
+        "attempt":claim["attempt"],"outcome":"sent","receipt":digest(b"confirmed-text")});
+    assert_eq!(request(f, 1, sent).await?["status"], "sent");
+    assert_eq!(request(f, 1, args).await?["status"], "sent");
+    assert_eq!(
+        context(f, 1).await?["parts"],
+        json!({"image":"sent","text":"sent"})
+    );
+    let original: Uuid = sqlx::query_scalar(
+        "SELECT attempt_id FROM qintopia_agent_os.welcome_actions
+        WHERE case_id=$1 AND phase='formal' AND part='image' AND status='succeeded'",
+    )
+    .bind(case(f, 1))
+    .fetch_one(&f.welcome.pool)
+    .await?;
+    assert_eq!(original, image_attempt);
     Ok(())
 }
 

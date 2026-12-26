@@ -1095,7 +1095,23 @@ pub(super) async fn decision_for_eligible_case(
     );
     if phase == "formal" {
         ensure!(s.state == StayState::InHouse, "actual_check_in_required");
-        let member:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_members m JOIN qintopia_agent_os.welcome_targets t ON t.id=m.target_id JOIN qintopia_identity.source_identity_links l ON l.id=m.identity_link_id AND l.namespace=t.namespace AND l.subject_type='qiwe_sender' WHERE m.target_id=$1 AND l.person_id=$2 AND l.status='confirmed' AND m.current AND m.observed_at>=clock_timestamp()-interval '60 seconds' AND m.observed_at<=clock_timestamp()+interval '5 seconds')").bind(target_ref).bind(row.get::<Uuid,_>("person_id")).fetch_one(&mut **tx).await?;
+        // Keep the positive observation and identity stable until the claim
+        // commits. A simultaneous departure must serialize with this decision.
+        let member = sqlx::query_scalar::<_, bool>(
+            "SELECT true FROM qintopia_agent_os.welcome_members m
+             JOIN qintopia_agent_os.welcome_targets t ON t.id=m.target_id
+             JOIN qintopia_identity.source_identity_links l ON l.id=m.identity_link_id
+               AND l.namespace=t.namespace AND l.subject_type='qiwe_sender'
+             WHERE m.target_id=$1 AND l.person_id=$2 AND l.status='confirmed' AND m.current
+               AND m.observed_at>=clock_timestamp()-interval '60 seconds'
+               AND m.observed_at<=clock_timestamp()+interval '5 seconds'
+             LIMIT 1 FOR SHARE OF m,l",
+        )
+        .bind(target_ref)
+        .bind(row.get::<Uuid, _>("person_id"))
+        .fetch_optional(&mut **tx)
+        .await?
+        .unwrap_or(false);
         ensure!(member, "current_target_membership_required");
     } else {
         ensure!(

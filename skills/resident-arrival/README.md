@@ -29,6 +29,9 @@ flowchart TD
 
 预告和正式欢迎各自判断资格。预告已发文字时可在入住后补图，正式欢迎仍单独展示原卡。没有预告记录也能正式欢迎。正式欢迎须有真实入住事实与本栋当前成员证据，使用本栋有效模板及对应审核决定，缺卡或待审时不抢发。普通入群问候和员工内部通知不在范围内。
 
+楼栋规则的 `parts`
+表示授权覆盖哪些内容，数组顺序不决定投递顺序。正式欢迎先发原卡，再发欢迎词。每次取得发送许可时，本栋成员记录须在事务内保持有效。已发原卡后若授权撤回，暂停剩余文字。同一事项、目标、原卡和文字重新获得完整授权后，只补未发送的文字。原卡或文字变化、回执不明时停止，旧授权凭据不能用于新尝试。
+
 ## 对话与后台执行边界
 
 [对话指引](SKILL.md)要求模型结合上下文理解目标、否定、条件和补充信息。查询、解释或明确暂缓不能触发有外发效果的办理工具。可依已有证据答复，或在获准范围内补查。无法唯一识别本次住宿时澄清。只允许某一部分而工具不能限定该部分时不调用。宿主没有靠固定话术选择流程的分支。
@@ -45,7 +48,7 @@ flowchart TD
 | [Green PMS 接收与消费](../../runtime/sidecar/src/resident_welcome/arrival/receiver.rs)                                                           | 复用，补接收归属及代次     | Worker 推送签名事件，Sidecar 领取后只读回查                                                     | 双库同一订单从预订到实际入住，模拟投递取得四条回执，重放无新增 |
 | [宿主](arrival_host.py)、[办理逻辑](arrival_service.py)、[授权](arrival_access.py)                                                               | 修改                       | 工具和[原调度脚本](../../runtime/hermes/scripts/qintopia_erhua_arrival_tick.sh)触发本机有界轮次 | 分栋、分阶段撤权和整体暂停已验。本次未注册真实调度             |
 | [原申请只读适配器](../resident-welcome-card/adapters.py) 与 [原卡关联](../../runtime/sidecar/src/resident_welcome/arrival/archive.rs)            | 扩展                       | 二花宿主回读原行和原卡，不改飞书                                                                | 新旧归档、同意版本、并发关联及附件异常已验。真实原行待核       |
-| [正式欢迎](../../runtime/sidecar/src/resident_welcome/arrival/formal.rs) 与 [本栋规则](../../runtime/sidecar/src/resident_welcome/foundation.rs) | 新增阶段处理，复用已有规则 | Sidecar 核对实际入住、当前在群、持续授权或已有的逐项批准                                        | 缺少确认不发，错人、撤回、过期均阻止。不创建转审任务           |
+| [正式欢迎](../../runtime/sidecar/src/resident_welcome/arrival/formal.rs) 与 [本栋规则](../../runtime/sidecar/src/resident_welcome/foundation.rs) | 新增阶段处理，复用已有规则 | Sidecar 核对实际入住、当前在群、持续授权或已有的逐项批准                                        | 退群、撤权及错人均停止，同版再获准只补文字，无转审             |
 | `QiWeSender`、`ArrivalGateway` 和 [QiWe 适配器](../qiwe/adapter.py)                                                                              | 接入二花原账号的独立出口   | 宿主经本机 Unix socket 交给已连接的二花进程，复用[媒体传输](../qiwe/sensor_history_reply.py)    | 模拟接口核对群、成员、PNG 字节和回执。真实账号及群内收件待验   |
 | [`resident_arrival_parts`](../../runtime/sidecar/src/resident_welcome/arrival/mod.rs)、`welcome_actions`                                         | 复用，无迁移               | PostgreSQL 按本次住宿事项、目标、阶段和图文部分记账                                             | 双栋各四次成功，跨入口互斥，未知结果不重试                     |
 

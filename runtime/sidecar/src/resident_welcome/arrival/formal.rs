@@ -206,11 +206,27 @@ async fn approved_pair(
             Err(err) => return Err(err),
         }
     }
+    // A claim always requires a fresh proof for both parts. Only a confirmed
+    // receipt may survive renewed approvals, and only for the identical card
+    // and rendered text in the same case version. Destination is pinned by
+    // check_history. Unresolved attempts retain the full original proof.
     let hash = digest(&serde_json::to_vec(&pair)?);
-    let changed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_actions
-        WHERE case_id=$1 AND target_id=$2 AND phase='formal' AND status IN ('succeeded','sending','unknown')
-        AND foundation_basis->>'arrival_pair' IS DISTINCT FROM $3)")
-        .bind(case).bind(target).bind(&hash).fetch_one(&mut **tx).await?;
+    let content = json!({
+        "case_version":pair["image"]["case_version"], "image":image,
+        "image_hash":pair["image"]["content_hash"], "text_hash":pair["text"]["content_hash"]
+    });
+    let changed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_actions
+         WHERE case_id=$1 AND target_id=$2 AND phase='formal' AND status IN ('succeeded','sending','unknown')
+           AND foundation_basis->>'arrival_pair' IS DISTINCT FROM $3
+           AND (status<>'succeeded' OR foundation_basis->'arrival_content' IS DISTINCT FROM $4))",
+    )
+    .bind(case)
+    .bind(target)
+    .bind(&hash)
+    .bind(&content)
+    .fetch_one(&mut **tx)
+    .await?;
     ensure!(!changed, "source_changed");
     let body: String =
         sqlx::query_scalar("SELECT content_text FROM qintopia_agent_os.artifacts WHERE id=$1")
@@ -221,6 +237,7 @@ async fn approved_pair(
         digest(body.as_bytes()) == pair["text"]["content_hash"],
         "source_changed"
     );
+    pair["content"] = content;
     Ok(json!({"status":"ready","proof_hash":hash,"text":body,"pair":pair}))
 }
 
@@ -261,6 +278,8 @@ pub(super) async fn begin(
     {
         return Ok(json!({"status":"unknown"}));
     }
+    // WelcomeSetting.parts describes authorization coverage, not ordering.
+    // The host also sends the original card before the formal greeting.
     ensure!(
         part == "image" || parts["image"] == "sent",
         "part_order_required"
@@ -280,6 +299,7 @@ pub(super) async fn begin(
     );
     basis["arrival_destination"] = current["destination"].clone();
     basis["arrival_pair"] = approved["proof_hash"].clone();
+    basis["arrival_content"] = approved["pair"]["content"].clone();
     let target: Uuid = serde_json::from_value(current["target"].clone())?;
     let key = format!("welcome-v1/{case}/formal/{target}/{part}");
     let work = create_profile_work(
