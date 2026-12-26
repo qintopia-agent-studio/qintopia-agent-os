@@ -11,6 +11,8 @@ README/manifest before editing. Consult the
 [architecture](docs/architecture/agent-os-overview.md) and
 [product scope](docs/product/agent-os-prd.md) when changing their boundaries.
 
+新增、扩展或复用业务能力时，先按[能力开发规范 V1.0](docs/engineering/capability-development-standard.md)查重并说明能力边界。已有能力只核对本次触及的路径。用下方工程指引中的模组清单提出方案，确认后实施，交付时回填实际验证结果。
+
 | Task                                                  | Detailed rules                                                             |
 | ----------------------------------------------------- | -------------------------------------------------------------------------- |
 | Engineering, worktrees, package placement, validation | [Programming guardrails](docs/engineering/programming-agent-guardrails.md) |

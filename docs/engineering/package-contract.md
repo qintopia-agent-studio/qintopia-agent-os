@@ -19,32 +19,18 @@ production-ready.
 
 ## Metadata Fields
 
-Package metadata should include:
+Start from the matching [package template](#templates), for example the
+[skill manifest](../../skills/_template/manifest.yaml). The
+[package manifest schema](../../registry/schemas/package-manifest.schema.json) defines
+the required fields and types. Run `pnpm registry:check` before adding or changing
+package manifests.
 
-```yaml
-id: skills/qiwe
-type: skill
-owner: TBD
-risk_level: high
-source:
-  path: ../qiwei-hermes-plugin
-  reference: TBD
-production_boundary:
-  external_sends: true
-  database_writes: false
-  runtime_profile: true
-validation:
-  commands:
-    - pnpm check
-status: draft
-```
+按[能力开发规范 V1.0](capability-development-standard.md)维护能力卡时，优先引用包或工作流清单中的
+`id`、`source`、`dependencies`、`production_boundary`、`validation` 和
+`next_actions`。在所属 README 补充实际调用、控制点和验收证据。登记依赖不代表已接入或已获授权。
 
-The exact schema will be enforced after registry validation is added. Until then, these
-fields are the expected contract for migration work.
-
-The enforced schema now lives at
-[`../../registry/schemas/package-manifest.schema.json`](../../registry/schemas/package-manifest.schema.json).
-Run `pnpm registry:check` before adding or changing package manifests.
+现有 Schema 禁止未声明的顶层字段，`dependencies`
+只接受字符串数组。不要把能力卡、运行状态或示例对象粘进清单。确需扩展时，先提交兼容方案，列出受影响的读取方、旧清单兼容、迁移与回退，单独确认审批范围。涉及 CI 的调整另按[审批规则](programming-agent-guardrails.md#ci-change-approval-rule)处理。
 
 ## Placement Rules
 
