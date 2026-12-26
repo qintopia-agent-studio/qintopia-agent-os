@@ -18,6 +18,11 @@ X. Where do I start?"
 Do not start from implementation language. Start from Agent, skill, workflow, MCP,
 runtime, deploy, fixture, or registry ownership.
 
+新增、扩展或复用业务能力，先按[能力开发规范 V1.0](capability-development-standard.md)查重。
+
+- 从[注册表](../../registry/README.md)和包清单定位已有实现，沿入口、授权与调用关系反查影响，再用下表选择检查。
+- 涉及定时时，先区分 Agent 周期任务与按群执行的播报计划，核实调度归属。
+
 For people, authorization, memory, room collaboration, and welcome changes, first use
 the [current decision sources](../agent-os/README.md#current-decisions-and-handoff).
 Read the confirmed behavior and execution status before proposing a replacement design;

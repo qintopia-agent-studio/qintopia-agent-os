@@ -5,6 +5,8 @@ reviewed, migrated, and deployed.
 
 ## Documents
 
+- [秦托邦 Agent OS 能力开发规范 V1.0](capability-development-standard.md)
+  指导新增、扩展或复用业务能力时的查重、能力卡、组件反查、独立停用和验收。
 - [collaboration-model.md](collaboration-model.md): git-first workflow, programming
   agent read order, PR requirements, and CI/CD direction.
 - [programming-agent-guardrails.md](programming-agent-guardrails.md): concrete branch,
