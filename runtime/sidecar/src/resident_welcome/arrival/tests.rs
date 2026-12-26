@@ -294,6 +294,24 @@ async fn resident_arrival_postgres_admission_and_revocation() -> Result<()> {
     .await?;
     card(&f, 1, false).await?;
     let started = start(&f, 1, "image").await?;
+    // A new activation must not legitimize a changed building or an image
+    // whose delivery is still in progress. The old receipt may still close.
+    scenarios::bump_epoch(&f).await?;
+    for (n, reason) in ["changed_stay_requires_review", "arrival_phase_conflict"]
+        .into_iter()
+        .enumerate()
+    {
+        event(
+            &f,
+            n,
+            "pms.stay.checked_in",
+            "live",
+            StayState::InHouse,
+            None,
+        )
+        .await?;
+        assert_eq!(context(&f, n).await.unwrap_err().to_string(), reason);
+    }
     sqlx::query("UPDATE qintopia_agent_os.welcome_applications a SET consent_active=false FROM qintopia_agent_os.welcome_cases c WHERE c.id=$1 AND a.id=c.application_id")
         .bind(case(&f,1)).execute(&f.welcome.pool).await?;
     assert!(context(&f, 1).await.is_err());

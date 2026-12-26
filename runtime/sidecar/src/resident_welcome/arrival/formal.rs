@@ -91,6 +91,38 @@ fn same_destination(old: &Value, current: &Value, allow_earlier: bool) -> bool {
     old == &expected
 }
 
+// Determine whether an unfinished preview can still be completed in this
+// activation. An older run is evidence only. Check every other destination
+// field before allowing a new, independently admitted check-in to proceed.
+pub(super) async fn preview_is_current(
+    tx: &mut Transaction<'_, Postgres>,
+    case: Uuid,
+    destination: &Value,
+    preview: &Value,
+) -> Result<bool> {
+    if preview
+        .as_object()
+        .unwrap()
+        .values()
+        .all(|v| v == "prepared")
+    {
+        return Ok(true);
+    }
+    let prior: Value = sqlx::query_scalar(
+        "SELECT destination_basis FROM qintopia_agent_os.resident_arrival_runs
+         WHERE case_id=$1 FOR SHARE",
+    )
+    .bind(case)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| anyhow!("changed_stay_requires_review"))?;
+    ensure!(
+        same_destination(&prior, destination, true),
+        "changed_stay_requires_review"
+    );
+    Ok(prior["epoch"] == destination["epoch"])
+}
+
 pub(super) async fn check_history(
     tx: &mut Transaction<'_, Postgres>,
     case: Uuid,
@@ -117,35 +149,17 @@ pub(super) async fn check_history(
     // A prior success is read-only. It may accompany the matching, provably
     // unsubmitted part, including during and after its new claim. It cannot
     // make a dormant case eligible for a new action by itself.
-    let continuing = |part: &str| {
-        formal
-            && rows.iter().any(|r| {
-                r.get::<&str, _>("phase") == "formal"
-                    && r.get::<&str, _>("part") == part
-                    && (r.get::<bool, _>("not_sent")
-                        || (r.get::<i64, _>("execution_epoch") == epoch
-                            && matches!(
-                                r.get::<&str, _>("status"),
-                                "sending" | "unknown" | "succeeded"
-                            )))
-            })
-    };
-    if preview
-        .as_object()
-        .unwrap()
-        .values()
-        .any(|v| v != "prepared")
-    {
-        let prior:Option<Value>=sqlx::query_scalar(
-            "SELECT destination_basis FROM qintopia_agent_os.resident_arrival_runs WHERE case_id=$1 FOR SHARE")
-            .bind(case).fetch_optional(&mut **tx).await?;
-        let complete = preview["text"] == "sent" && preview["image"] == "sent";
-        let resume = complete && (continuing("text") || continuing("image"));
-        ensure!(
-            prior.is_some_and(|old| same_destination(&old, destination, resume)),
-            "changed_stay_requires_review"
-        );
-    }
+    let continuing_text = formal
+        && rows.iter().any(|r| {
+            r.get::<&str, _>("phase") == "formal"
+                && r.get::<&str, _>("part") == "text"
+                && (r.get::<bool, _>("not_sent")
+                    || (r.get::<i64, _>("execution_epoch") == epoch
+                        && matches!(
+                            r.get::<&str, _>("status"),
+                            "sending" | "unknown" | "succeeded"
+                        )))
+        });
     let mut parts = json!({});
     for row in &rows {
         let phase: &str = row.get("phase");
@@ -162,7 +176,7 @@ pub(super) async fn check_history(
                 .get::<Option<&str>, _>("receipt_hash")
                 .is_some_and(super::sha)
             && basis["arrival_content"].is_object()
-            && continuing("text");
+            && continuing_text;
         ensure!(
             json!(row.get::<Uuid, _>("target_id")) == destination["target"]
                 && (prior.is_null()

@@ -113,12 +113,15 @@ pub(super) async fn resolve(
     let preview = states(tx, case).await?;
     let in_house = snapshot.state == StayState::InHouse && arrival <= snapshot.business_date;
     let formal_due = in_house && row.get::<bool, _>("formal");
-    let late = in_house && preview["text"] == "sent";
+    let current_preview =
+        super::formal::preview_is_current(tx, case, &destination, &preview).await?;
+    let late = in_house && current_preview && preview["text"] == "sent";
     let formal = match req.phase.as_deref() {
         Some("formal") => true,
         Some("preview") => false,
         _ => formal_due && (!late || preview["image"] == "sent"),
     };
+    ensure!(formal || current_preview, "changed_stay_requires_review");
     let phase = if formal { "formal" } else { "preview" };
     let parts = super::formal::check_history(tx, case, &destination, formal, &preview).await?;
     if formal {

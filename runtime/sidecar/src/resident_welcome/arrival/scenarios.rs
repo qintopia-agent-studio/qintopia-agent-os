@@ -92,16 +92,20 @@ pub(super) async fn formal_receipts(f: &Fixture) -> Result<()> {
     assert!(request(f, 1, close).await.is_err());
     assert!(f.welcome.reconcile_case(case(f, 1)).await?.is_empty());
     bump_epoch(f).await?;
-    event(
-        f,
-        1,
-        "pms.stay.checked_in",
-        "live",
-        StayState::InHouse,
-        None,
-    )
-    .await?;
-    assert!(context(f, 1).await.is_err());
+    // Neither an unresolved preview image nor an unresolved formal image may
+    // be bypassed by a fresh check-in in another activation.
+    for n in 0..2 {
+        event(
+            f,
+            n,
+            "pms.stay.checked_in",
+            "live",
+            StayState::InHouse,
+            None,
+        )
+        .await?;
+        assert!(context(f, n).await.is_err());
+    }
     Ok(())
 }
 
@@ -219,7 +223,9 @@ pub(super) async fn approval_and_membership() -> Result<()> {
     .await?;
     assert!(!review_created);
     formal_without_preview(&f).await?;
-    completed_preview_before_resume().await
+    preview_before_resume(&["image", "text"], false).await?;
+    preview_before_resume(&["image", "text"], true).await?;
+    preview_before_resume(&["text"], true).await
 }
 
 // A departure and a capability revocation must both serialize with the
@@ -493,16 +499,32 @@ async fn resume_text_after_epoch(f: &Fixture, mut args: Value) -> Result<()> {
     Ok(())
 }
 
-async fn completed_preview_before_resume() -> Result<()> {
+async fn preview_before_resume(parts: &[&str], renewed: bool) -> Result<()> {
     let f = configured(true).await?;
     let case_ref = case(&f, 1);
     setting(&f, 1, "direct", &["image", "text"], None, 0).await?;
-    card(&f, 1, false).await?;
+    if parts.contains(&"image") {
+        card(&f, 1, false).await?;
+    }
     let mut attempts = vec![];
-    for part in ["image", "text"] {
+    for &part in parts {
         let claim = start(&f, 1, part).await?;
         finish(&f, 1, part, &claim, "sent").await?;
         attempts.push(id(&claim["attempt"]));
+    }
+    if renewed {
+        bump_epoch(&f).await?;
+        assert!(context(&f, 1).await.is_err());
+        event(
+            &f,
+            1,
+            "pms.stay.checked_in",
+            "historical_correction",
+            StayState::InHouse,
+            None,
+        )
+        .await?;
+        assert!(context(&f, 1).await.is_err());
     }
     event(
         &f,
@@ -513,6 +535,17 @@ async fn completed_preview_before_resume() -> Result<()> {
         None,
     )
     .await?;
+    if renewed {
+        assert!(
+            request(&f, 1, json!({"operation":"context","phase":"preview"}))
+                .await
+                .is_err()
+        );
+        assert_eq!(context(&f, 1).await?["phase"], "formal");
+    }
+    if !parts.contains(&"image") {
+        card(&f, 1, false).await?;
+    }
     let mut args = image_request(&f, 1).await?;
     let image = request(&f, 1, args.clone()).await?;
     request(
@@ -539,7 +572,7 @@ async fn completed_preview_before_resume() -> Result<()> {
     Ok(())
 }
 
-async fn bump_epoch(f: &Fixture) -> Result<()> {
+pub(super) async fn bump_epoch(f: &Fixture) -> Result<()> {
     sqlx::query("UPDATE qintopia_agent_os.welcome_sources SET execution_epoch=execution_epoch+1 WHERE source_instance=$1")
         .bind(f.seed["source"].as_str()).execute(&f.welcome.pool).await?;
     Ok(())
@@ -783,7 +816,17 @@ async fn prepared_before_consent_change() -> Result<()> {
     args["operation"] = json!("register");
     call(args.clone()).await?;
     args["operation"] = json!("begin_upload");
-    assert_eq!(call(args).await?["started"], true);
+    let (a, b) = tokio::join!(call(args.clone()), call(args));
+    let (started, blocked) = if a.is_ok() { (a, b) } else { (b, a) };
+    let permit = started?;
+    assert_eq!(permit["started"], true);
+    assert_eq!(blocked.unwrap_err().to_string(), "artifact_conflict");
+    let active: Value = sqlx::query_scalar(state)
+        .bind(id(&current["work"]))
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(active["status"], "uploading");
+    assert_eq!(active["attempt"], permit["attempt"]);
     // With an outstanding upload, a later revision cannot create another attempt.
     sqlx::query(change)
         .bind(case(&f, 0))
