@@ -1,5 +1,7 @@
 # Reports
 
+- [2026-12-26 PR-Agent 评审模型适配](2026-12-26-pr-agent-sol.md)
+
 - [2026-12-26 四老师入住申请制卡与企微接收](2026-12-26-silaoshi-card.md)
 
 - [2026-12-24 普通发布准入与二花切换演练](2026-12-24-release-admission.md)
