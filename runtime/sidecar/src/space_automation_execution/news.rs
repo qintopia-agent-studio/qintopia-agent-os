@@ -14,6 +14,7 @@ struct Slot {
     zone: Tz,
     due: DateTime<Utc>,
     authority_until: Option<DateTime<Utc>>,
+    request_end: daily_news::RequestEnd,
 }
 
 enum Phase {
@@ -117,17 +118,26 @@ async fn gate(
         "news_invalid_schedule"
     );
     let day = due.with_timezone(&zone).date_naive();
-    let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
-        .fetch_one(&mut **tx)
-        .await?;
-    ensure!(
-        authority_until.is_none_or(|end| now < end),
-        "news_authorization_revoked"
-    );
+    let sampled = std::time::Instant::now();
+    let (now, lease): (DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
+        "SELECT clock_timestamp(),claim_expires_at FROM qintopia_agent_os.work_items WHERE id=$1",
+    )
+    .bind(claim.work_item_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    let limit = authority_until.unwrap_or(lease).min(lease);
+    let expires = daily_news::RequestEnd::new(sampled, limit - now, "news_authorization_revoked")?;
+    expires.check()?;
     #[cfg(all(test, feature = "postgres-integration-tests"))]
     let now = EDITION_TIME.try_with(|at| *at).unwrap_or(now);
     ensure!(trigger["skip_date"] != json!(day), "news_skipped_date");
     check_window(input, due, now)?;
+    let window = due + chrono::Duration::minutes(input.settings.window_minutes);
+    let request_end = expires.earlier(daily_news::RequestEnd::new(
+        sampled,
+        window - now,
+        "news_outside_window",
+    )?);
     let reserved: Option<(Uuid, Uuid, Uuid)> = sqlx::query_as(
         "SELECT id,work_item_id,attempt_id FROM qintopia_agent_os.daily_news_editions
           WHERE space_id=$1 AND plan_key=$2 AND business_date=$3 FOR SHARE",
@@ -163,6 +173,7 @@ async fn gate(
         zone,
         due,
         authority_until,
+        request_end,
     })
 }
 
@@ -181,6 +192,34 @@ async fn history(
     Ok(rows.into_iter().collect())
 }
 
+struct FetchGate<'a> {
+    pool: &'a PgPool,
+    claim: &'a ExecutionClaim,
+    input: &'a Input,
+    slot: &'a Slot,
+}
+impl daily_news::RequestGate for FetchGate<'_> {
+    async fn authorize(&mut self) -> Result<daily_news::RequestEnd> {
+        let Self {
+            pool,
+            claim,
+            input,
+            slot,
+        } = self;
+
+        // An already-issued fetch grant cannot be extended by waiting.
+        slot.request_end.check()?;
+        let mut tx = pool.begin().await?;
+        let current = gate(&mut tx, claim, input, Phase::Fetch).await?;
+        ensure!(
+            current.tenant == slot.tenant && current.zone == slot.zone && current.day == slot.day,
+            "news_authorization_revoked"
+        );
+        tx.commit().await?;
+        Ok(slot.request_end.earlier(current.request_end))
+    }
+}
+
 async fn prepare(pool: &PgPool, claim: &ExecutionClaim, input: &Input) -> Result<Edition> {
     let mut tx = pool.begin().await?;
     let slot = gate(&mut tx, claim, input, Phase::Fetch).await?;
@@ -188,8 +227,25 @@ async fn prepare(pool: &PgPool, claim: &ExecutionClaim, input: &Input) -> Result
     append_event_in_tx(&mut tx,claim.work_item_id,"news_fetch_started","Authorized single-source news read",
         json!({"attempt_id":required_attempt_id(claim)?,"scheduled_for":slot.due,"provider":input.settings.provider})).await?;
     tx.commit().await?;
-    let edition =
-        daily_news::produce(input.settings.clone(), slot.now, slot.day, prior, None).await?;
+    #[cfg(all(test, feature = "postgres-integration-tests"))]
+    if let Ok(barrier) = BEFORE_READ.try_with(Clone::clone) {
+        barrier.wait().await;
+        barrier.wait().await;
+    }
+    let edition = daily_news::produce(
+        input.settings.clone(),
+        slot.now,
+        slot.day,
+        prior,
+        None,
+        FetchGate {
+            pool,
+            claim,
+            input,
+            slot: &slot,
+        },
+    )
+    .await?;
     let mut tx = pool.begin().await?;
     let current = gate(&mut tx, claim, input, Phase::Reserve).await?;
     ensure!(
@@ -304,11 +360,16 @@ tokio::task_local! {
     // Simulate local news slots only. Leases, grants and approvals use DB time.
     pub(crate) static EDITION_TIME:DateTime<Utc>;
     pub(crate) static HANDOFF_TIME:DateTime<Utc>;
+    pub(crate) static BEFORE_READ:std::sync::Arc<tokio::sync::Barrier>;
     pub(crate) static AFTER_RESERVE:std::sync::Arc<tokio::sync::Barrier>;
 }
 
 #[cfg(all(test, feature = "postgres-integration-tests"))]
-pub(crate) async fn abandoned_after_commit(pool: &PgPool, id: Uuid) -> Result<()> {
+pub(crate) async fn abandoned_after_commit(
+    pool: &PgPool,
+    id: Uuid,
+    before_handoff: bool,
+) -> Result<()> {
     ensure!(daily_news::simulated(), "fixture_required");
     let claim = claim_one(pool, Some(id))
         .await?
@@ -316,8 +377,21 @@ pub(crate) async fn abandoned_after_commit(pool: &PgPool, id: Uuid) -> Result<()
     let ExecutionPlan::DailyNews(input) = validate_claim_and_build_plan(&claim)? else {
         bail!("not news")
     };
-    prepare(pool, &claim, &input).await?;
-    // Simulate process loss immediately after the durable reservation.
+    // Drop the in-flight future at either of the two durable boundaries.
+    if before_handoff {
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let pending = AFTER_RESERVE.scope(barrier.clone(), prepare(pool, &claim, &input));
+        tokio::select! {
+            _ = barrier.wait() => (),
+            result = pending => {
+                result?;
+                bail!("missed reservation boundary")
+            },
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => bail!("missing reservation")
+        }
+    } else {
+        prepare(pool, &claim, &input).await?;
+    }
     sqlx::query(
         "UPDATE qintopia_agent_os.work_items SET claim_expires_at=now()-interval '1 second'
         WHERE id=$1 AND status='processing'",

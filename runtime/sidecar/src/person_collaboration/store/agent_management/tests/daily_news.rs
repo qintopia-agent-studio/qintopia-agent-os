@@ -393,6 +393,37 @@ impl News {
         // Crossing the real slot between preview and approval *must* invalidate
         // the promise. Exercise both sides explicitly instead of waiting for it.
         use crate::daily_news::plans::PLAN_TIME;
+        // A stale cursor is projected exactly like run_once, without advancing it.
+        let cutoff =
+            skip + Duration::minutes(normal["settings"]["window_minutes"].as_i64().unwrap());
+        for (at, expected) in [
+            (cutoff - Duration::microseconds(1), skip),
+            (cutoff, skip + Duration::days(1)),
+            (
+                skip + Duration::hours(24) + Duration::minutes(1),
+                skip + Duration::days(2),
+            ),
+        ] {
+            let view = PLAN_TIME
+                .scope(at, s.ask(OWNER, QUERY, list.clone()))
+                .await?;
+            let current = view["plans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["key"] == normal["key"])
+                .unwrap();
+            assert_eq!(current["next_run_at"], json!(expected));
+        }
+        let cursor: DateTime<Utc> = sqlx::query_scalar(
+            "SELECT next_run_at FROM qintopia_agent_os.automation_definition_versions
+             WHERE space_id=$1 AND definition_key=$2 AND status='active'",
+        )
+        .bind(self.space)
+        .bind(normal["key"].as_str().unwrap())
+        .fetch_one(&s.store.pool)
+        .await?;
+        assert_eq!(cursor, skip);
         let patch = update(json!({"settings":{"limit":11}}));
         let before = PLAN_TIME
             .scope(
@@ -649,6 +680,34 @@ impl News {
             run_fixture(pool, late, |_, _| panic!("late send")).await?,
             "news_outside_window"
         );
+        // The request has passed the first gate but has not entered the supplier.
+        // A malformed response would produce a different reason if reached.
+        use crate::space_automation_execution::news::BEFORE_READ;
+        let (_, waiting) = self.prepare_due(13).await?;
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let execution = BEFORE_READ.scope(
+            barrier.clone(),
+            crate::daily_news::fixtures(
+                Value::Null,
+                Value::Null,
+                run_fixture(pool, waiting, |_, _| panic!("expired work")),
+            ),
+        );
+        let expire = async {
+            barrier.wait().await;
+            let count = sqlx::query("UPDATE qintopia_agent_os.work_items SET claim_expires_at=clock_timestamp()
+                WHERE id=$1 AND status='processing' AND EXISTS(SELECT FROM qintopia_agent_os.work_item_events
+                WHERE work_item_id=$1 AND event_type='news_fetch_started')")
+                .bind(waiting).execute(pool).await?.rows_affected();
+            assert_eq!(count, 1);
+            barrier.wait().await;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (reason, ()) = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+            tokio::try_join!(execution, expire)
+        })
+        .await??;
+        assert_eq!(reason, "news_authorization_revoked");
         let (stale, work) = self.prepare_due(10).await?;
         self.save(
             json!({"action":"news","operation":"pause","group":"在地群","plan":stale["key"]}),
@@ -775,7 +834,7 @@ impl News {
         use crate::space_automation_execution::news::abandoned_after_commit;
         let pool = &self.s.store.pool;
         let (abandoned, work) = self.prepare_due(2).await?;
-        abandoned_after_commit(pool, work).await?;
+        abandoned_after_commit(pool, work, false).await?;
         let outcome = self
             .s
             .ask(
@@ -789,6 +848,32 @@ impl News {
             run_fixture(pool, work, |_, _| panic!("replayed after restart")).await?,
             "no_claimable_space_automation_run"
         );
+        let events = |id: Uuid| async move {
+            sqlx::query_as::<_, (i64, i64, i64, i64)>(
+                "SELECT count(*) FILTER(WHERE event_type='news_fetch_started'),
+                        count(*) FILTER(WHERE event_type='news_edition_reserved'),
+                        count(*) FILTER(WHERE event_type='space_automation_send_committed'),
+                        count(*) FILTER(WHERE event_type='space_automation_execution_ambiguous'
+                            AND data->>'automatic_retry_allowed'='false')
+                 FROM qintopia_agent_os.work_item_events WHERE work_item_id=$1",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await
+        };
+        assert_eq!(events(work).await?, (1, 1, 1, 1));
+        let (pending, interrupted) = self.prepare_due(9).await?;
+        abandoned_after_commit(pool, interrupted, true).await?;
+        assert_eq!(
+            run_fixture(pool, interrupted, |_, _| panic!("replayed before handoff")).await?,
+            "no_claimable_space_automation_run"
+        );
+        let outcome = self
+            .evidence("在地群", &pending, self.time_before(9))
+            .await?;
+        assert!(outcome["edition"].is_string());
+        assert_eq!(outcome["platform"], "unknown");
+        assert_eq!(events(interrupted).await?, (1, 1, 0, 1));
         let (stopped, work) = self.prepare_due(6).await?;
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let edit = AFTER_EDIT.scope(
@@ -807,7 +892,7 @@ impl News {
         .await?;
         assert_eq!(paused?["paused"], true);
         assert_eq!(status?, "news_authorization_revoked");
-        assert_eq!(self.count().await?, 1);
+        assert_eq!(self.count().await?, 2);
         // The transaction can start inside the window and commit too late.
         // The reservation remains definitive, but the transport is never called.
         use crate::space_automation_execution::news::{EDITION_TIME, HANDOFF_TIME};
@@ -829,7 +914,7 @@ impl News {
             run_fixture(pool, expired, |_, _| panic!("replayed expired edition")).await?,
             "no_claimable_space_automation_run"
         );
-        assert_eq!(self.count().await?, 2);
+        assert_eq!(self.count().await?, 3);
         let (_, failed) = self.prepare_due(8).await?;
         assert_eq!(
             run_fixture(pool, failed, |_, _| Some(false)).await?,

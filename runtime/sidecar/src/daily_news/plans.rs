@@ -84,7 +84,7 @@ pub(crate) async fn list(
     binding: Uuid,
     version: i64,
 ) -> Result<Vec<Plan>> {
-    let rows=sqlx::query("SELECT DISTINCT ON (a.definition_key) a.definition_key,a.version,a.status,a.timezone,a.trigger_config,a.next_run_at,b.definition,
+    let rows=sqlx::query("SELECT DISTINCT ON (a.definition_key) a.definition_key,a.version,a.status,a.timezone,a.trigger_config,a.next_run_at,b.definition,statement_timestamp() AS projection_time,
             ARRAY(SELECT e.business_date FROM qintopia_agent_os.daily_news_editions e
                 WHERE e.space_id=a.space_id AND e.plan_key=a.definition_key
                   AND e.business_date >= (a.next_run_at AT TIME ZONE a.timezone)::date) AS reserved
@@ -108,9 +108,21 @@ pub(crate) async fn list(
         let skip_date: Option<NaiveDate> = serde_json::from_value(trigger["skip_date"].clone())?;
         // Show only a deliverable occurrence. The dispatcher owns its cursor.
         let reserved: Vec<NaiveDate> = row.try_get("reserved")?;
+        let now: DateTime<Utc> = row.try_get("projection_time")?;
+        #[cfg(all(test, feature = "postgres-integration-tests"))]
+        let now = PLAN_TIME.try_with(|at| *at).unwrap_or(now);
         let next_run_at = row
             .try_get::<Option<DateTime<Utc>>, _>("next_run_at")?
-            .map(|next| schedule.eligible(next, skip_date, &reserved))
+            .map(|cursor| {
+                // run_once dispatches the stored cursor at most once, then
+                // advances from now. It does not replay intermediate dates.
+                let next = if cursor <= now - Duration::minutes(input.settings.window_minutes) {
+                    schedule.next(now)?
+                } else {
+                    cursor
+                };
+                schedule.eligible(next, skip_date, &reserved)
+            })
             .transpose()?;
         plans.push(Plan {
             key: row.get("definition_key"),

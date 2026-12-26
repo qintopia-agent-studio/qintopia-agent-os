@@ -216,6 +216,40 @@ impl Schedule {
     }
 }
 
+pub(crate) trait RequestGate: Send {
+    fn authorize(&mut self) -> impl std::future::Future<Output = Result<RequestEnd>> + Send;
+}
+
+// Keep elapsed-time checks valid between the DB clock read and network I/O.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RequestEnd {
+    at: std::time::Instant,
+    reason: &'static str,
+}
+impl RequestEnd {
+    pub fn new(
+        start: std::time::Instant,
+        remaining: Duration,
+        reason: &'static str,
+    ) -> Result<Self> {
+        let at = start
+            .checked_add(remaining.to_std().context(reason)?)
+            .context(reason)?;
+        Ok(Self { at, reason })
+    }
+    pub fn earlier(self, other: Self) -> Self {
+        if self.at <= other.at {
+            self
+        } else {
+            other
+        }
+    }
+    pub fn check(self) -> Result<()> {
+        ensure!(std::time::Instant::now() < self.at, self.reason);
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Edition {
     pub text: String,

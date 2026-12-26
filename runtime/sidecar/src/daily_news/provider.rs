@@ -61,20 +61,36 @@ fn form_body(key: &str, s: &Settings, page: u8) -> Zeroizing<String> {
 async fn within<T: Send + 'static>(
     budget: Timeout,
     failure: &'static str,
+    gate: &mut impl RequestGate,
     run: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     use tokio::time::{timeout_at, Instant};
     let deadline = Instant::now() + budget;
-    let (reply, response) = tokio::sync::oneshot::channel();
+    // The HTTP worker asks the async caller to reauthorize each request.
+    // Never hold a transaction while waiting for a worker or for the network.
+    use tokio::sync::{mpsc, oneshot};
+    let (ask, mut requests) = mpsc::channel::<oneshot::Sender<Result<RequestEnd>>>(1);
+    let (reply, response) = oneshot::channel();
     let task = tokio::task::spawn_blocking(move || {
         let check = || -> Result<()> {
             ensure!(!reply.is_closed() && Instant::now() < deadline, failure);
-            Ok(())
+            let (ready, permission) = oneshot::channel();
+            ask.blocking_send(ready)
+                .map_err(|_| anyhow::anyhow!(failure))?;
+            let end = permission.blocking_recv().context(failure)??;
+            ensure!(!reply.is_closed() && Instant::now() < deadline, failure);
+            end.check()
         };
-        let result = check().and_then(|()| run(&check));
+        let result = run(&check);
         let _ = reply.send(result);
     });
-    match timeout_at(deadline, response).await {
+    let wait = async {
+        while let Some(ready) = requests.recv().await {
+            let _ = ready.send(gate.authorize().await);
+        }
+        response.await
+    };
+    match timeout_at(deadline, wait).await {
         Ok(Ok(result)) if Instant::now() < deadline => result,
         _ => {
             task.abort();
@@ -271,11 +287,14 @@ pub(crate) async fn produce(
     day: NaiveDate,
     history: HashSet<String>,
     preview_chars: Option<usize>,
+    mut gate: impl RequestGate,
 ) -> Result<Edition> {
     s.validate()?;
     #[cfg(all(test, feature = "postgres-integration-tests"))]
     if let Ok((source, selection)) = SIMULATED.try_with(Clone::clone) {
+        gate.authorize().await?.check()?;
         let candidates = editor::select(list(&source)?, &s, now, day, &history)?;
+        gate.authorize().await?.check()?;
         let edition = editor::render(preview_chars, &s, day, &candidates, selection)?;
         if let Ok(barrier) = AFTER_EDIT.try_with(Clone::clone) {
             barrier.wait().await;
@@ -284,7 +303,7 @@ pub(crate) async fn produce(
         return Ok(edition);
     }
     let client = Client::load(resolve(&s)?)?;
-    produce_with(client, s, now, day, history, preview_chars).await
+    produce_with(client, s, now, day, history, preview_chars, &mut gate).await
 }
 
 async fn produce_with(
@@ -294,12 +313,14 @@ async fn produce_with(
     day: NaiveDate,
     history: HashSet<String>,
     preview_chars: Option<usize>,
+    gate: &mut impl RequestGate,
 ) -> Result<Edition> {
     let preview = preview_chars.is_some();
     let read = s.clone();
     let (client, raw) = within(
         Timeout::from_secs(if preview { 2 } else { 12 }),
         "news_source_failed",
+        gate,
         move |check| client.fetch(&read, preview, check).map(|r| (client, r)),
     )
     .await?;
@@ -307,6 +328,7 @@ async fn produce_with(
     within(
         Timeout::from_secs(if preview { 5 } else { 35 }),
         "news_editor_failed",
+        gate,
         move |check| {
             let selection = client.edit(&s, &candidates, preview, check)?;
             editor::render(preview_chars, &s, day, &candidates, selection)
@@ -318,6 +340,20 @@ async fn produce_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl<F: FnMut() -> Result<RequestEnd> + Send> RequestGate for F {
+        async fn authorize(&mut self) -> Result<RequestEnd> {
+            self()
+        }
+    }
+
+    fn allowed() -> Result<RequestEnd> {
+        RequestEnd::new(
+            std::time::Instant::now(),
+            Duration::seconds(30),
+            "news_outside_window",
+        )
+    }
 
     fn loopback(addr: std::net::SocketAddr) -> Result<Client> {
         Ok(Client {
@@ -355,6 +391,7 @@ mod tests {
                 "2026-12-26".parse()?,
                 HashSet::new(),
                 Some(3500),
+                &mut allowed,
             )
             .await;
             assert!(matches!(result,Err(err) if err.to_string()=="news_source_failed"));
@@ -362,12 +399,35 @@ mod tests {
             let result = within(
                 Timeout::from_millis(25),
                 "news_editor_failed",
+                &mut allowed,
                 move |check| editor.edit(&Settings::default(), &[], true, check),
             )
             .await;
             assert!(matches!(result,Err(err) if err.to_string()=="news_editor_failed"));
+            // Poll while the only worker is occupied. Advance the simulated
+            // business deadline without consuming the twelve-second phase.
+            let window = std::sync::Mutex::new(allowed()?);
+            window.lock().unwrap().check()?;
+            let mut authorize = || Ok(*window.lock().unwrap());
+            let late = loopback(listener.local_addr()?)?;
+            let mut pending = std::pin::pin!(within(
+                Timeout::from_secs(12),
+                "news_source_failed",
+                &mut authorize,
+                move |check| late.fetch(&Settings::default(), false, check)
+            ));
+            assert!(futures::poll!(&mut pending).is_pending());
+            *window.lock().unwrap() = RequestEnd::new(
+                std::time::Instant::now(),
+                Duration::zero(),
+                "news_outside_window",
+            )?;
             release.send(())?;
             busy.await??;
+            assert_eq!(
+                pending.await.unwrap_err().to_string(),
+                "news_outside_window"
+            );
             // A sentinel queued last drains the single worker, also on a busy runner.
             tokio::task::spawn_blocking(|| ()).await?;
             assert_eq!(
@@ -403,31 +463,59 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_in_flight_stops_pagination() -> Result<()> {
+        for cancel in [true, false] {
+            second_page(cancel).await?;
+        }
+        Ok(())
+    }
+
+    async fn second_page(cancel: bool) -> Result<()> {
         use tokio::io::{AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let client = loopback(listener.local_addr()?)?;
         let ai = Settings::default().changed(&json!({"category":"ai"}))?;
         let (done, completed) = tokio::sync::oneshot::channel();
-        let caller = tokio::spawn(within(
-            Timeout::from_secs(12),
-            "news_source_failed",
-            move |check| {
-                let checks = std::cell::Cell::new(0);
-                let result = client.fetch(&ai, false, &|| {
-                    checks.set(checks.get() + 1);
-                    check()
-                });
-                let _ = done.send((checks.get(), result));
-                Ok(())
-            },
-        ));
+        let caller = tokio::spawn(async move {
+            let mut page = 0;
+            let mut authorize = || {
+                page += 1;
+                if page == 1 {
+                    allowed()
+                } else {
+                    RequestEnd::new(
+                        std::time::Instant::now(),
+                        Duration::zero(),
+                        "news_authorization_revoked",
+                    )
+                }
+            };
+            within(
+                Timeout::from_secs(12),
+                "news_source_failed",
+                &mut authorize,
+                move |check| {
+                    let checks = std::cell::Cell::new(0);
+                    let result = client.fetch(&ai, false, &|| {
+                        checks.set(checks.get() + 1);
+                        check()
+                    });
+                    let _ = done.send((checks.get(), result));
+                    Ok(())
+                },
+            )
+            .await
+        });
         let (stream, _) = tokio::time::timeout(Timeout::from_secs(4), listener.accept()).await??;
         let mut stream = BufReader::new(stream);
         let (_, data) = request(&mut stream).await?;
         assert!(data.contains("&page=1&"));
-        caller.abort();
-        assert!(caller.await.unwrap_err().is_cancelled());
-        // Complete page one only after the calling task has gone away.
+        if cancel {
+            caller.abort();
+        }
+        // Complete page one after cancellation or before receiving an expired grant.
+        if cancel {
+            assert!(caller.await.unwrap_err().is_cancelled());
+        }
         let page = json!({"error_code":0,"result":{"list":vec![json!({});20]}}).to_string();
         let reply = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
@@ -440,7 +528,14 @@ mod tests {
             checks, 2,
             "first page must parse and reach the second request gate"
         );
-        assert_eq!(result.unwrap_err().to_string(), "news_source_failed");
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            if cancel {
+                "news_source_failed"
+            } else {
+                "news_authorization_revoked"
+            }
+        );
         assert_eq!(
             listener.into_std()?.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
@@ -450,22 +545,31 @@ mod tests {
 
     #[tokio::test]
     async fn source_and_editor_round_trip_over_loopback() -> Result<()> {
+        for pages in [1, 2] {
+            round_trip(pages).await?;
+        }
+        Ok(())
+    }
+
+    async fn round_trip(pages: usize) -> Result<()> {
         use tokio::io::{AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let client = loopback(addr)?;
         let server = async {
-            for stage in ["source", "editor"] {
+            for stage in 1..=pages + 1 {
                 let (stream, _) = listener.accept().await?;
                 let mut stream = BufReader::new(stream);
                 let (head, data) = request(&mut stream).await?;
-                let response=if stage=="source"{
+                let response=if stage<=pages{
                     assert!(head.starts_with("POST /news HTTP/1.1"));
                     assert!(!head.contains("Authorization") && !head.contains("sim-editor"));
-                    assert_eq!(data,"key=sim-supplier&page_size=20&page=1&type=tech");
-                    json!({"error_code":0,"result":{"list":[{"id":"sim","title":"模拟大模型应用发布",
+                    assert_eq!(data,format!("key=sim-supplier&page_size=20&page={stage}&type=tech"));
+                    let article=json!({"id":"sim","title":"模拟大模型应用发布",
                         "url":"https://example.invalid/n","publish_date":"2026-12-26 07:50:00",
-                        "author_name":"模拟编辑部","summary":"本期包含 3 个案例。"}]}})
+                        "author_name":"模拟编辑部","summary":"本期包含 3 个案例。"});
+                    let rows=if stage<pages {vec![json!({});20]} else {vec![article]};
+                    json!({"error_code":0,"result":{"list":rows}})
                 }else{
                     assert!(head.starts_with("POST /chat/completions HTTP/1.1"));
                     assert!(head.contains("Authorization: Bearer sim-editor"));
@@ -483,6 +587,11 @@ mod tests {
             }
             Ok::<_, anyhow::Error>(())
         };
+        let mut gates = 0;
+        let mut authorize = || {
+            gates += 1;
+            allowed()
+        };
         let production = produce_with(
             client,
             Settings::default().changed(&json!({"category":"ai"}))?,
@@ -490,11 +599,17 @@ mod tests {
             "2026-12-26".parse()?,
             HashSet::new(),
             None,
+            &mut authorize,
         );
         let (_, edition) = tokio::time::timeout(Timeout::from_secs(6), async {
             tokio::try_join!(server, production)
         })
         .await??;
+        assert_eq!(
+            gates,
+            pages + 1,
+            "each page and the editor need distinct grants"
+        );
         assert!(edition.text.contains("本期包含 3 个案例。"));
         assert!(edition
             .text

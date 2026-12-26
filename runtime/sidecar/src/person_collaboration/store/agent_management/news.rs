@@ -294,6 +294,17 @@ pub(crate) async fn authorize_news_execution(
         "news_publish_not_authorized"
     );
 
+    let membership: Option<Uuid> = serde_json::from_value(current["membership"].clone())?;
+    authority_end(tx, tenant, group, &manager, membership).await
+}
+
+async fn authority_end(
+    tx: &mut Tx<'_>,
+    tenant: &str,
+    group: &Group,
+    manager: &space::Manager,
+    membership: Option<Uuid>,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
     // Locks serialize changes, but cannot prevent a timed permission from
     // expiring during the final transaction. Return the earliest valid end.
     let grant_end = group
@@ -301,7 +312,7 @@ pub(crate) async fn authorize_news_execution(
         .iter()
         .find(|grant| Some(grant.id) == manager.delegation)
         .and_then(|grant| grant.expires);
-    let membership: Option<Uuid> = serde_json::from_value(current["membership"].clone())?;
+
     Ok(sqlx::query_scalar(
         "SELECT LEAST(a.valid_until,m.ended_at,$4::timestamptz)
          FROM qintopia_agent_os.agent_management_requests r
@@ -366,6 +377,12 @@ pub(super) async fn sample<'s>(
         day,
         Default::default(),
         Some(max_chars),
+        SampleGate {
+            store,
+            access,
+            turn: &mut turn,
+            g,
+        },
     )
     .await?;
     ensure!(
@@ -373,6 +390,54 @@ pub(super) async fn sample<'s>(
             && edition.oldest >= daily_news::cutoff(s, chrono::Utc::now(), day),
         "news_expired_content"
     );
+    let (tx, current) = sample_access(store, access, &mut turn, g).await?;
+    Ok((tx, current, turn, edition.text))
+}
+
+struct SampleGate<'a> {
+    store: &'a Store,
+    access: &'a Access,
+    turn: &'a mut Turn,
+    g: &'a Group,
+}
+impl daily_news::RequestGate for SampleGate<'_> {
+    async fn authorize(&mut self) -> Result<daily_news::RequestEnd> {
+        let Self {
+            store,
+            access,
+            turn,
+            g,
+        } = self;
+
+        let started = std::time::Instant::now();
+        let (mut tx, current) = sample_access(store, access, turn, g).await?;
+        let group = current.group(&g.choice)?;
+        let manager = manager(&current, group)?;
+        let limit = authority_end(&mut tx, &store.tenant, group, &manager, None).await?;
+        tx.rollback().await?;
+        let message_end = turn.received + chrono::Duration::minutes(10);
+        let message = daily_news::RequestEnd::new(
+            started,
+            message_end - turn.now,
+            "trusted_message_expired",
+        )?;
+        Ok(match limit {
+            Some(end) => message.earlier(daily_news::RequestEnd::new(
+                started,
+                end - turn.now,
+                "management_scope_denied",
+            )?),
+            None => message,
+        })
+    }
+}
+
+async fn sample_access<'s>(
+    store: &'s Store,
+    access: &Access,
+    turn: &mut Turn,
+    g: &Group,
+) -> Result<(Tx<'s>, Access)> {
     let (mut tx, version, now) = store.begin().await?;
     turn.now = now;
     turn.check_fresh()?;
@@ -396,7 +461,7 @@ pub(super) async fn sample<'s>(
             && gateway.scope == turn.gateway.scope,
         "management_scope_denied"
     );
-    let current = Access::load(store, &mut tx, &turn).await?;
+    let current = Access::load(store, &mut tx, turn).await?;
     enabled(&current)?;
     let group = current.group(&g.choice)?;
     ensure!(
@@ -411,7 +476,7 @@ pub(super) async fn sample<'s>(
             && group.version == g.version,
         "management_scope_denied"
     );
-    Ok((tx, current, turn, edition.text))
+    Ok((tx, current))
 }
 
 pub(super) async fn query(

@@ -71,6 +71,60 @@ fn title_key(title: &str) -> Option<String> {
     value.chars().any(char::is_alphanumeric).then_some(value)
 }
 
+// Keep the supplier's words intact. Only split ASCII punctuation before
+// whitespace or at the end, preserving decimals, domains and common initials.
+const CLOSERS: &[char] = &['”', '’', '"', '\'', ')', '）', '」', '』', ']'];
+fn sentences(summary: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (i, mark) in summary
+        .match_indices(['。', '！', '？', '.', '!', '?'])
+        .chain(std::iter::once((summary.len(), "")))
+    {
+        if i < start {
+            continue;
+        }
+        let tail = summary[i + mark.len()..].trim_start_matches(CLOSERS);
+        if mark.is_ascii() && !tail.is_empty() {
+            if !tail.starts_with(char::is_whitespace) {
+                continue;
+            }
+            if mark == "." {
+                let word = summary[start..i]
+                    .split_whitespace()
+                    .last()
+                    .unwrap_or("")
+                    .trim_start_matches(|c: char| !c.is_alphanumeric())
+                    .to_ascii_lowercase();
+                if word.is_empty()
+                    || word.ends_with('.')
+                    || word.split('.').all(|part| {
+                        part.len() == 1 && part.starts_with(|c: char| c.is_ascii_alphabetic())
+                    })
+                    || [
+                        "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "vs", "st", "no", "fig",
+                        "etc", "inc", "ltd", "gen", "rev", "approx", "dept", "jan", "feb", "mar",
+                        "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+                    ]
+                    .contains(&word.as_str())
+                {
+                    continue;
+                }
+            }
+        }
+        let end = summary.len() - tail.len();
+        let s = summary[start..end].trim();
+        if !s.is_empty() && s.chars().count() <= 160 {
+            out.push(s.to_owned());
+            if out.len() == 6 {
+                break;
+            }
+        }
+        start = end;
+    }
+    out
+}
+
 fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> Option<Candidate> {
     let mut a: Article = serde_json::from_value(raw.clone()).ok()?;
     a.summary = a.summary.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -143,14 +197,7 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
     if summary.chars().filter(|c| c.is_alphanumeric()).count() >= 32 {
         keys.push(key("summary", &summary));
     }
-    let sentences = a
-        .summary
-        .split_inclusive(['。', '！', '？'])
-        .map(str::trim)
-        .filter(|x| !x.is_empty() && x.chars().count() <= 160)
-        .take(6)
-        .map(str::to_owned)
-        .collect();
+    let sentences = sentences(&a.summary);
     Some(Candidate {
         id: a.id,
         title,
@@ -257,7 +304,10 @@ pub(super) fn render(
         if !pick.sentences.is_empty() {
             item.push('\n')
         }
-        for j in &pick.sentences {
+        for (idx, j) in pick.sentences.iter().enumerate() {
+            if idx > 0 && item.trim_end_matches(CLOSERS).ends_with(['.', '!', '?']) {
+                item.push(' ');
+            }
             item.push_str(a.sentences.get(*j).context("news_editor_invalid")?);
         }
         let mut footer = String::new();

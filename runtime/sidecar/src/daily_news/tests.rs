@@ -251,6 +251,29 @@ fn syndicated_articles_match_across_titles_and_editions_without_merging_correcti
 }
 
 #[test]
+fn english_summary_keeps_complete_sentences() -> Result<()> {
+    let first =
+        "Dr. Lee measured a 3.14 percent change during the trial at the U.S. research center.";
+    let second = "The researchers used an AI model to check the results against independent field measurements.";
+    let mut a = article(1);
+    a["summary"] = json!(format!("{first} {second} Is it final? No!"));
+    let s = Settings::default().changed(&json!({"category":"ai","template":{"sentences":3}}))?;
+    a["type"] = json!(s.feed);
+    let c = editor::select(&[a], &s, now(), day(), &HashSet::new())?;
+    assert_eq!(
+        json!(c)[0]["sentences"],
+        json!([first, second, "Is it final?", "No!"])
+    );
+    let selected = json!({"items":[{"id":"n1","sentences":[0,1,2]}]});
+    let edition = editor::render(None, &s, day(), &c, selected)?;
+    assert!(edition
+        .text
+        .contains(&format!("{first} {second} Is it final?")));
+    assert!(!edition.text.contains("No!"));
+    Ok(())
+}
+
+#[test]
 fn editor_cannot_add_words_numbers_links_or_targets() -> Result<()> {
     let s = Settings::default();
     let choices = editor::select(&[article(1)], &s, now(), day(), &HashSet::new())?;
