@@ -342,6 +342,27 @@ try {
   assert.equal(result.report.identified, true);
   assert.match(head(b, prefix + b).report.action, /Inspect all/);
   assert.match(head(b, prefix + c + "\n... and 12 more").report.action, /Inspect all/);
+  const missing = head("0".repeat(40), prefix + c);
+  assert.deepEqual(missing.priority, result.all);
+  const spaced = head(
+    b,
+    prefix + c + "\n**Review coverage:** files missing:\n\n- x.rs\n\n- y.rs\n"
+  );
+  assert.deepEqual(spaced.report.gaps[0].paths, ["x.rs", "y.rs"]);
+  assert.equal(spaced.report.listed, 2);
+  assert.match(
+    head(b, prefix + c + "\n**Review coverage:** missing list\n").report.action,
+    /Inspect all/
+  );
+  const state =
+    "\n<!-- pr-agent-review-state:v1\n" +
+    JSON.stringify({ last_run: { head_sha: c, complete: true } }) +
+    "\n-->";
+  assert.equal(
+    head(b, "<!-- pr-agent:review:full -->" + state).report.identified,
+    true
+  );
+  assert.equal(head(b, prefix + b + state).report.identified, false);
   const agent = read("pr-agent");
   const group = agent.concurrency.group;
   assert.match(group, /github\.event_name/);

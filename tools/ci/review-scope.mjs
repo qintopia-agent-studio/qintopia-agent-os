@@ -2,7 +2,8 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-const git = (...args) => execFileSync("git", args, { encoding: "utf8" });
+const git = (...args) =>
+  execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 const commit = (ref) =>
   git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").trim();
 const names = (base, head) =>
@@ -17,16 +18,24 @@ export function scope(baseRef, headRef, previousRef) {
   const fork = git("merge-base", base, head).trim();
   const all = names(fork, head);
   if (!all.length) throw Error("Empty PR diff");
-  const previous = previousRef && commit(previousRef);
-  const related =
-    previous &&
-    git("merge-base", previous, head).trim() === previous &&
-    git("merge-base", base, previous).trim() === fork;
+  let priority = all;
+  if (previousRef) {
+    try {
+      const previous = commit(previousRef);
+      if (
+        git("merge-base", previous, head).trim() === previous &&
+        git("merge-base", base, previous).trim() === fork
+      )
+        priority = names(previous, head);
+    } catch {
+      console.warn("Previous revision unavailable; reviewing the full diff.");
+    }
+  }
   return {
     base,
     head,
     all,
-    priority: related ? names(previous, head) : all,
+    priority,
     preview:
       "node tools/deploy/resolve-restart-targets.mjs --mode preview --base-ref " +
       base +
@@ -35,13 +44,25 @@ export function scope(baseRef, headRef, previousRef) {
   };
 }
 
-// Read the visible footer only. Never infer complete coverage from its absence.
+// Use the last run for revision identity, never past findings for coverage.
 export function coverage(guide, head) {
-  const visible = guide.split("<!-- pr-agent-review-state:")[0];
+  const [visible, state] = guide
+    .replaceAll("\r\n", "\n")
+    .split("<!-- pr-agent-review-state:");
+  let last;
+  if (state?.startsWith("v1\n")) {
+    try {
+      last = JSON.parse(state.slice(3).split("\n-->")[0]).last_run;
+    } catch {
+      // A damaged footer cannot establish which revision was reviewed.
+    }
+  }
   const header = visible.split(/\n<table>|\n\*\*自上次/)[0];
+  const link = header.match(/\/commit\/([a-f0-9]{40})\b/)?.[1];
   const identified =
     header.includes("<!-- pr-agent:review:full -->") &&
-    header.includes("/commit/" + head);
+    (link ?? last?.head_sha) === head &&
+    (state === undefined || last?.head_sha === head);
   const gaps = visible
     .split("**Review coverage:**")
     .slice(1)
@@ -49,16 +70,22 @@ export function coverage(guide, head) {
       const [reason, ...lines] = section.trim().split("\n");
       const paths = [];
       for (const line of lines) {
-        if (!line.startsWith("- ")) break;
-        paths.push(line.slice(2));
+        if (!line.trim()) continue;
+        if (!line.trim().startsWith("- ")) break;
+        paths.push(line.trim().slice(2));
       }
       return { reason, paths };
     });
+  const listed = new Set(gaps.flatMap((gap) => gap.paths));
   return {
     identified,
+    listed: listed.size,
     gaps,
     action:
-      !identified || /chunk\(s\) failed|\.\.\. and \d+ more/.test(visible)
+      !identified ||
+      gaps.some((g) => !g.paths.length) ||
+      (last && last.complete !== true && !listed.size) ||
+      /chunk\(s\) failed|\.\.\. and \d+ more/.test(visible)
         ? "Inspect all files: unbound or incomplete report"
         : gaps.length
           ? "Review omitted and clipped paths and their callers"
