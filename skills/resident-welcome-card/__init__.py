@@ -190,7 +190,9 @@ class GatewayDelivery:
             os.chmod(self.path, 0o660)
             identity = self.path.lstat()
             try:
-                async with await asyncio.start_unix_server(self.receive, sock=listener) as server:
+                # StreamReader's line limit excludes the delimiter. The body uses readexactly.
+                async with await asyncio.start_unix_server(
+                        self.receive, sock=listener, limit=access.GATEWAY_HEADER_LIMIT - 1) as server:
                     await server.serve_forever()
             finally:
                 if self.path.exists() and os.path.samestat(identity, self.path.lstat()):
@@ -211,10 +213,15 @@ class GatewayDelivery:
             writer.close()
 
     async def dispatch(self, reader):
-        header = access.unique_json(await reader.readline())
+        raw = await reader.readline()
+        if len(raw) > access.GATEWAY_HEADER_LIMIT or not raw.endswith(b"\n"):
+            raise ValueError("invalid_delivery")
+        header = access.unique_json(raw)
+        if not isinstance(header, dict) or set(header) != {"target", "chat", "part", "size"}:
+            raise ValueError("invalid_delivery")
         size = header["size"]
         part = header["part"]
-        if (header["chat"] != self.chat or type(size) is not int or part not in ("text", "image", "photo")
+        if (header["chat"] != self.chat or type(size) is not int or not access.gateway_part_allowed(header["target"], part)
                 or not 0 < size <= (32768 if part == "text" else 10 * 1024 * 1024)):
             raise ValueError("invalid_delivery")
         data = await reader.readexactly(size)

@@ -39,6 +39,13 @@ Rust 默认 860 项、全功能 875 项通过，两个适配器编译检查与�
 
 本次欢迎卡 58 项、申请桥 28 项通过。所有投递用例均使用模拟发送器，未向真实群投递。
 
+## 常驻连接复核
+
+[同步后的评审][review2]指出常驻连接允许混用其他目标，接收端也缺少业务约定的消息头上限。配置加载时拒绝混合目标，发送与接收时都要核对内部目标与消息类型。接收器对消息头单独限制为 1024 字节，正文仍按原规则读取。
+
+补充验证同一群配置、调用身份、拒绝超长或不完整消息头，以及拒绝异常请求后仍能交付正常内容。模拟网关正确接收三段通知和超过 1
+KiB 的原照片。欢迎卡 60 项、申请桥 28 项通过。
+
 ## 评审中断
 
 [首次评审][review]在执行步骤前因同一并发组有等待请求被取消。同一时间有 Vercel 预览评论触发的[评论事件][comment]，其任务被跳过。取消记录没有直接给出替代请求编号。
@@ -47,5 +54,7 @@ Rust 默认 860 项、全功能 875 项通过，两个适配器编译检查与�
 
 [review]:
   https://github.com/qintopia-agent-studio/qintopia-agent-os/actions/runs/51920762907/job/160527196479
+[review2]:
+  https://github.com/qintopia-agent-studio/qintopia-agent-os/actions/runs/51931560586
 [comment]:
   https://github.com/qintopia-agent-studio/qintopia-agent-os/actions/runs/51920770152

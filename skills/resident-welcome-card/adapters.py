@@ -15,7 +15,7 @@ import warnings
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
 
-from profile_access import identifier, peer_uid, private_file, unique_json
+from profile_access import GATEWAY_RULES, gateway_part_allowed, identifier, peer_uid, private_file, unique_json
 from service import MAX_CARD_BYTES, PhotoTooLarge, WelcomeError, png_hash
 
 
@@ -446,15 +446,18 @@ class RegisteredWeComSender:
             manual = route.get("manual_delivery")
             require(manual in (None, "operations", "requested_media", "automatic"))
             if route.get("internal_only") is True:
-                require(self.gateway and manual and profiles == (["intake"] if manual == "automatic" else ["silaoshi"]))
+                require(self.gateway and manual and GATEWAY_RULES.get(logical_name) == manual
+                        and profiles == (["intake"] if manual == "automatic" else ["silaoshi"]))
                 cutoff = route.get("created_after_ms")
                 if manual == "automatic":
-                    require(logical_name == "internal-auto" and type(cutoff) is int and cutoff >= 1_700_000_000_000)
+                    require(type(cutoff) is int and cutoff >= 1_700_000_000_000)
                 self.internal_routes[logical_name] = cutoff
             else:
-                require(manual != "automatic")
+                require(self.gateway is None and manual != "automatic")
             if manual:
                 self.manual_routes[logical_name] = manual
+        if self.gateway is not None:
+            require(len({route[:2] for route in self.routes.values()}) == 1)
         for target in self.manual_routes:
             destination = self.routes[target][:2]
             require(all(name in self.manual_routes for name, route in self.routes.items() if route[:2] == destination))
@@ -470,9 +473,9 @@ class RegisteredWeComSender:
 
     def __call__(self, target, part, content, attempt_id):
         require(target in self.routes and part in ("image", "text", "photo"), "permission_denied")
-        _, chat_id, _, programs = self.routes[target]
         if self.gateway is not None:
-            return self.send_gateway(chat_id, part, content)
+            return self.send_gateway(target, part, content)
+        _, chat_id, _, programs = self.routes[target]
         script, approved = programs["image" if part == "photo" else part]
         require(not script.is_symlink() and hashlib.sha256(script.read_bytes()).hexdigest() == approved,
                 "incomplete_configuration")
@@ -517,7 +520,9 @@ class RegisteredWeComSender:
                 "operation_unavailable")
         return str(message_id)
 
-    def send_gateway(self, chat, part, content):
+    def send_gateway(self, target, part, content):
+        require(target in self.internal_routes and gateway_part_allowed(target, part), "permission_denied")
+        chat = self.routes[target][1]
         if part == "text":
             require(isinstance(content, str) and 0 < len(content) <= 8192 and "\x00" not in content)
             data = content.encode()
@@ -527,7 +532,7 @@ class RegisteredWeComSender:
                 png_hash(content)
             check_wecom_photo_size(content.stat().st_size)
             data = content.read_bytes()
-        header = {"chat": chat, "part": part, "size": len(data)}
+        header = {"target": target, "chat": chat, "part": part, "size": len(data)}
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(95)
             sock.connect(self.gateway["socket"])
@@ -550,5 +555,4 @@ def build_adapters(config):
     sender = RegisteredWeComSender(config.get("wecom"))
     if sender.internal_routes:
         require(store.hermes_home is not None)
-        require(len({route[:2] for name, route in sender.routes.items() if name in sender.internal_routes}) == 1)
     return store, store.render, sender

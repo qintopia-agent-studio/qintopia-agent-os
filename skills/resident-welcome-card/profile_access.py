@@ -13,6 +13,8 @@ import struct
 
 TOOL = "qintopia_welcome_card"
 FRAME_LIMIT = 8192
+GATEWAY_HEADER_LIMIT = 1024
+GATEWAY_RULES = {"internal-auto": "automatic", "internal-ops": "operations", "internal-media": "requested_media"}
 PROFILE = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
 APPLICATION = re.compile(r"rec[A-Za-z0-9]{1,100}\Z")
 TOKEN = re.compile(r"[0-9a-f]{64}\Z")
@@ -71,6 +73,12 @@ def peer_uid(sock):
 
 def identifier(value):
     return isinstance(value, str) and 1 <= len(value) <= 240 and all(c.isprintable() for c in value)
+
+
+def gateway_part_allowed(target, part):
+    if not isinstance(target, str) or target not in GATEWAY_RULES:
+        return False
+    return part in (("image", "photo") if GATEWAY_RULES[target] == "requested_media" else ("text", "image"))
 
 
 def arguments(value):

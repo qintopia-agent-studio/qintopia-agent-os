@@ -144,6 +144,8 @@
 
 双方核对对端 UID，不配置脚本。
 
+服务与网关从同一版本切换。每次投递都要核对业务目标、固定群和内容类型，消息头含换行最多 1024 字节。超长、缺少换行或目标不符时拒绝投递，按原回执核对。
+
 核对固定 Hermes 版本的主动文字、图片上传与图片投递方法，核对实际群允许主动发送。
 
 缺少回执停办，禁止降级为另建连接。
@@ -152,7 +154,7 @@
 
 在 wecom.targets 分别设置 internal-auto、internal-ops、internal-media，同一登记 namespace 与 conversation_ref。
 
-均设 internal_only=true。
+均设 internal_only=true。常驻连接只接受以下三类内部目标，不能混入普通投递目标。自动和运营办理只交付文字或卡片，索取入口只交付卡片或原照片。
 
 manual_delivery 依次为 automatic、operations、requested_media。
 
