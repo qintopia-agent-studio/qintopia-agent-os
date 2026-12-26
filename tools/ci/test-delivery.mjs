@@ -38,6 +38,32 @@ assert.equal(
   "all"
 );
 assert.equal(plan(["README.md"], true).business, "all");
+const morning = "workflows/erhua-morning-brief/tests/fixtures/qunmind-ai-report.md";
+const comfort = "workflows/comfort-reminder/tests/test_journal.py";
+const testUnion = "comfort-reminder erhua-morning-brief";
+assert.equal(plan([morning]).business, "erhua-morning-brief");
+assert.equal(plan([morning, comfort, morning, "docs/README.md"]).business, testUnion);
+assert.equal(plan([comfort, morning]).business, testUnion);
+assert.equal(
+  plan([comfort, morning, "workflows/comfort-reminder/ledger.py"]).business,
+  "all"
+);
+for (const shared of [
+  "tools/testing/lib.mjs",
+  "runtime/sidecar/fixtures/sample.md",
+  "runtime/postgres/next.sql",
+  "workflows/mystery/tests/fixtures/input.md",
+  ".github/workflows/ci.yml",
+  "skills/qiwe/adapter.py",
+  "unknown",
+]) {
+  const p = plan([comfort, morning, shared]);
+  assert.equal(p.business, "all");
+  assert.equal(p.heavy, true);
+}
+assert.equal(plan([morning, comfort], true).business, "all");
+assert.equal(plan([comfort, "skills/qiwe/adapter.py"]).recovery, true);
+assert.throws(() => plan(["runtime/sidecar/a.rs\nREADME.md"]));
 const ci = read("ci");
 assert.equal(ci.jobs.business.permissions.contents, "read");
 assert.equal(ci.jobs.business.steps.at(-1).if, "always()");
@@ -249,6 +275,42 @@ for (const [tier, full, runtime, exit] of [
   });
   assert.equal(r.status, exit);
 }
+const runSelection = ci.jobs.business.steps.find(
+  (s) => s.name === "Run selected business tests"
+).run;
+function runSuites(feature, fail = "", code = "2") {
+  return spawnSync(
+    "bash",
+    [
+      "-ec",
+      'pnpm() { echo "$*"; if [[ "$*" == "$FAIL" ]]; then return "$CODE"; fi; }\n' +
+        runSelection,
+    ],
+    { encoding: "utf8", env: { FEATURE: feature, FAIL: fail, CODE: code } }
+  );
+}
+const suites = testUnion
+  .split(" ")
+  .map((feature) => "test:business -- --feature " + feature);
+for (const [input, expected] of [
+  ["all", ["test:business"]],
+  ["comfort-reminder", suites.slice(0, 1)],
+  [testUnion, suites],
+]) {
+  const actual = runSuites(input);
+  assert.equal(actual.status, 0, actual.stderr);
+  assert.deepEqual(actual.stdout.trim().split("\n"), expected);
+  for (const command of expected) {
+    const failed = runSuites(input, command);
+    assert.equal(failed.status, 2);
+    assert.deepEqual(failed.stdout.trim().split("\n"), expected);
+  }
+}
+const cancelled = runSuites(testUnion, suites[0], "130");
+assert.equal(cancelled.status, 130);
+assert.equal(cancelled.stdout.trim(), suites[0]);
+for (const bad of ["", " ", "none", "unknown\nall", "all *"])
+  assert.notEqual(runSuites(bad).status, 0);
 const light = ci.jobs["check-light"].steps.find((s) => s.name === "Light check").run;
 for (const [tier, packages, commands] of [
   [
@@ -293,6 +355,35 @@ try {
   const git = (...args) =>
     execFileSync("git", args, { cwd: scratch, encoding: "utf8" }).trim();
   git("init", "-q");
+  const bodyStep = ci.jobs.changes.steps.find((s) => s.name === "Validate PR body");
+  const template = fs.readFileSync(".github/PULL_REQUEST_TEMPLATE.md", "utf8");
+  const completed = template
+    .replaceAll("- [ ] ", "- [x] ")
+    .replace("## Summary\n", "## Summary\n\nExample\n")
+    .replace("Branch:", "Branch: ci/example")
+    .replace("```text\n\n", "```text\npnpm check\n")
+    .replace("Notes:", "Notes: local only");
+  const eventFile = path.join(scratch, "event.json");
+  for (const [body, code] of [
+    ["", 1],
+    [template, 1],
+    [completed, 0],
+  ]) {
+    fs.writeFileSync(
+      eventFile,
+      JSON.stringify({ action: "edited", pull_request: { body } })
+    );
+    const run = spawnSync("bash", ["-ec", bodyStep.run], {
+      env: {
+        ...process.env,
+        GITHUB_EVENT_NAME: "pull_request",
+        GITHUB_EVENT_PATH: eventFile,
+      },
+      encoding: "utf8",
+    });
+    assert.equal(run.status, code, run.stderr);
+  }
+  fs.unlinkSync(eventFile);
   const commit = () => {
     git("add", "-A");
     git(
@@ -323,6 +414,55 @@ try {
   assert.notEqual(detect(a, "0".repeat(40)).status, 0);
   fs.writeFileSync(path.join(scratch, "fix.rs"), "fix");
   const c = commit();
+
+  // A gitlink change must stay visible in both the PR and follow-up inventories,
+  // even if the checkout normally ignores submodules.
+  const commitIndex = (parent) =>
+    git(
+      "-c",
+      "user.name=CI",
+      "-c",
+      "user.email=ci@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "commit-tree",
+      git("write-tree"),
+      "-p",
+      parent,
+      "-m",
+      "fixture"
+    );
+  git("config", "diff.ignoreSubmodules", "all");
+  const pointer = (oid) =>
+    git("update-index", "--add", "--cacheinfo", "160000," + oid + ",extension");
+  pointer(a);
+  const linkBase = commitIndex(c);
+  git(
+    "update-index",
+    "--add",
+    "--cacheinfo",
+    "100644," + git("rev-parse", c + ":fix.rs") + ",README.md"
+  );
+  const linkPrior = commitIndex(linkBase);
+  pointer(b);
+  const linkHead = commitIndex(linkPrior);
+  const linkPlan = JSON.parse(
+    execFileSync(
+      process.execPath,
+      [
+        path.resolve("tools/ci/review-scope.mjs"),
+        linkBase,
+        linkHead,
+        linkBase + ".." + linkPrior,
+      ],
+      { cwd: scratch, encoding: "utf8" }
+    )
+  );
+  assert.deepEqual(linkPlan.all, ["README.md", "extension"]);
+  assert.deepEqual(linkPlan.priority, ["extension"]);
+  assert.match(detect(linkBase, linkHead).stdout, /heavy=true/);
+  git("read-tree", c);
+
   const head = (previous, guide) =>
     JSON.parse(
       execFileSync(
@@ -393,7 +533,7 @@ try {
         c +
         "\n⚠️ **Review coverage:** omitted:\n- `" +
         path +
-        "`<hr>\n" +
+        "`<hr>\n\n- Follow-up note\n" +
         state.replace("[]", JSON.stringify([path]))
     ).report;
     assert.equal(report.headMatches, true);
@@ -477,20 +617,7 @@ try {
     cwd: scratch,
     input: files.map((name) => "100644 " + blob + "\t" + name + "\0").join(""),
   });
-  const large = git(
-    "-c",
-    "user.name=CI",
-    "-c",
-    "user.email=ci@example.invalid",
-    "-c",
-    "commit.gpgsign=false",
-    "commit-tree",
-    git("write-tree"),
-    "-p",
-    c,
-    "-m",
-    "long paths"
-  );
+  const large = commitIndex(c);
   const list = JSON.parse(
     execFileSync(
       process.execPath,
@@ -499,6 +626,7 @@ try {
     )
   );
   assert.deepEqual(list.all, files);
+  assert.match(detect(c, large).stdout, /heavy=true/);
 
   for (const stale of [
     prefix + b + "\n**Review coverage:** missed\n- old.rs\n",
@@ -521,25 +649,13 @@ try {
       )
     ),
   });
-  const invalid = git(
-    "-c",
-    "user.name=CI",
-    "-c",
-    "user.email=ci@example.invalid",
-    "-c",
-    "commit.gpgsign=false",
-    "commit-tree",
-    git("write-tree"),
-    "-p",
-    large,
-    "-m",
-    "invalid path"
-  );
+  const invalid = commitIndex(large);
   const badNames = spawnSync(
     process.execPath,
     [path.resolve("tools/ci/review-scope.mjs"), large, invalid],
     { cwd: scratch, encoding: "utf8" }
   );
+  assert.notEqual(detect(large, invalid).status, 0);
   assert.equal(badNames.stdout, "");
   assert.notEqual(badNames.status, 0);
   assert.match(badNames.stderr, /ERR_ENCODING_INVALID_ENCODED_DATA|utf-8/i);

@@ -38,6 +38,12 @@ under the worktree lifecycle rules. This cadence does not waive required checks 
 authorize merge, Release publication, deployment, or external messages. Test scope
 follows behavior risk and affected contracts, not a fixed time budget.
 
+Complete the PR template before opening the PR. Put evolving run details in the
+versioned test report so they travel with the fix. Update the PR description when scope,
+risks, validation or rollback instructions change. A push already requests a new review
+and CI run. Avoid editing the description just to repeat a commit SHA or a passing
+result.
+
 ## Programming Agent Read Order
 
 For Codex, Claude Code, or another programming agent:

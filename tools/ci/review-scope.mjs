@@ -1,29 +1,17 @@
-import { execFileSync } from "node:child_process";
+import { git, changedPaths } from "./changed-paths.mjs";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-// A path containing invalid bytes must not alias another path in the inventory.
-const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-const git = (...args) =>
-  utf8.decode(
-    execFileSync("git", args, {
-      stdio: ["ignore", "pipe", "pipe"],
-      maxBuffer: 32 * 1024 * 1024,
-    })
-  );
+const utf8 = new TextDecoder("utf-8", { fatal: true });
 const commit = (ref) =>
   git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").trim();
-const names = (base, head) =>
-  git("diff", "--no-relative", "--no-renames", "--name-only", "-z", base, head, "--")
-    .split("\0")
-    .slice(0, -1);
 
 // A previous head only sets reading order. Always enumerate the whole PR.
 export function scope(baseRef, headRef, previousRef) {
   const base = commit(baseRef),
     head = commit(headRef);
   const fork = git("merge-base", base, head).trim();
-  const all = names(fork, head);
+  const all = changedPaths(fork, head);
   if (!all.length) throw Error("Empty PR diff");
   let priority = all;
   const previous = /^([a-f0-9]{40})\.\.([a-f0-9]{40})$/.exec(previousRef ?? "");
@@ -34,7 +22,7 @@ export function scope(baseRef, headRef, previousRef) {
         git("merge-base", old, head).trim() === old &&
         git("merge-base", base, old).trim() === fork
       ) {
-        const changes = names(old, head);
+        const changes = changedPaths(old, head);
         if (changes.length) priority = changes;
       }
     } catch {
@@ -102,11 +90,13 @@ export function coverage(guide, head) {
     for (const line of lines) {
       if (!line.trim()) continue;
       if (!line.trim().startsWith("- ")) break;
-      const display = line.trim().slice(2).replace(/<hr>$/, "");
+      const item = line.trim().slice(2);
+      const display = item.replace(/<hr\s*\/?>$/i, "");
       const span = /^(`+)([^`].*?)\1$/.exec(display);
       let name = span?.[2] ?? display;
       if (span && name.startsWith(" ") && name.endsWith(" ")) name = name.slice(1, -1);
       entries.push({ name, display });
+      if (display !== item) break;
     }
     add(reason, entries);
   }
