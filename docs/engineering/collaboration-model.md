@@ -16,7 +16,8 @@ Claude Code. The collaboration model is intentionally git-first and CI-backed.
 8. Commit with a Conventional Commits message such as `feat: add weather skill` or
    `fix: resolve qintopia-tools skill path`.
 9. Update the current roadmap or package docs when future direction changes.
-10. Open a PR with validation results and production-boundary notes.
+10. Use the [review checklist](pr-agent-review.md#一轮处理完整问题) before pushing. Open
+    a PR with validation results and production-boundary notes.
 11. Before merge, read the complete Reviewer Guide, reviews, conversation comments, and
     inline threads for the latest head SHA; resolve or explicitly disposition every
     security and recommended review item.

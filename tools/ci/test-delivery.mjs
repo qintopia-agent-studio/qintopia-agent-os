@@ -321,6 +321,34 @@ try {
   assert.match(detect(a, b).stdout, /heavy=true/);
   assert.notEqual(detect(a, a).status, 0);
   assert.notEqual(detect(a, "0".repeat(40)).status, 0);
+  fs.writeFileSync(path.join(scratch, "fix.rs"), "fix");
+  const c = commit();
+  const head = (previous, guide) =>
+    JSON.parse(
+      execFileSync(
+        process.execPath,
+        [path.resolve("tools/ci/review-scope.mjs"), a, c, previous, "--guide"],
+        { cwd: scratch, input: guide, encoding: "utf8" }
+      )
+    );
+  const prefix = "<!-- pr-agent:review:full -->\n/commit/";
+  const result = head(
+    b,
+    prefix + c + "\n**Review coverage:** files missing:\n- `fix.rs`\n"
+  );
+  assert.deepEqual(result.all, ["fix.rs", "notes.md", "runtime/postgres/x.sql"]);
+  assert.deepEqual(result.priority, ["fix.rs"]);
+  assert.deepEqual(result.report.gaps[0].paths, ["`fix.rs`"]);
+  assert.equal(result.report.identified, true);
+  assert.match(head(b, prefix + b).report.action, /Inspect all/);
+  assert.match(head(b, prefix + c + "\n... and 12 more").report.action, /Inspect all/);
+  const agent = read("pr-agent");
+  const group = agent.concurrency.group;
+  assert.match(group, /github\.event_name/);
+  assert.match(group, /github\.event\.pull_request\.number/);
+  const env = agent.jobs["pr-agent"].steps.find((s) => s.name === "Run PR-Agent").env;
+  assert.equal(env["config.max_model_tokens"], env["config.custom_model_max_tokens"]);
+  assert.match(env["config.max_model_tokens"], /PR_AGENT_CUSTOM_MODEL_MAX_TOKENS/);
 } finally {
   fs.rmSync(scratch, { recursive: true, force: true });
 }

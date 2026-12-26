@@ -17,8 +17,8 @@ on:
 
 concurrency:
   group:
-    ${{ github.workflow }}-${{ github.event.pull_request.number ||
-    github.event.issue.number || github.ref }}
+    ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number
+    || github.event.comment.id || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -121,8 +121,10 @@ jobs:
           PR_AGENT_CONFIG_BRANCH: ${{ github.head_ref || github.ref_name }}
           config.model: ${{ vars.PR_AGENT_MODEL }}
           config.response_language: "zh-CN"
+          config.max_model_tokens:
+            ${{ vars.PR_AGENT_CUSTOM_MODEL_MAX_TOKENS || '160000' }}
           config.custom_model_max_tokens:
-            ${{ vars.PR_AGENT_CUSTOM_MODEL_MAX_TOKENS || '32000' }}
+            ${{ vars.PR_AGENT_CUSTOM_MODEL_MAX_TOKENS || '160000' }}
           github_action_config.auto_review: "true"
           github_action_config.auto_describe: "false"
           github_action_config.auto_improve: "false"

@@ -1,0 +1,20 @@
+# 2026-12-27 PR 评审覆盖与复审
+
+[每日新闻评审][log]估算 133,012 tokens，超过 32,000 的上限。 `7be97a3d`
+的 54 个文件中有 49 个被评审器列为未分析源码差异。后续指出的[确认断言][confirm]和[日期断言][dates]均可追溯到首版。
+[另一次中断](2026-12-26-pr814-review-interruption.md)发生在同一 PR 的并发组内。
+
+负责人同意按平衡方案先改善评审。沿用既有模型、六个工作流、检查名和权限。仅调大评审输入和发现上限、开启有界分批并隔离评论事件。
+[本地清单与复审规则](../engineering/pr-agent-review.md#一轮处理完整问题)覆盖跨目录移动、删除和工具遗漏。评审结论由维护者核实。只有实际阅读和验证能补足遗漏。
+
+本地用上述提交和当时的报告回放，清单保留全部 54 个文件，相对上一版优先列出 4 个变更文件，识别出 49 个遗漏。模拟删除、跨目录移动、旧报告及列表截短的
+`pnpm tools:ci:check` 通过。这里只复原范围，未重新调用模型审查旧版。
+
+验收时比较同类规模的报告、日志、评审轮次和耗时。模型回退、用量和费用须有对应证据。如中转站不接受预算，降低仓库变量，复查当次真实输入和覆盖。整体可撤销本次 PR，不涉及生产部署、密钥或业务数据。
+
+[log]:
+  https://github.com/qintopia-agent-studio/qintopia-agent-os/actions/runs/51978724793/job/160710012114
+[confirm]:
+  https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/817#discussion_r5061766376
+[dates]:
+  https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/817#discussion_r5061766382
