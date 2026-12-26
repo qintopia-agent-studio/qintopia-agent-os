@@ -199,8 +199,18 @@ class FeishuWelcomeStore:
                     material[key] = material_text(fields.get(key))
                 except WelcomeError:
                     material[key] = ""
+        # Compare the archive's input fingerprint without downloading a photo or
+        # passing its token to Erhua. Use the application's original cell order.
+        revision = None
+        if consent:
+            photos = attachment_cells(fields.get(self.photo_field))
+            revision = self.intake.fingerprint({"consent": True, "material": {key: material[key] for key in CARD_FIELDS},
+                                                "photo_token": photos[0][0] if photos else None})
         return {"consent": consent, "material": material, "field_hash": observed["field_hash"],
-                "resource_sha256": self.resource_sha256}
+                "resource_sha256": self.resource_sha256, "card_material": revision}
+
+    def arrival_attachments(self, record):
+        return [hashlib.sha256(token.encode()).hexdigest() for token, _ in self._field_files(record, self.card_field)]
 
     def application_notice(self, record):
         fields, observed = self._read_row(record)

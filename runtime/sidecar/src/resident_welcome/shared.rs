@@ -538,6 +538,10 @@ async fn begin_send(
         .bind(b.get::<&str,_>("source_instance")).bind(b.get::<&str,_>("property_id")).bind(r.namespace.as_deref()).bind(r.conversation.as_deref())
         .fetch_optional(&mut **tx).await?.ok_or_else(||anyhow!("approval_required"))?;
     let target: Uuid = target_row.get("id");
+    ensure!(
+        !super::arrival::owns_building(tx, case, target).await?,
+        "approval_required"
+    );
     if let Some(status) =
         manual::existing(tx, scope.binding, b.get("application_id"), target, part).await?
     {

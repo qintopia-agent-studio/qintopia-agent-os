@@ -46,8 +46,8 @@ pub(super) async fn archive(
     r: &Request,
 ) -> Result<Value> {
     check(r)?;
-    let app: Uuid = sqlx::query_scalar(
-        "SELECT a.id FROM qintopia_agent_os.application_intake_states i
+    let application = sqlx::query(
+        "SELECT a.id,a.revision,a.consent_version FROM qintopia_agent_os.application_intake_states i
         JOIN qintopia_agent_os.welcome_applications a ON a.id=i.application_id
         WHERE i.binding_id=$1 AND i.tenant_key=$2 AND i.resource_alias=$3 AND i.record_ref=$4
         AND a.valid AND a.consent_active AND a.field_hash=$5 FOR SHARE OF i,a",
@@ -60,6 +60,7 @@ pub(super) async fn archive(
     .fetch_optional(&mut **tx)
     .await?
     .ok_or_else(|| anyhow!("source_changed"))?;
+    let app: Uuid = application.get("id");
     let key = key(scope, app, r);
     let work = if r.operation == "open" {
         create_profile_work(
@@ -78,6 +79,8 @@ pub(super) async fn archive(
         WHERE id=$1 AND idempotency_key=$2 AND work_item_type='welcome_card' AND status IN ('processing','completed') FOR UPDATE")
         .bind(work).bind(key).fetch_optional(&mut **tx).await?.ok_or_else(||anyhow!("source_changed"))?;
     let mut state = row.get::<Option<Value>, _>("state").unwrap_or(Value::Null);
+    let source = json!({"revision":application.get::<i64,_>("revision"),"consent_version":application.get::<i64,_>("consent_version"),
+        "field_hash":r.field_hash,"material":r.material,"template":r.template});
     if r.operation == "open" {
         let known = known_attachments(tx, scope, app, &r.resource).await?;
         return Ok(
@@ -95,7 +98,7 @@ pub(super) async fn archive(
     );
     let result = match r.operation.as_str() {
         "register" if state.is_null() => {
-            state = json!({"binding":scope.binding,"application":app,"resource":r.resource,"artifact":Uuid::new_v4(),"status":"prepared","digest":hash});
+            state = json!({"binding":scope.binding,"application":app,"resource":r.resource,"source":source,"artifact":Uuid::new_v4(),"status":"prepared","digest":hash});
             json!({"upload_status":"prepared"})
         }
         "begin_upload" if state["status"] == "prepared" => {

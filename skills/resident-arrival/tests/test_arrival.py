@@ -58,6 +58,10 @@ class Source:
         self.material = {"花名": "小禾", "自我介绍": "喜欢散步，希望认识新朋友。", "兴趣爱好是": "阅读"}
         self.consent = True
         self.png = PNG
+        self.attachments = []
+
+    def arrival_attachments(self, record):
+        return self.attachments
 
     def arrival_material(self, record):
         assert record == "recArrivalA"
@@ -102,13 +106,15 @@ class ServiceTests(unittest.TestCase):
         self.provider, self.sender = Source(), Sender()
 
     def service(self, responses):
+        if responses[0][1].get("card"):
+            self.provider.attachments = [digest(TOKEN.encode())]
         ledger = ScriptedLedger(responses)
         return ArrivalService(ledger, self.provider, self.sender, self.temp.name), ledger
 
     @staticmethod
-    def grant(building=None, target=None):
+    def grant(building=None, target=None, *, formal=False, conversation=None):
         if building is not None:
-            assert building == "一栋" and target == TARGET
+            assert building == "一栋" and target == TARGET and conversation == TURN["chat_id"]
         return "erhua"
 
     def test_no_card_sends_only_date_and_public_text(self):
@@ -165,6 +171,32 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(service.process(CASE, self.grant)["status"], "unknown")
         self.assertEqual(len(self.sender.calls), 1)
         self.assertEqual(ledger.calls[-1][1]["outcome"], "unknown")
+
+    def test_unknown_or_unreadable_attachment_is_never_treated_as_empty(self):
+        for situation in ("unknown", "unreadable", "ambiguous", "stale_material"):
+            c = context(card=situation in ("ambiguous", "stale_material"))
+            service, ledger = self.service([("context", c)])
+            if situation == "stale_material":
+                c["card"]["material"] = "a" * 64
+            values = self.provider.attachments + [digest(TOKEN.encode())] if situation != "stale_material" else self.provider.attachments
+            failure = OSError() if situation == "unreadable" else None
+            with patch.object(self.provider, "arrival_attachments", return_value=values, side_effect=failure):
+                with self.assertRaises(ArrivalError):
+                    service.process(CASE, self.grant)
+            self.assertEqual([op for op, _ in ledger.calls], ["context"])
+        self.assertFalse(self.sender.calls)
+
+    def test_formal_waits_for_card_and_for_both_approvals(self):
+        grant = lambda *args, **kwargs: "erhua"
+        for has_card in (False, True):
+            c = {**context(card=has_card), "phase": "formal"}
+            calls = [("context", c)]
+            if has_card:
+                calls.append(("prepare_formal", {"status": "awaiting_approval"}))
+            service, ledger = self.service(calls)
+            self.assertEqual(service.process(CASE, grant)["status"], "awaiting_approval" if has_card else "awaiting_card")
+            self.assertFalse(ledger.responses)
+        self.assertFalse(self.sender.calls)
 
     def test_changed_card_bytes_do_not_send(self):
         self.provider.png = PNG + b"changed"
@@ -231,7 +263,9 @@ class ProfileTests(unittest.TestCase):
         grant = Grant(self.grants_path, "erhua", os.geteuid(), self.token, TURN)
         other = Grant(self.grants_path, "silaoshi", os.geteuid(), self.other_token, TURN)
         worker = Grant(self.grants_path, "erhua", worker=True)
-        self.assertEqual(grant("一栋", TARGET), "erhua")
+        self.assertEqual(grant("一栋", TARGET, conversation=TURN["chat_id"]), "erhua")
+        with self.assertRaises(PermissionError):
+            grant("一栋", TARGET, conversation="other-group")
         with self.assertRaises(PermissionError):
             grant("二栋", TARGET)
         self.config["profiles"]["erhua"]["enabled"] = False
@@ -322,9 +356,41 @@ class ProfileTests(unittest.TestCase):
     def test_forged_profile_token_and_model_destinations_rejected(self):
         with self.assertRaises(PermissionError):
             Grant(self.grants_path, "silaoshi", os.geteuid(), self.token, TURN)()
-        for extra in ("profile", "target", "text", "artifact", "path", "url"):
+        for extra in ("profile", "target", "text", "artifact", "path", "url", "phase", "chat_id", "receipt", "approved"):
             with self.assertRaises(ValueError):
                 arguments({"case_ref": CASE, extra: "caller-selected"})
+
+    def test_other_group_blocked_before_refresh_even_with_both_routes(self):
+        other = str(UUID(int=22))
+        self.config["profiles"]["erhua"]["routes"]["二栋"] = other
+        self.save()
+        sender = Sender()
+        sender.target_binding = lambda target, profile: ("simulated-qiwe", "other-group")
+        ledger = ScriptedLedger([("context", {**context(), "conversation": "other-group",
+            "building": "二栋", "target": other})])
+        service = ArrivalService(ledger, Source(), sender, self.root, refresh_stale=True)
+        host = ArrivalHost(self.grants_path, service)
+        envelope = {"version": 1, "profile": "erhua", "turn": TURN,
+                    "arguments": {"case_ref": CASE}, "token": self.token}
+        with patch.object(service.provider, "arrival_material") as read:
+            self.assertEqual(host.invoke(envelope, os.geteuid()), {"ok": False, "error": "not_authorized"})
+            read.assert_not_called()
+        self.assertEqual([name for name, _ in ledger.calls], ["context"])
+        self.assertEqual(sender.calls, [])
+
+    def test_untrusted_host_cannot_claim_complete_or_supply_instructions(self):
+        sent = {"image": "sent", "text": "sent"}
+        valid = {"phase": "formal", "status": "complete", "parts": sent}
+        for result in ({"status": "complete", "parts": sent}, dict(valid, phase="other"),
+                       dict(valid, parts={"image": "sent"}), dict(valid, parts={**sent, "text": "unknown"}),
+                       dict(valid, instructions="post again"), dict(valid, status="pending"),
+                       {"phase": "preview", "status": "awaiting_approval", "parts": {}}):
+            with self.subTest(result=result), patch("arrival_access.host_frame",
+                    return_value={"ok": True, "result": result}) as transport:
+                with self.assertRaisesRegex(ValueError, "host_result_unconfirmed"):
+                    request_host({"case_ref": CASE}, "erhua", TURN, socket_path="unused",
+                                 server_uid=os.geteuid(), credential_file=self.credential)
+                transport.assert_called_once()
 
     def test_same_profile_mount_unmount_remount_through_socket(self):
         spec = importlib.util.spec_from_file_location("arrival_plugin_test", ROOT / "__init__.py")
@@ -356,9 +422,22 @@ class ProfileTests(unittest.TestCase):
             first = Registry()
             plugin.register(first)
             self.assertIn("qintopia_resident_arrival", first.tools)
-            first_result = json.loads(first.tools["qintopia_resident_arrival"]({"case_ref": CASE}))
+            tool = first.tools["qintopia_resident_arrival"]
+            # These are proposed arguments from a simulated plan. No natural
+            # language parsing or keyword trigger is under test.
+            for invalid in ({}, {"case_ref": "小禾"}, {"case_ref": [CASE]}, {"case_ref": CASE, "phase": "formal"},
+                            {"case_ref": CASE, "chat_id": TURN["chat_id"]}, {"case_ref": CASE, "approved": True}):
+                self.assertEqual(json.loads(tool(invalid)), {"ok": False, "error": "invalid_arguments"})
+            self.assertFalse(ledger.calls)
+            first_result = json.loads(tool({"case_ref": CASE}))
             self.assertTrue(first_result.get("ok"), first_result)
-            self.assertEqual(first_result["result"]["status"], "complete")
+            self.assertEqual(first_result["result"], {
+                "phase": "preview", "status": "complete", "parts": {"image": "sent", "text": "sent"}})
+            variables["HERMES_SESSION_MESSAGE_ID"].set("another-simulated-turn")
+            variables["HERMES_SESSION_USER_ID"].set("same-name-different-operator")
+            self.assertEqual(json.loads(tool({"case_ref": CASE})), {"ok": False, "error": "not_authorized"})
+            self.assertEqual(len(ledger.calls), 1)
+            variables["HERMES_SESSION_USER_ID"].set(TURN["sender_id"])
             os.environ["QINTOPIA_RESIDENT_ARRIVAL_TOOL_ENABLE"] = "0"
             self.config["profiles"]["erhua"]["enabled"] = False
             self.save()

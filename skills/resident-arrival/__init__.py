@@ -60,9 +60,130 @@ def handle(arguments, **_):
 def register(ctx):
     if not enabled():
         return
-    description = "按已登记的排房事项发送入住预告或补发对应原卡。无卡先发文字；不制卡、不改卡、不额外发原照片。"
+    description = "办理唯一确定的住宿事项，可能向对应楼栋发消息。仅明确要求按现行规则办理时调用，查询、暂缓或未满足条件时不调用。后台核验阶段和本栋授权，两阶段分别转原卡。返回当前阶段及图文状态。"
     ctx.register_tool(name=access.TOOL, toolset="qintopia_resident_arrival", handler=handle, check_fn=enabled,
                       description=description, schema={"name": access.TOOL, "description": description, "parameters": {
                           "type": "object", "additionalProperties": False, "required": ["case_ref"],
                           "properties": {"case_ref": {"type": "string", "format": "uuid", "description": "已登记的本次住宿事项引用"}},
                       }})
+
+
+class ArrivalGateway:
+    """Private outlet on Erhua's connected QiWe loop. No model or webhook credentials cross it."""
+
+    def __init__(self, adapter, config_path):
+        self.adapter = adapter
+        self.config_path = config_path
+        config = access.unique_json(access.private_file(config_path))
+        self.path = Path(config["socket"])
+        self.uid = config["service_uid"]
+        self.guid = config["guid"]
+        self.routes = access.qiwe_targets(config)
+        self.hosts = config["media_hosts"]
+        self.active = False
+        if (not self.path.is_absolute() or self.path.resolve() != self.path
+                or type(self.uid) is not int or self.uid <= 0 or self.uid == os.geteuid()
+                or not isinstance(self.hosts, list) or not self.hosts
+                or any(not isinstance(h, str) or not h or h != h.lower() for h in self.hosts)):
+            raise ValueError("invalid_arrival_outlet")
+        parent = self.path.parent.stat()
+        if parent.st_uid != os.geteuid() or parent.st_mode & 0o027:
+            raise PermissionError("unsafe_gateway_directory")
+
+    @classmethod
+    async def connect(cls, adapter, config_path):
+        import asyncio
+        import socket
+        gateway = cls(adapter, config_path)
+        gateway.check()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            # Bind explicitly so startup cannot unlink another live service.
+            listener.bind(str(gateway.path))
+            os.chmod(gateway.path, 0o660)
+            gateway.identity = gateway.path.lstat()
+            gateway.server = await asyncio.start_unix_server(gateway.receive, sock=listener.dup(), limit=2048)
+        gateway.active = True
+        return gateway
+
+    async def stop(self):
+        self.active = False
+        self.server.close()
+        await self.server.wait_closed()
+        if self.path.exists() and os.path.samestat(self.identity, self.path.lstat()):
+            self.path.unlink()
+
+    def check(self):
+        config = access.unique_json(access.private_file(self.config_path))
+        q = self.adapter.qiwe
+        if (config["enabled"] is not True or config["socket"] != str(self.path)
+                or Path(os.getenv("HERMES_HOME", "")) != Path.home() / ".hermes/profiles/erhua"
+                or config["service_uid"] != self.uid or config["guid"] != self.guid or q.guid != self.guid
+                or not self.guid or not q.send_enabled or not q.webhook_auth_required or not q.webhook_auth_token
+                or config["media_hosts"] != self.hosts):
+            raise PermissionError("arrival_outlet_disabled")
+        return access.qiwe_targets(config)
+
+    async def receive(self, reader, writer):
+        import asyncio
+        try:
+            if access.peer_uid(writer.get_extra_info("socket")) != self.uid:
+                return
+            async with asyncio.timeout(120):
+                await self.dispatch(reader, writer)
+        except Exception:
+            # No positive reply is possible on an unconfirmed send. The host
+            # owns durable recovery and cannot switch to a fallback channel.
+            return
+        finally:
+            writer.close()
+
+    async def dispatch(self, reader, writer):
+        from hashlib import sha256
+        from uuid import UUID
+
+        header = access.unique_json(await reader.readline())
+        if not isinstance(header, dict):
+            raise ValueError("invalid_arrival_header")
+        target, chat = header["target"], header["chat"]
+
+        def check_route():
+            binding = (header["namespace"], chat)
+            if not self.active or self.routes.get(target) != binding or self.check().get(target) != binding:
+                raise PermissionError("arrival_target_denied")
+
+        check_route()
+        if set(header) == {"target", "namespace", "chat", "member_hash"}:
+            member_hash = header["member_hash"]
+            if not isinstance(member_hash, str) or not access.TOKEN.fullmatch(member_hash):
+                raise ValueError("invalid_member")
+            from datetime import datetime, timezone
+            observed = datetime.now(timezone.utc).isoformat()
+            if not await self.adapter.arrival_member_present(chat, member_hash):
+                raise PermissionError("current_target_membership_required")
+            check_route()
+            writer.write(json.dumps({"target": target, "member_hash": member_hash, "observed": observed}).encode() + b"\n")
+            await writer.drain()
+            return
+        if set(header) != {"target", "namespace", "chat", "part", "size", "attempt", "digest"}:
+            raise ValueError("invalid_arrival_header")
+        attempt = header["attempt"]
+        part, size = header["part"], header["size"]
+        if (part not in ("text", "image") or type(size) is not int or str(UUID(attempt)) != attempt
+                or not 0 < size <= (32768 if part == "text" else 10 * 1024 * 1024)):
+            raise ValueError("invalid_arrival_part")
+
+        data = await reader.readexactly(size)
+        if sha256(data).hexdigest() != header["digest"] or (part == "image" and not data.startswith(b"\x89PNG\r\n\x1a\n")):
+            raise ValueError("arrival_content_mismatch")
+
+        async def authorize():
+            check_route()
+            writer.write(json.dumps({"ready": attempt, "digest": header["digest"]}).encode() + b"\n")
+            await writer.drain()
+            if access.unique_json(await reader.readline()) != {"commit": attempt}:
+                raise PermissionError("arrival_not_committed")
+            check_route()
+
+        receipt = await self.adapter.send_resident_arrival(chat, part, data, attempt, self.hosts, authorize)
+        writer.write(json.dumps({"attempt": attempt, "receipt": access.confirmed_receipt(receipt)}).encode() + b"\n")
+        await writer.drain()

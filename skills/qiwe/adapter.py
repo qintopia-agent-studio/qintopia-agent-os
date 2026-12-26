@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import importlib.util
 import json
 import logging
 import os
@@ -89,6 +90,7 @@ try:
         QiWeImageCallbackBridge,
         classify_async_image_callback,
     )
+    from . import sensor_history_reply as media_transport
     from .sensor_history_reply import REPLY_TOOL, ChartReplies, PrivateChartTool, chart_digest, private_origin, reply_event
     from .passive_pipeline import PassiveEventPipeline, PassivePipelineConfig
     from .nats_capture import (
@@ -124,6 +126,7 @@ except ImportError:  # pragma: no cover - local tests import adapter.py directly
         QiWeImageCallbackBridge,
         classify_async_image_callback,
     )
+    import sensor_history_reply as media_transport
     from sensor_history_reply import REPLY_TOOL, ChartReplies, PrivateChartTool, chart_digest, private_origin, reply_event
     from nats_capture import (
         QiWeNatsCaptureConfig,
@@ -2137,6 +2140,7 @@ class QiWeAdapter(BasePlatformAdapter):
         self._nats_capture = self._build_nats_capture()
         self._image_callback_bridge = self._build_image_callback_bridge(config)
         self._chart_replies = ChartReplies()
+        self._arrival_gateway = None
         self._chart_tool = chart_tool
         self._comfort_tool = comfort_tool
         self._space_agent_completion = SpaceAgentCompletionServer.from_environment(llm)
@@ -2470,11 +2474,26 @@ class QiWeAdapter(BasePlatformAdapter):
         self._mark_connected()
         if self._chart_tool:
             self._chart_tool.attach(self)
+        # The optional building outlet is isolated from normal replies, reminders
+        # and chart delivery. No import or listener until explicitly configured.
+        config_path = os.getenv("QIWE_RESIDENT_ARRIVAL_CONFIG")
+        if config_path:
+            try:
+                source = Path(__file__).resolve().parents[1] / "resident-arrival" / "__init__.py"
+                spec = importlib.util.spec_from_file_location("_erhua_arrival", source)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                self._arrival_gateway = await module.ArrivalGateway.connect(self, config_path)
+            except Exception:
+                logger.error("[qiwe] resident arrival outlet unavailable")
         self._reminder_worker.start()
         logger.info("[qiwe] listening on %s:%s%s", self.qiwe.webhook_host, self.qiwe.webhook_port, self.qiwe.webhook_path)
         return True
 
     async def disconnect(self) -> None:
+        if self._arrival_gateway:
+            await self._arrival_gateway.stop()
+            self._arrival_gateway = None
         if self._comfort_tool:
             self._comfort_tool.clear()
         if self._chart_tool:
@@ -2559,6 +2578,57 @@ class QiWeAdapter(BasePlatformAdapter):
             return await super()._send_image_batch(event, *args, **kwargs)
         finally:
             reply_event.reset(token)
+
+    async def arrival_member_present(self, chat, member_hash):
+        q = self.qiwe
+        url = media_transport.https(q.api_url)
+        if (url.path != "/qiwe/api/qw/doApi" or url.query or not q.guid or not q.token or not q.send_enabled):
+            return False
+        body = {"method": "/room/batchGetRoomDetail", "params": {"guid": q.guid, "roomIdList": [chat]}}
+        async with ClientSession(timeout=ClientTimeout(total=15)) as http:
+            data = await media_transport.post(http, q.api_url, q.token, json=body, single_result=True)
+        rooms = data.get("roomList")
+        if not isinstance(rooms, list) or len(rooms) != 1 or not isinstance(rooms[0], dict):
+            return False
+        room = rooms[0]
+        if (_text(room.get("roomId") or room.get("room_id") or room.get("chatId") or room.get("id")) != chat
+                or room.get("guid", q.guid) != q.guid or not isinstance(room.get("memberList"), list)):
+            return False
+        return sum(1 for member in room["memberList"] if isinstance(member, dict)
+                   and type(member.get("userId")) in (str, int) and _text(member["userId"])
+                   and hashlib.sha256(_text(member["userId"]).encode()).hexdigest() == member_hash) == 1
+
+    async def send_resident_arrival(self, chat, part, data, attempt, hosts, authorize):
+        """Use the connected account and authenticated CDN callback, never a fallback reply."""
+        q = self.qiwe
+        url = media_transport.https(q.api_url)
+        if (url.path != "/qiwe/api/qw/doApi" or url.query or not q.guid or not q.token
+                or not q.send_enabled or not q.webhook_auth_required or not q.webhook_auth_token):
+            raise ValueError("arrival_transport_unavailable")
+        async with ClientSession(timeout=ClientTimeout(total=15)) as http:
+            if part == "image":
+                # Preserve the archive bytes. The attempt, not a changed image,
+                # distinguishes the two uploads of the same resident card.
+                filename = attempt + ".png"
+                fields = await self._chart_replies.upload_for_delivery(http, q, data, filename, hosts, "image/png")
+                body = self._build_rich_message_body(
+                    "image", chat,
+                    dict(fileAesKey=fields["fileaeskey"], fileId=fields["fileid"], fileMd5=fields["filemd5"],
+                         fileSize=len(data), filename=filename), guid=q.guid,
+                )
+            elif part == "text":
+                content = data.decode("utf-8")
+                body = self._build_send_body(chat, content, guid=q.guid, is_group=True)
+                if body["params"]["content"] != [{"subtype": 0, "text": content}]:
+                    raise ValueError("arrival_text_changed")
+            else:
+                raise ValueError("arrival_part_required")
+            await authorize()
+            delivered = await media_transport.post(http, q.api_url, q.token, json=body, single_result=part == "text")
+            if (type(delivered.get("isSendSuccess")) is not int or delivered["isSendSuccess"] != 1
+                    or delivered.get("toId", chat) != chat or delivered.get("guid", q.guid) != q.guid):
+                raise ValueError("arrival_unconfirmed")
+            return delivered.get("msgUniqueIdentifier")
 
     async def send_image_file(self, chat_id, image_path, caption=None, reply_to=None, metadata=None, **kwargs):
         digest = chart_digest(image_path)

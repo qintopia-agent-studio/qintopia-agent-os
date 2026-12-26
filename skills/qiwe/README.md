@@ -15,6 +15,11 @@ This package is the future monorepo home for the QiWe / WeCom Hermes platform ad
 M4B imports a clean source snapshot from `../qiwei-hermes-plugin@6f69794`. It does not
 change production server files.
 
+## 楼栋投递
+
+[二花的排房预告和正式入住欢迎](../resident-arrival/README.md#二花-qiwe-出口)复用已有的 QiWe 账号、出站图文协议和已认证的异步图片回调。`QIWE_RESIDENT_ARRIVAL_CONFIG`
+默认未设置。工具不取得渠道凭据，不增加订阅。隔离验收核对固定楼栋、原图、上传后撤权、未知回执和关闭出口后的普通收发。
+
 ## Current Source
 
 | Source           | Value                                                       |

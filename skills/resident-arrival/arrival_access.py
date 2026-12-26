@@ -16,6 +16,11 @@ private_file, unique_json, peer_uid = _shared.private_file, _shared.unique_json,
 PROFILE, TOKEN = _shared.PROFILE, _shared.TOKEN
 TOOL = "qintopia_resident_arrival"
 FRAME_LIMIT = 8192
+PUBLIC_ERRORS = frozenset({"disabled", "invalid_request", "permission_denied", "case_or_route_not_ready",
+                          "stay_not_applicable", "pms_refresh_required", "arrival_date_required", "changed_stay_requires_review",
+                          "reservation_required", "direct_authority_required", "card_version_ambiguous", "source_changed",
+                          "arrival_phase_conflict", "welcome_rule_required", "current_target_membership_required",
+                          "part_order_required", "channel_not_committed", "card_readback_required", "target_not_authorized", "ledger_unavailable"})
 
 
 class ArrivalError(ValueError):
@@ -56,7 +61,7 @@ class Grant:
         self.digest = hashlib.sha256(token.encode()).hexdigest() if token else None
         self.context = turn(context) if not worker else None
 
-    def __call__(self, building=None, target=None):
+    def __call__(self, building=None, target=None, *, formal=False, conversation=None):
         try:
             root = unique_json(private_file(self.path))
             bindings = root["profiles"]
@@ -86,6 +91,14 @@ class Grant:
                 raise PermissionError
             if building is not None and (building not in routes or routes[building] != target):
                 raise RouteNotAuthorized("not_authorized")
+            if (building is not None and not self.worker and self.context["chat_type"] == "group"
+                    and self.context["chat_id"] != conversation):
+                raise RouteNotAuthorized("not_authorized")
+            if formal:
+                allowed = value.get("formal_routes")
+                if (self.profile != "erhua" or not isinstance(allowed, dict) or not building or not target
+                        or allowed.get(building) != target):
+                    raise RouteNotAuthorized("not_authorized")
             return self.profile
         except RouteNotAuthorized:
             raise
@@ -96,7 +109,30 @@ class Grant:
 def request_host(data, profile, context, *, socket_path, server_uid, credential_file):
     arguments(data)
     turn(context)
-    return host_frame({"turn": context, "arguments": data}, profile, socket_path, server_uid, credential_file)
+    reply = host_frame({"turn": context, "arguments": data}, profile, socket_path, server_uid, credential_file)
+    # Return only the contract of this action. Tick summaries and arbitrary
+    # host text must never reach the model as a confirmed delivery.
+    if reply["ok"] is False:
+        if (set(reply) == {"ok", "error"} and isinstance(reply["error"], str)
+                and reply["error"] in PUBLIC_ERRORS | {"invalid_envelope", "invalid_arguments", "not_authorized"}):
+            return reply
+        raise ValueError("host_result_unconfirmed")
+    result = reply.get("result")
+    if (set(reply) != {"ok", "result"} or not isinstance(result, dict)
+            or set(result) != {"phase", "status", "parts"} or result["phase"] not in ("preview", "formal")):
+        raise ValueError("host_result_unconfirmed")
+    parts = result["parts"]
+    if (not isinstance(parts, dict) or set(parts) - {"image", "text"}
+            or any(state not in ("sent", "sending", "unknown", "prepared") for state in parts.values())):
+        raise ValueError("host_result_unconfirmed")
+    status = result["status"]
+    done = parts == {"text": "sent", "image": "sent"}
+    if (status not in ("complete", "unknown", "awaiting_card", "awaiting_approval")
+            or (status == "complete") != done
+            or (status == "awaiting_approval" and result["phase"] != "formal")
+            or (status != "unknown" and any(v in ("unknown", "sending") for v in parts.values()))):
+        raise ValueError("host_result_unconfirmed")
+    return reply
 
 
 def host_frame(body, profile, socket_path, server_uid, credential_file):
@@ -120,4 +156,28 @@ def host_frame(body, profile, socket_path, server_uid, credential_file):
     value = unique_json(response)
     if not isinstance(value, dict) or type(value.get("ok")) is not bool:
         raise ValueError("host_result_unconfirmed")
+    return value
+
+
+def qiwe_targets(config):
+    targets = config["targets"]
+    if not isinstance(targets, dict) or not targets:
+        raise ValueError("invalid_targets")
+    routes = {}
+    for key, spec in targets.items():
+        if (not isinstance(key, str) or str(UUID(key)) != key or not isinstance(spec, dict)
+                or set(spec) != {"namespace", "conversation_ref"}
+                or not _shared.identifier(spec["namespace"]) or not _shared.identifier(spec["conversation_ref"])):
+            raise ValueError("invalid_target")
+        routes[key] = (spec["namespace"], spec["conversation_ref"])
+    if len({chat for _, chat in routes.values()}) != len(routes):
+        raise ValueError("duplicate_target")
+    return routes
+
+
+def confirmed_receipt(value):
+    if (not _shared.identifier(value) or any(c.isspace() for c in value)
+            or len(value.encode()) > 240 or value.startswith("-")
+            or value.lower() in ("0", "null", "none", "false", "undefined")):
+        raise ValueError("receipt_required")
     return value

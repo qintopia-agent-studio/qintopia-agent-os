@@ -1,0 +1,380 @@
+//! Additional assertions run through the four enrolled resident-arrival scenarios.
+use super::*;
+
+async fn prepare(f: &Fixture, n: usize) -> Result<Value> {
+    let c = context(f, n).await?;
+    assert_eq!(c["phase"], "formal");
+    request(f,n,json!({"operation":"prepare_formal","phase":"formal","basis_hash":c["basis_hash"],"display_name":"模拟小禾"})).await
+}
+
+async fn image_request(f: &Fixture, n: usize) -> Result<Value> {
+    let c = context(f, n).await?;
+    let pair = prepare(f, n).await?;
+    assert_eq!(pair["status"], "ready");
+    assert_eq!(pair["text"], "欢迎 模拟小禾 来到社区，一起从容生活。");
+    Ok(
+        json!({"operation":"begin","phase":"formal","part":"image","basis_hash":c["basis_hash"],
+        "display_name":"模拟小禾","proof_hash":pair["proof_hash"],"artifact":c["card"]["artifact"],"content_hash":c["card"]["digest"]}),
+    )
+}
+
+pub(super) async fn formal_receipts(f: &Fixture) -> Result<()> {
+    // Unknown preview receipt fences a later check-in, even with a valid card.
+    for n in 0..2 {
+        setting(f, n, "direct", &["text", "image"], None, 0).await?;
+        event(
+            f,
+            n,
+            "pms.stay.checked_in",
+            "live",
+            StayState::InHouse,
+            None,
+        )
+        .await?;
+    }
+    assert!(
+        request(f, 0, json!({"operation":"context","phase":"formal"}))
+            .await
+            .is_err()
+    );
+    let args = image_request(f, 1).await?;
+    let mut text_first = args.clone();
+    text_first["part"] = json!("text");
+    assert_eq!(
+        request(f, 1, text_first).await.unwrap_err().to_string(),
+        "part_order_required"
+    );
+    let (a, b) = tokio::join!(request(f, 1, args.clone()), request(f, 1, args.clone()));
+    let results = [a?, b?];
+    let started = results.iter().find(|r| r["status"] == "started").unwrap();
+    assert_eq!(
+        results.iter().filter(|r| r["status"] == "unknown").count(),
+        1
+    );
+    let mut close = json!({"operation":"finish","phase":"formal","part":"image","attempt":started["attempt"],"outcome":"unknown"});
+    request(f, 1, close.clone()).await?;
+    assert_eq!(request(f, 1, args).await?["status"], "unknown");
+    close["outcome"] = json!("not_sent");
+    assert!(request(f, 1, close).await.is_err());
+    assert!(f.welcome.reconcile_case(case(f, 1)).await?.is_empty());
+    Ok(())
+}
+
+pub(super) async fn approval_and_membership() -> Result<()> {
+    let f = configured(false).await?;
+    setting(&f, 0, "review", &["image", "text"], None, 0).await?;
+    event(
+        &f,
+        0,
+        "pms.stay.checked_in",
+        "baseline",
+        StayState::InHouse,
+        None,
+    )
+    .await?;
+    assert!(context(&f, 0).await.is_err());
+    event(
+        &f,
+        0,
+        "pms.stay.checked_in",
+        "live",
+        StayState::InHouse,
+        None,
+    )
+    .await?;
+    card(&f, 0, false).await?;
+    let pool = &f.welcome.pool;
+    sqlx::query("UPDATE qintopia_agent_os.welcome_members SET observed_at=clock_timestamp()-interval '2 minutes' WHERE target_id=$1")
+        .bind(target(&f,0)).execute(pool).await?;
+    assert_eq!(
+        prepare(&f, 0).await.unwrap_err().to_string(),
+        "current_target_membership_required"
+    );
+    let before = context(&f, 0).await?;
+    let mut args = json!({"operation":"prepare_formal","phase":"formal","basis_hash":before["basis_hash"],"display_name":"模拟小禾",
+        "member_observed_at":Utc::now()-Duration::minutes(2)});
+    assert_eq!(
+        request(&f, 0, args.clone()).await.unwrap_err().to_string(),
+        "current_target_membership_required"
+    );
+    args["member_observed_at"] = json!(Utc::now());
+    assert_eq!(request(&f, 0, args).await?["status"], "awaiting_approval");
+    assert_eq!(prepare(&f, 0).await?, json!({"status":"awaiting_approval"}));
+    // Supply existing decisions via the shared test fixture, without a
+    // handoff from the arrival host. Neither an incomplete nor a revoked
+    // decision may allow a send or trigger a new review task.
+    let items = artifacts(&f, 0).await?;
+    assert_eq!(items.len(), 2);
+    assert!(approve(&f, 0, &items[0], f.stewards[1]).await.is_err());
+    let first = approve(&f, 0, &items[0], f.stewards[0]).await?;
+    assert_eq!(prepare(&f, 0).await?["status"], "awaiting_approval");
+    approve(&f, 0, &items[1], f.stewards[0]).await?;
+    let args = image_request(&f, 0).await?;
+    sqlx::query("UPDATE qintopia_agent_os.welcome_members SET current=false WHERE target_id=$1")
+        .bind(target(&f, 0))
+        .execute(pool)
+        .await?;
+    assert!(request(&f, 0, args.clone()).await.is_err());
+    sqlx::query("UPDATE qintopia_agent_os.welcome_members SET current=true WHERE target_id=$1")
+        .bind(target(&f, 0))
+        .execute(pool)
+        .await?;
+    f.welcome
+        .foundation_revoke_approval(&f.tenant, f.stewards[0], id(&first["approval_ref"]), 1)
+        .await?;
+    assert!(request(&f, 0, args).await.is_err());
+    assert_eq!(prepare(&f, 0).await?["status"], "awaiting_approval");
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM qintopia_agent_os.welcome_actions WHERE case_id=$1",
+    )
+    .bind(case(&f, 0))
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(count, 0);
+    let review_created: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM qintopia_agent_os.work_items
+         WHERE work_item_type='welcome_review' AND payload->>'case_ref'=$1)",
+    )
+    .bind(case(&f, 0).to_string())
+    .fetch_one(pool)
+    .await?;
+    assert!(!review_created);
+    formal_without_preview(&f).await
+}
+
+async fn formal_without_preview(f: &Fixture) -> Result<()> {
+    setting(f, 1, "direct", &["image", "text"], None, 0).await?;
+    event(
+        f,
+        1,
+        "pms.stay.checked_in",
+        "live",
+        StayState::InHouse,
+        None,
+    )
+    .await?;
+    card(f, 1, false).await?;
+    // A pre-commit cancellation can be retried. Its stale result cannot
+    // finish the new attempt or overwrite its confirmed receipt.
+    let args = image_request(f, 1).await?;
+    let first = request(f, 1, args.clone()).await?;
+    let mut cancelled = json!({"operation":"finish","phase":"formal","part":"image",
+        "attempt":first["attempt"],"outcome":"not_sent"});
+    assert_eq!(
+        request(f, 1, cancelled.clone()).await?["status"],
+        "prepared"
+    );
+    let second = request(f, 1, args.clone()).await?;
+    assert_eq!(second["status"], "started");
+    assert_ne!(first["attempt"], second["attempt"]);
+    cancelled["outcome"] = json!("sent");
+    cancelled["receipt"] = json!(digest(b"stale"));
+    assert!(request(f, 1, cancelled).await.is_err());
+    let sent = json!({"operation":"finish","phase":"formal","part":"image",
+        "attempt":second["attempt"],"outcome":"sent","receipt":digest(b"confirmed")});
+    request(f, 1, sent.clone()).await?;
+    request(f, 1, sent).await?;
+    // A new restriction between parts pauses only the outstanding text.
+    setting(f, 1, "review", &["image", "text"], None, 1).await?;
+    assert_eq!(prepare(f, 1).await?["status"], "awaiting_approval");
+    assert_eq!(request(f, 1, args).await?["status"], "sent");
+    let current = context(f, 1).await?;
+    assert_eq!(current["parts"], json!({"image":"sent"}));
+    let unexpected: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM qintopia_agent_os.resident_arrival_parts WHERE case_id=$1
+         UNION ALL SELECT 1 FROM qintopia_agent_os.work_items
+         WHERE work_item_type='welcome_review' AND payload->>'case_ref'=$1::uuid::text)",
+    )
+    .bind(case(f, 1))
+    .fetch_one(&f.welcome.pool)
+    .await?;
+    assert!(!unexpected);
+    Ok(())
+}
+
+pub(super) async fn old_entry_and_epoch() -> Result<()> {
+    let f = configured(true).await?;
+    let pool = &f.welcome.pool;
+    let case_ref = case(&f, 0);
+    let target_ref = target(&f, 0);
+    let old = f
+        .welcome
+        .foundation_prepare(case_ref, target_ref, "preview")
+        .await?;
+    assert_eq!(old["waiting"][0]["reason"], "resident_arrival_owned");
+    let artifact = card(&f, 0, false).await?;
+    let mut tx = pool.begin().await?;
+    let work = crate::resident_welcome::store::create_work(
+        &mut tx,
+        &format!("welcome-v1/{case_ref}/preview/{target_ref}/image"),
+        "welcome_delivery",
+        "erhua",
+        "completed",
+    )
+    .await?;
+    sqlx::query("INSERT INTO qintopia_agent_os.welcome_actions(case_id,target_id,work_item_id,phase,part,target_version,execution_epoch,status,foundation_basis,artifact_id)
+        VALUES ($1,$2,$3,'preview','image',1,1,'succeeded',$4,$5)")
+        .bind(case_ref).bind(target_ref).bind(work).bind(json!({"tenant":f.tenant})).bind(artifact).execute(&mut *tx).await?;
+    tx.commit().await?;
+    assert_eq!(
+        context(&f, 0).await.unwrap_err().to_string(),
+        "arrival_phase_conflict"
+    );
+    sqlx::query("UPDATE qintopia_agent_os.welcome_sources SET execution_epoch=execution_epoch+1 WHERE source_instance=$1")
+        .bind(f.seed["source"].as_str()).execute(pool).await?;
+    assert!(context(&f, 1).await.is_err());
+    event(
+        &f,
+        1,
+        "pms.stay.checked_in",
+        "historical_correction",
+        StayState::InHouse,
+        None,
+    )
+    .await?;
+    assert!(context(&f, 1).await.is_err());
+    event(
+        &f,
+        1,
+        "pms.stay.checked_in",
+        "live",
+        StayState::InHouse,
+        None,
+    )
+    .await?;
+    assert_eq!(context(&f, 1).await?["phase"], "formal");
+    assert!(
+        request(&f, 1, json!({"operation":"context","phase":"preview"}))
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+// Preserve the real application readback, assignment and internal archive
+// contracts. Only fixture identifiers and the private channel boundary are simulated.
+pub(super) async fn application(f: &Fixture, n: usize) -> Result<()> {
+    let pool = &f.welcome.pool;
+    let binding:Uuid=sqlx::query_scalar("INSERT INTO qintopia_agent_os.business_property_bindings(tenant_key,scope_id,source_instance,property_id) VALUES($1,$2,$3,'fixture-property') RETURNING id")
+        .bind(&f.tenant).bind(scope(f,n)).bind(f.seed["source"].as_str()).fetch_one(pool).await?;
+    let record = format!("recArrival{n}");
+    let read = f
+        .people
+        .application_read_open(binding, "resident-application", &record)
+        .await?;
+    let saved=f.people.application_read_save(binding,"resident-application",&record,id(&read["read_token"]),
+        &serde_json::from_value(json!({"field_hash":digest(b"simulated public fields"),"identity_hash":digest(b"simulated identity"),"valid":true,"consent_active":true,"source_version":null}))?).await?;
+    let app = id(&saved["application"]);
+    let works: Vec<Uuid> = serde_json::from_value(saved["work_items"].clone())?;
+    sqlx::query("UPDATE qintopia_agent_os.work_items SET purpose='application_review',metadata=metadata||jsonb_build_object('local_only',false) WHERE id=ANY($1)")
+        .bind(&works).execute(pool).await?;
+    sqlx::query("UPDATE qintopia_agent_os.welcome_applications SET person_id=(SELECT person_id FROM qintopia_agent_os.welcome_cases WHERE id=$2) WHERE id=$1")
+        .bind(app).bind(case(f,n)).execute(pool).await?;
+    sqlx::query("UPDATE qintopia_agent_os.welcome_cases SET application_id=$2 WHERE id=$1")
+        .bind(case(f, n))
+        .bind(app)
+        .execute(pool)
+        .await?;
+    sqlx::query("UPDATE qintopia_agent_os.resident_arrival_routes SET resource_ref='resident-application' WHERE target_id=$1")
+        .bind(target(f,n)).execute(pool).await?;
+    Ok(())
+}
+
+pub(super) async fn original(f: &Fixture, n: usize, material: &str, hash: &str) -> Result<()> {
+    let pool = &f.welcome.pool;
+    let binding:Uuid=sqlx::query_scalar("SELECT binding_id FROM qintopia_agent_os.application_intake_states WHERE tenant_key=$1 AND record_ref=$2")
+        .bind(&f.tenant).bind(format!("recArrival{n}")).fetch_one(pool).await?;
+    sqlx::query(
+        "UPDATE qintopia_agent_os.collaboration_tenants SET mode='live' WHERE tenant_key=$1",
+    )
+    .bind(&f.tenant)
+    .execute(pool)
+    .await?;
+    let mut r = json!({"operation":"open","profile":"silaoshi","internal_only":true,"record":format!("recArrival{n}"),"template":"fixture-v10",
+        "authorization":{"scope":"assigned_work","owner":"silaoshi"},"material":material,"resource":"2".repeat(64),"field_hash":digest(b"simulated public fields")});
+    let call = |v| crate::resident_welcome::shared::fixture_step(pool, &f.tenant, binding, v);
+    r["work"] = call(r.clone()).await?["work"].clone();
+    r["digest"] = json!(hash);
+    r["operation"] = json!("register");
+    call(r.clone()).await?;
+    r["operation"] = json!("begin_upload");
+    assert_eq!(call(r.clone()).await?["started"], true);
+    r["operation"] = json!("finish_upload");
+    r["attachment"] = json!(format!("simulated-recArrival{n}"));
+    call(r).await?;
+    sqlx::query(
+        "UPDATE qintopia_agent_os.collaboration_tenants SET mode='synthetic' WHERE tenant_key=$1",
+    )
+    .bind(&f.tenant)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+// The previous internal archive stored only the work key, file token and
+// content digest. It predates the stay, so there must be no case-bound upload.
+pub(super) async fn historical_archive() -> Result<()> {
+    let f = configured(false).await?;
+    application(&f, 0).await?;
+    let pool = &f.welcome.pool;
+    let case_ref = case(&f, 0);
+    let app: Uuid = sqlx::query_scalar(
+        "SELECT application_id FROM qintopia_agent_os.welcome_cases WHERE id=$1",
+    )
+    .bind(case_ref)
+    .fetch_one(pool)
+    .await?;
+    sqlx::query("UPDATE qintopia_agent_os.welcome_cases SET application_id=NULL WHERE id=$1")
+        .bind(case_ref)
+        .execute(pool)
+        .await?;
+    let material = digest(b"original public fields");
+    let hash = digest(b"original card");
+    original(&f, 0, &material, &hash).await?;
+    let work: Uuid = sqlx::query_scalar(
+        "UPDATE qintopia_agent_os.work_items SET metadata=metadata #- '{internal_card,source}'
+        WHERE metadata->'internal_card'->>'application'=$1 AND status='completed'
+          AND metadata->'internal_card'->'source'->>'material'=$2 RETURNING id",
+    )
+    .bind(app.to_string())
+    .bind(&material)
+    .fetch_one(pool)
+    .await?;
+    assert!(context(&f, 0).await.is_err());
+    event(
+        &f,
+        0,
+        "pms.order.created",
+        "live",
+        StayState::Reserved,
+        None,
+    )
+    .await?;
+    sqlx::query("UPDATE qintopia_agent_os.welcome_cases SET application_id=$2 WHERE id=$1")
+        .bind(case_ref)
+        .bind(app)
+        .execute(pool)
+        .await?;
+    let first = context(&f, 0).await?;
+    assert_eq!(first["card"]["archive_work"], json!(work));
+    assert_eq!(first["card"]["material"], material);
+    let mut link = json!({"operation":"associate","phase":"preview","basis_hash":first["basis_hash"],
+        "content_hash":hash,"proof_hash":digest(b"other attachment")});
+    assert!(request(&f, 0, link.clone()).await.is_err());
+    link["proof_hash"] = json!(digest(b"simulated-recArrival0"));
+    let (a, b) = tokio::join!(request(&f, 0, link.clone()), request(&f, 0, link));
+    assert_ne!(a.is_ok(), b.is_ok());
+    let linked = context(&f, 0).await?;
+    assert_eq!(linked["card"]["artifact"], a.or(b)?["artifact"]);
+    assert_eq!(linked["card"]["digest"], hash);
+    assert_eq!(linked["card"]["material"], material);
+    // Revoking and re-granting consent never revives an unversioned archive.
+    sqlx::query("UPDATE qintopia_agent_os.welcome_applications SET consent_version=consent_version+2 WHERE id=$1")
+        .bind(app).execute(pool).await?;
+    assert!(context(&f, 0).await?["card"].is_null());
+    let untouched:bool=sqlx::query_scalar("SELECT status='completed' AND target_agent='silaoshi'
+        AND metadata->'internal_card'->'source' IS NULL FROM qintopia_agent_os.work_items WHERE id=$1")
+        .bind(work).fetch_one(pool).await?;
+    assert!(untouched);
+    Ok(())
+}

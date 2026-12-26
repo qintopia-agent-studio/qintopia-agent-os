@@ -408,6 +408,10 @@ pub(super) async fn check_eligibility(
     let kind: String = row.get("kind");
     let target: Uuid = row.get("target_id");
     ensure!(
+        !super::arrival::owns_building(tx, case, target).await?,
+        "resident_arrival_owned"
+    );
+    ensure!(
         kind != "building" || row.get::<String, _>("building_code") == s.building,
         "building_changed"
     );

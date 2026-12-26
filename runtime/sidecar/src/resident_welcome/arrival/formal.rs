@@ -1,0 +1,363 @@
+//! Building delivery uses the existing formal action identity and the same
+//! effective policy, content approval and membership checks as other welcomes.
+use super::{context, Request, Scope};
+use crate::{
+    person_collaboration::effective_knowledge_in,
+    resident_welcome::{
+        digest,
+        foundation::{self, WelcomeSetting},
+        store::{audit, create_profile_work},
+    },
+};
+use anyhow::{anyhow, ensure, Result};
+use serde_json::{json, Value};
+use sqlx::{PgPool, Postgres, Row, Transaction};
+use uuid::Uuid;
+
+// Never pick a same-name resident, use another gateway's account or pass a
+// room roster to the model. An ambiguous confirmed account needs human review.
+pub(super) async fn member(
+    tx: &mut Transaction<'_, Postgres>,
+    destination: &Value,
+) -> Result<Value> {
+    let person: Uuid = serde_json::from_value(destination["person"].clone())?;
+    let rows = sqlx::query(
+        "SELECT id,source_ref,version FROM qintopia_identity.source_identity_links
+        WHERE namespace=$1 AND subject_type='qiwe_sender' AND person_id=$2 AND status='confirmed'
+        LIMIT 2 FOR SHARE",
+    )
+    .bind(destination["namespace"].as_str())
+    .bind(person)
+    .fetch_all(&mut **tx)
+    .await?;
+    ensure!(rows.len() == 1, "current_target_membership_required");
+    let row = &rows[0];
+    Ok(
+        json!({"link":row.get::<Uuid,_>("id"),"version":row.get::<i64,_>("version"),
+        "hash":digest(row.get::<&str,_>("source_ref").as_bytes())}),
+    )
+}
+
+// A positive, individually verified match is not a roster snapshot. Never
+// mark neighbours absent or overwrite a newer departure on a partial read.
+async fn observe_member(
+    tx: &mut Transaction<'_, Postgres>,
+    scope: &Scope,
+    req: &Request,
+    current: &Value,
+) -> Result<()> {
+    let Some(observed) = req.member_observed_at else {
+        ensure!(
+            scope.mode == "synthetic",
+            "current_target_membership_required"
+        );
+        return Ok(());
+    };
+    let now = chrono::Utc::now();
+    ensure!(
+        observed >= now - chrono::Duration::seconds(60)
+            && observed <= now + chrono::Duration::seconds(5),
+        "current_target_membership_required"
+    );
+    let target: Uuid = serde_json::from_value(current["target"].clone())?;
+    let link: Uuid = serde_json::from_value(current["member"]["link"].clone())?;
+    let updated=sqlx::query("INSERT INTO qintopia_agent_os.welcome_members(target_id,identity_link_id,current,observed_at)
+        VALUES($1,$2,true,$3) ON CONFLICT(target_id,identity_link_id) DO UPDATE SET
+        episode=welcome_members.episode+CASE WHEN welcome_members.current THEN 0 ELSE 1 END,
+        current=true,observed_at=EXCLUDED.observed_at,version=welcome_members.version+1
+        WHERE welcome_members.observed_at < EXCLUDED.observed_at")
+        .bind(target).bind(link).bind(observed).execute(&mut **tx).await?;
+    ensure!(
+        updated.rows_affected() == 1,
+        "current_target_membership_required"
+    );
+    Ok(())
+}
+
+pub(super) async fn check_history(
+    tx: &mut Transaction<'_, Postgres>,
+    case: Uuid,
+    destination: &Value,
+    formal: bool,
+    preview: &Value,
+) -> Result<Value> {
+    // Read after locking the case. The legacy sender also locks the same case
+    // before checking route ownership. No action in another building is replayed.
+    let rows=sqlx::query("SELECT a.target_id,a.phase,a.part,a.status,a.foundation_basis
+        FROM qintopia_agent_os.welcome_actions a JOIN qintopia_agent_os.welcome_targets t ON t.id=a.target_id
+        WHERE a.case_id=$1 AND t.kind='building' AND a.status IN ('claimed','sending','unknown','succeeded','failed')
+        FOR SHARE OF a")
+        .bind(case).fetch_all(&mut **tx).await?;
+    let mut parts = json!({});
+    for row in rows {
+        let phase: &str = row.get("phase");
+        let state: &str = row.get("status");
+        let basis: Value = row
+            .get::<Option<Value>, _>("foundation_basis")
+            .unwrap_or_default();
+        ensure!(
+            json!(row.get::<Uuid, _>("target_id")) == destination["target"]
+                && (basis["arrival_destination"].is_null()
+                    || basis["arrival_destination"] == *destination),
+            "changed_stay_requires_review"
+        );
+        if phase == "preview" {
+            ensure!(formal && state == "succeeded", "arrival_phase_conflict");
+        } else if phase == "formal" {
+            ensure!(
+                formal
+                    && !basis["arrival_destination"].is_null()
+                    && matches!(state, "succeeded" | "unknown" | "sending"),
+                "arrival_phase_conflict"
+            );
+            parts[row.get::<&str, _>("part")] =
+                json!(if state == "succeeded" { "sent" } else { state });
+        }
+    }
+    if !formal {
+        return Ok(preview.clone());
+    }
+    ensure!(
+        !preview
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|v| v == "unknown" || v == "sending"),
+        "arrival_phase_conflict"
+    );
+    Ok(parts)
+}
+
+async fn approved_pair(
+    pool: &PgPool,
+    tx: &mut Transaction<'_, Postgres>,
+    scope: &Scope,
+    req: &Request,
+    current: &Value,
+) -> Result<Value> {
+    ensure!(
+        req.phase.as_deref() == Some("formal")
+            && current["phase"] == "formal"
+            && req.basis_hash.as_deref() == current["basis_hash"].as_str(),
+        "source_changed"
+    );
+    let case = req.case_ref.unwrap();
+    let target: Uuid = serde_json::from_value(current["target"].clone())?;
+    let space: Uuid = serde_json::from_value(current["scope_id"].clone())?;
+    let image: Uuid = serde_json::from_value(current["card"]["artifact"].clone())
+        .map_err(|_| anyhow!("source_changed"))?;
+    let name = req
+        .display_name
+        .as_deref()
+        .filter(|name| {
+            !name.trim().is_empty()
+                && name.chars().count() <= 181
+                && !name.chars().any(char::is_control)
+        })
+        .ok_or_else(|| anyhow!("invalid_request"))?;
+    if req.operation == "prepare_formal" {
+        observe_member(tx, scope, req, current).await?;
+    }
+    let rule = effective_knowledge_in(tx, &scope.tenant, space, "resident_welcome", Some(case))
+        .await?
+        .ok_or_else(|| anyhow!("welcome_rule_required"))?;
+    let setting: WelcomeSetting = serde_json::from_value(rule.content.clone())?;
+    setting.validate()?;
+    ensure!(
+        setting.phase == "formal" && current["authority_person"] == json!(rule.author),
+        "welcome_rule_required"
+    );
+    let text = foundation::register_eligible_text(
+        tx,
+        case,
+        target,
+        &setting.text_template,
+        &rule.id.to_string(),
+        Some("erhua"),
+        Some(name),
+    )
+    .await?;
+    let mut pair = json!({});
+    for (part, artifact) in [("image", image), ("text", text)] {
+        match foundation::decision_for_eligible_case(
+            pool,
+            tx,
+            case,
+            target,
+            "formal",
+            artifact,
+            &scope.mode,
+        )
+        .await
+        {
+            Ok(basis) => pair[part] = basis,
+            // Consume existing decisions only. A missing approval pauses both
+            // parts without assigning a reviewer or contacting another profile.
+            Err(err)
+                if matches!(
+                    err.to_string().as_str(),
+                    "content_approval_required"
+                        | "upper_confirmation_required"
+                        | "operations_confirmation_required"
+                ) =>
+            {
+                return Ok(json!({"status":"awaiting_approval"}))
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let hash = digest(&serde_json::to_vec(&pair)?);
+    let changed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_actions
+        WHERE case_id=$1 AND target_id=$2 AND phase='formal' AND status IN ('succeeded','sending','unknown')
+        AND foundation_basis->>'arrival_pair' IS DISTINCT FROM $3)")
+        .bind(case).bind(target).bind(&hash).fetch_one(&mut **tx).await?;
+    ensure!(!changed, "source_changed");
+    let body: String =
+        sqlx::query_scalar("SELECT content_text FROM qintopia_agent_os.artifacts WHERE id=$1")
+            .bind(text)
+            .fetch_one(&mut **tx)
+            .await?;
+    ensure!(
+        digest(body.as_bytes()) == pair["text"]["content_hash"],
+        "source_changed"
+    );
+    Ok(json!({"status":"ready","proof_hash":hash,"text":body,"pair":pair}))
+}
+
+pub(super) async fn prepare(
+    pool: &PgPool,
+    tx: &mut Transaction<'_, Postgres>,
+    scope: &Scope,
+    req: &Request,
+) -> Result<Value> {
+    let current = context::current(tx, scope, req).await?;
+    let mut prepared = approved_pair(pool, tx, scope, req, &current).await?;
+    prepared.as_object_mut().unwrap().remove("pair");
+    Ok(prepared)
+}
+
+pub(super) async fn begin(
+    pool: &PgPool,
+    tx: &mut Transaction<'_, Postgres>,
+    scope: &Scope,
+    req: &Request,
+) -> Result<Value> {
+    let case = req.case_ref.unwrap();
+    let part = req
+        .part
+        .as_deref()
+        .filter(|v| matches!(*v, "image" | "text"))
+        .ok_or_else(|| anyhow!("invalid_request"))?;
+    let current = context::current(tx, scope, req).await?;
+    let parts = &current["parts"];
+    if parts[part] == "sent" {
+        return Ok(json!({"status":"sent"}));
+    }
+    if parts
+        .as_object()
+        .unwrap()
+        .values()
+        .any(|s| s == "sending" || s == "unknown")
+    {
+        return Ok(json!({"status":"unknown"}));
+    }
+    ensure!(
+        part == "image" || parts["image"] == "sent",
+        "part_order_required"
+    );
+    let approved = approved_pair(pool, tx, scope, req, &current).await?;
+    ensure!(
+        approved["status"] == "ready"
+            && req.proof_hash.as_deref() == approved["proof_hash"].as_str(),
+        "source_changed"
+    );
+    let mut basis = approved["pair"][part].clone();
+    let artifact: Uuid = serde_json::from_value(basis["artifact_ref"].clone())?;
+    ensure!(
+        req.content_hash.as_deref() == basis["content_hash"].as_str()
+            && req.artifact == (part == "image").then_some(artifact),
+        "source_changed"
+    );
+    basis["arrival_destination"] = current["destination"].clone();
+    basis["arrival_pair"] = approved["proof_hash"].clone();
+    let target: Uuid = serde_json::from_value(current["target"].clone())?;
+    let key = format!("welcome-v1/{case}/formal/{target}/{part}");
+    let work = create_profile_work(
+        tx,
+        &key,
+        "welcome_delivery",
+        "erhua",
+        "erhua",
+        "awaiting_publish",
+    )
+    .await?;
+    let attempt = Uuid::new_v4();
+    let updated=sqlx::query("INSERT INTO qintopia_agent_os.welcome_actions
+        (case_id,target_id,phase,part,work_item_id,approval_id,target_version,execution_epoch,status,fence,attempt_id,artifact_id,foundation_basis)
+        VALUES ($1,$2,'formal',$3,$4,$5,$6,$7,'sending',1,$8,$9,$10)
+        ON CONFLICT(case_id,phase,target_id,part) DO UPDATE SET approval_id=EXCLUDED.approval_id,publish_grant_id=NULL,publish_grant_version=NULL,
+            target_version=EXCLUDED.target_version,status='sending',fence=welcome_actions.fence+1,attempt_id=EXCLUDED.attempt_id,
+            artifact_id=EXCLUDED.artifact_id,foundation_basis=EXCLUDED.foundation_basis,version=welcome_actions.version+1
+        WHERE welcome_actions.status IN ('prepared','cancelled','retryable') AND welcome_actions.work_item_id=EXCLUDED.work_item_id
+            AND welcome_actions.execution_epoch=EXCLUDED.execution_epoch")
+        .bind(case).bind(target).bind(part).bind(work).bind(basis["approval_ref"].as_str().map(Uuid::parse_str).transpose()?)
+        .bind(current["destination"]["target_version"].as_i64()).bind(current["destination"]["epoch"].as_i64())
+        .bind(attempt).bind(artifact).bind(&basis).execute(&mut **tx).await?;
+    ensure!(updated.rows_affected() == 1, "arrival_phase_conflict");
+    // A pre-existing task may share the legacy deduplication key. Never
+    // take ownership of it or overwrite another executor's pending claim.
+    let claimed = sqlx::query("UPDATE qintopia_agent_os.work_items SET status='processing',
+        claimed_by=$2,locked_at=now(),claim_expires_at=now()+interval '5 minutes',attempts=attempts+1
+        WHERE id=$1 AND requester_agent='erhua' AND target_agent='erhua'
+            AND status='awaiting_publish' AND claimed_by IS NULL")
+        .bind(work).bind(attempt.to_string()).execute(&mut **tx).await?;
+    ensure!(claimed.rows_affected() == 1, "arrival_phase_conflict");
+    audit(
+        tx,
+        Some(work),
+        "arrival_formal_started",
+        None,
+        json!({"attempt":attempt,"part":part,"proof_hash":req.proof_hash}),
+    )
+    .await?;
+    Ok(json!({"status":"started","attempt":attempt}))
+}
+
+pub(super) async fn finish(
+    tx: &mut Transaction<'_, Postgres>,
+    scope: &Scope,
+    req: &Request,
+) -> Result<Value> {
+    let (state, work_state) = match req.outcome.as_deref() {
+        Some("sent") if req.receipt.as_deref().is_some_and(super::sha) => {
+            ("succeeded", "completed")
+        }
+        Some("unknown") if req.receipt.is_none() => ("unknown", "awaiting_review"),
+        Some("not_sent") if req.receipt.is_none() => ("retryable", "awaiting_publish"),
+        _ => anyhow::bail!("invalid_request"),
+    };
+    let row=sqlx::query("SELECT a.id,a.work_item_id,a.status,a.receipt_hash FROM qintopia_agent_os.welcome_actions a
+        JOIN qintopia_agent_os.work_items w ON w.id=a.work_item_id
+        WHERE a.case_id=$1 AND a.part=$2 AND a.attempt_id=$3 AND a.phase='formal' AND w.target_agent=$4
+        AND a.foundation_basis->>'tenant'=$5 AND a.foundation_basis ? 'arrival_destination' FOR UPDATE OF a,w")
+        .bind(req.case_ref).bind(req.part.as_deref()).bind(req.attempt).bind(&req.profile).bind(&scope.tenant)
+        .fetch_optional(&mut **tx).await?.ok_or_else(||anyhow!("permission_denied"))?;
+    let work: Uuid = row.get("work_item_id");
+    if row.get::<&str, _>("status") != state {
+        ensure!(
+            row.get::<&str, _>("status") == "sending",
+            "permission_denied"
+        );
+        sqlx::query("UPDATE qintopia_agent_os.welcome_actions SET status=$2,receipt_hash=$3,version=version+1 WHERE id=$1")
+            .bind(row.get::<Uuid,_>("id")).bind(state).bind(&req.receipt).execute(&mut **tx).await?;
+        sqlx::query("UPDATE qintopia_agent_os.work_items SET status=$2,claimed_by=NULL,locked_at=NULL,claim_expires_at=NULL WHERE id=$1")
+            .bind(work).bind(work_state).execute(&mut **tx).await?;
+        audit(tx,Some(work),"arrival_formal_result",None,json!({"attempt":req.attempt,"part":req.part,"status":state,"receipt_hash":req.receipt})).await?;
+    } else {
+        ensure!(
+            row.get::<Option<String>, _>("receipt_hash") == req.receipt,
+            "permission_denied"
+        );
+    }
+    Ok(json!({"status":if state=="retryable" {"prepared"} else {req.outcome.as_deref().unwrap()}}))
+}

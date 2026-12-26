@@ -5,10 +5,11 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import socket
 import tempfile
 from datetime import date
 
-from arrival_access import ArrivalError
+from arrival_access import ArrivalError, RouteNotAuthorized, confirmed_receipt, peer_uid, qiwe_targets, unique_json
 
 FIELDS = ("花名", "姓名", "自我介绍", "你的家乡", "专业|职业", "兴趣爱好是", "您最期待在社区入住期间获得什么")
 SENSITIVE = re.compile(
@@ -66,6 +67,73 @@ class Ledger:
             raise ArrivalError("ledger_unavailable") from None
 
 
+class BeforeCommit(Exception):
+    """No group send has been authorized on this connection."""
+
+
+class QiWeSender:
+    def __init__(self, config):
+        self.path = config["socket"]
+        self.uid = config["server_uid"]
+        self.routes = qiwe_targets(config)
+        if (not os.path.isabs(self.path) or type(self.uid) is not int or self.uid <= 0 or self.uid == os.geteuid()):
+            raise ArrivalError("incomplete_configuration")
+
+    def target_binding(self, target, profile):
+        return self.routes.get(target) if profile == "erhua" else None
+
+    def manual_route(self, target):
+        return None
+
+    def member_observation(self, target, member_hash):
+        namespace, chat = self.routes[target]
+        query = {"target": target, "namespace": namespace, "chat": chat, "member_hash": member_hash}
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(20)
+                client.connect(self.path)
+                if peer_uid(client) != self.uid:
+                    raise PermissionError("gateway_identity_mismatch")
+                client.sendall(json.dumps(query).encode() + b"\n")
+                with client.makefile("rb") as stream:
+                    reply = unique_json(stream.readline(1024))
+                if reply["target"] == target and reply["member_hash"] == member_hash and reply["observed"]:
+                    return reply["observed"]
+        except (OSError, KeyError, ValueError, TypeError):
+            pass
+        raise ArrivalError("current_target_membership_required")
+
+    def deliver(self, target, part, content, attempt, content_hash, validate):
+        committing = False
+        try:
+            namespace, chat = self.routes[target]
+            data = content.read_bytes() if part == "image" else content.encode("utf-8")
+            if sha(data) != content_hash:
+                raise ArrivalError("source_changed")
+            header = {"target": target, "namespace": namespace, "chat": chat, "size": len(data),
+                      "digest": content_hash, "part": part, "attempt": attempt}
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(125)
+                client.connect(self.path)
+                if peer_uid(client) != self.uid:
+                    raise PermissionError("gateway_identity_mismatch")
+                client.sendall(json.dumps(header).encode() + b"\n" + data)
+                with client.makefile("rb") as stream:
+                    if unique_json(stream.readline(1024)) != {"ready": attempt, "digest": content_hash}:
+                        raise ArrivalError("source_changed")
+                    validate()
+                    committing = True
+                    client.sendall(json.dumps({"commit": attempt}).encode() + b"\n")
+                    reply = unique_json(stream.readline(1024))
+                    if reply["attempt"] != attempt:
+                        raise ValueError("mismatched_receipt")
+                    return confirmed_receipt(reply["receipt"])
+        except Exception as error:
+            if committing:
+                raise
+            raise BeforeCommit from error
+
+
 class ArrivalService:
     def __init__(self, ledger, provider, sender, scratch_dir, *, refresh_stale=False):
         self.ledger, self.provider, self.sender = ledger, provider, sender
@@ -77,10 +145,21 @@ class ArrivalService:
         if info.st_uid != os.geteuid() or info.st_mode & 0o077:
             raise ArrivalError("incomplete_configuration")
 
-    def context(self, case, grant):
+    def authorize(self, grant, current):
+        # A profile can serve several buildings. A manual group turn cannot.
+        # Use the pinned channel mapping even before a stale PMS read.
+        binding = self.sender.target_binding(current["target"], grant())
+        if not binding:
+            raise RouteNotAuthorized("not_authorized")
+        return grant(current["building"], current["target"], formal=current.get("phase") == "formal",
+                     conversation=binding[1])
+
+    def context(self, case, grant, phase=None, *, part=None, attempt=None):
         profile = grant()
-        current = self.ledger.step("context", profile=profile, case_ref=case)
-        grant(current["building"], current["target"])
+        current = self.ledger.step("context", profile=profile, case_ref=case, phase=phase, part=part, attempt=attempt)
+        if phase and current.get("phase", "preview") != phase:
+            raise ArrivalError("arrival_phase_conflict")
+        self.authorize(grant, current)
         if self.sender.target_binding(current["target"], profile) != (current["namespace"], current["conversation"]):
             raise ArrivalError("target_not_authorized")
         if self.sender.manual_route(current["target"]) is not None:
@@ -92,48 +171,111 @@ class ArrivalService:
         if (value["consent"] is not True or value["field_hash"] != current["field_hash"]
                 or value["resource_sha256"] != current["resource_sha256"]):
             raise ArrivalError("source_changed")
+        card = current["card"]
+        try:
+            attachments = self.provider.arrival_attachments(current["record"])
+        except Exception:
+            raise ArrivalError("card_readback_required") from None
+        if (not isinstance(attachments, list) or (card is None and attachments)
+                or (card is not None and attachments.count(card["token_hash"]) != 1)):
+            raise ArrivalError("card_readback_required")
+        if card and card.get("material") and card["material"] != value.get("card_material"):
+            raise ArrivalError("source_changed")
         return value
 
-    def reobserve(self, case_ref, grant):
-        route = self.ledger.step("refresh_route", profile=grant(), case_ref=case_ref)
-        profile = grant(route["building"], route["target"])
-        result = self.ledger.step("refresh", profile=profile, case_ref=case_ref, basis_hash=route["basis_hash"])
+    def verified_card(self, current, scratch):
+        card = current["card"]
+        content = Path(scratch) / "verified.png"
+        token = self.provider.reconcile(current["record"], card["digest"], content, card["token_hash"])
+        if (not token or sha(token.encode()) != card["token_hash"] or not content.is_file()
+                or content.is_symlink() or not 8 < content.stat().st_size <= 10 * 1024 * 1024):
+            raise ArrivalError("card_readback_required")
+        raw = content.read_bytes()
+        if not raw.startswith(b"\x89PNG\r\n\x1a\n") or sha(raw) != card["digest"]:
+            raise ArrivalError("card_readback_required")
+        return content
+
+    def reobserve(self, case_ref, grant, phase=None):
+        route = self.ledger.step("refresh_route", profile=grant(), case_ref=case_ref, phase=phase)
+        profile = self.authorize(grant, route)
+        phase = route["phase"]
+        result = self.ledger.step("refresh", profile=profile, case_ref=case_ref, phase=phase, basis_hash=route["basis_hash"])
         if result.get("refreshed") is not True:
             raise ArrivalError("pms_refresh_required")
-        current = self.context(case_ref, grant)
+        current = self.context(case_ref, grant, phase)
         if current["basis_hash"] != result.get("basis_hash"):
             raise ArrivalError("source_changed")
         return current
 
+    def prepare_formal(self, current, grant, source):
+        material = source["material"]
+        name = safe_text(material.get("花名")) or safe_text(material.get("姓名")) or "新伙伴"
+        observed = None
+        if isinstance(self.sender, QiWeSender):
+            self.authorize(grant, current)
+            observed = self.sender.member_observation(current["target"], current["member"]["hash"])
+        result = self.ledger.step("prepare_formal", profile=self.authorize(grant, current), case_ref=current["case_ref"],
+                                  phase="formal", basis_hash=current["basis_hash"], display_name=name, member_observed_at=observed)
+        if result.get("status") == "awaiting_approval":
+            return None
+        if (result.get("status") != "ready" or not result.get("proof_hash") or not result.get("text")
+                or SENSITIVE.search(result["text"])):
+            raise ArrivalError("source_changed")
+        return {"display_name": name, "proof_hash": result["proof_hash"], "text": result["text"]}
+
     def process(self, case_ref, grant):
+        result = self._phase(case_ref, grant)
+        # At most two distinct stages, never repeat an uncertain first stage.
+        if result.pop("formal_due", False) and result["status"] == "complete":
+            result = self._phase(case_ref, grant, "formal")
+            result.pop("formal_due", None)
+        return result
+
+    def _phase(self, case_ref, grant, phase=None):
         reobserved = False
         try:
-            current = self.context(case_ref, grant)
+            current = self.context(case_ref, grant, phase)
         except ArrivalError as error:
             if error.code != "pms_refresh_required" or not self.refresh_stale:
                 raise
-            current = self.reobserve(case_ref, grant)
+            current = self.reobserve(case_ref, grant, phase)
             reobserved = True
+        phase = current.get("phase", "preview")
         if any(s in ("sending", "unknown") for s in current["parts"].values()):
-            return {"status": "unknown", "parts": current["parts"]}
+            return {"phase": phase, "status": "unknown", "parts": current["parts"]}
         if all(current["parts"].get(p) == "sent" for p in ("text", "image")):
-            return {"status": "complete", "parts": current["parts"]}
-        if self.refresh_stale and not reobserved and current["parts"].get("text") != "sent":
-            current = self.reobserve(case_ref, grant)
-            reobserved = True
-        verified_basis = current["basis_hash"] if reobserved else None
+            return {"phase": phase, "status": "complete", "parts": current["parts"]}
+        if self.refresh_stale and not reobserved and (current["parts"].get("text") != "sent" or current["card"]):
+            current = self.reobserve(case_ref, grant, phase)
         source = self.source(current)
+        card = current["card"]
+        if card and card.get("archive_work"):
+            with tempfile.TemporaryDirectory(prefix="arrival-", dir=self.scratch) as scratch:
+                self.verified_card(current, scratch)
+                if self.source(current) != source:
+                    raise ArrivalError("source_changed")
+                link = self.ledger.step("associate", profile=self.authorize(grant, current), case_ref=case_ref, phase=phase,
+                                        basis_hash=current["basis_hash"], content_hash=card["digest"], proof_hash=card["token_hash"])
+            linked = self.context(case_ref, grant, phase)
+            if (not linked["card"] or linked["card"]["artifact"] != link["artifact"]
+                    or linked["card"]["digest"] != card["digest"] or linked["card"]["token_hash"] != card["token_hash"]
+                    or linked["destination"] != current["destination"] or self.source(linked) != source):
+                raise ArrivalError("source_changed")
+            current = linked
+        formal = None
+        if phase == "formal":
+            if not current["card"]:
+                return {"phase": phase, "status": "awaiting_card", "parts": current["parts"]}
+            formal = self.prepare_formal(current, grant, source)
+            if formal is None:
+                return {"phase": phase, "status": "awaiting_approval", "parts": current["parts"]}
+        verified_basis = current["basis_hash"]
         for part in ("image", "text"):
-            current = self.context(case_ref, grant)
-            if (self.refresh_stale and not reobserved and part == "image" and current["card"] is not None
-                    and current["parts"].get("text") == "sent" and current["parts"].get("image") in (None, "prepared")):
-                current = self.reobserve(case_ref, grant)
-                verified_basis = current["basis_hash"]
-                reobserved = True
-            if verified_basis is not None and current["basis_hash"] != verified_basis:
+            current = self.context(case_ref, grant, phase)
+            if current["basis_hash"] != verified_basis:
                 raise ArrivalError("source_changed")
             if any(s in ("sending", "unknown") for s in current["parts"].values()):
-                return {"status": "unknown", "parts": current["parts"]}
+                return {"phase": phase, "status": "unknown", "parts": current["parts"]}
             if current["parts"].get(part) == "sent" or (part == "image" and current["card"] is None):
                 continue
             if self.source(current) != source:
@@ -141,44 +283,49 @@ class ArrivalService:
             with tempfile.TemporaryDirectory(prefix="arrival-", dir=self.scratch) as scratch:
                 artifact = None
                 if part == "image":
-                    card = current["card"]
-                    content = Path(scratch) / "verified.png"
-                    token = self.provider.reconcile(current["record"], card["digest"], content, card["token_hash"])
-                    if (not token or sha(token.encode()) != card["token_hash"] or not content.is_file()
-                            or content.is_symlink() or not 8 < content.stat().st_size <= 10 * 1024 * 1024):
-                        raise ArrivalError("card_readback_required")
-                    raw = content.read_bytes()
-                    if not raw.startswith(b"\x89PNG\r\n\x1a\n") or sha(raw) != card["digest"]:
-                        raise ArrivalError("card_readback_required")
-                    content_hash, artifact = card["digest"], card["artifact"]
+                    content = self.verified_card(current, scratch)
+                    content_hash, artifact = current["card"]["digest"], current["card"]["artifact"]
                 else:
-                    content = compose(source["material"], current["arrival_date"])
+                    content = formal["text"] if formal else compose(source["material"], current["arrival_date"])
                     content_hash = sha(content.encode())
-                data = {"profile": grant(), "case_ref": case_ref, "part": part}
-                started = self.ledger.step("begin", **data, basis_hash=current["basis_hash"],
+                data = {"profile": self.authorize(grant, current), "case_ref": case_ref, "part": part, "phase": phase}
+                proof = {k: formal[k] for k in ("display_name", "proof_hash")} if formal else {}
+                started = self.ledger.step("begin", **data, **proof, basis_hash=current["basis_hash"],
                                            content_hash=content_hash, artifact=artifact)
                 if started["status"] == "sent":
                     continue
                 if started["status"] != "started":
-                    return {"status": "unknown", "parts": current["parts"]}
+                    return {"phase": phase, "status": "unknown", "parts": current["parts"]}
                 attempt = started["attempt"]
-                try:
-                    fresh = self.context(case_ref, grant)
+
+                def validate():
+                    fresh = self.context(case_ref, grant, phase, part=part, attempt=attempt)
                     if fresh["basis_hash"] != current["basis_hash"] or self.source(fresh) != source:
                         raise ArrivalError("source_changed")
-                    grant(current["building"], current["target"])
+                    if formal and self.prepare_formal(fresh, grant, source) != formal:
+                        raise ArrivalError("source_changed")
+                    self.authorize(grant, current)
+
+                try:
+                    validate()
                 except Exception:
                     self.ledger.step("finish", **data, attempt=attempt, outcome="not_sent")
                     raise
                 try:
-                    receipt = self.sender(current["target"], part, content, attempt)
+                    if isinstance(self.sender, QiWeSender):
+                        receipt = self.sender.deliver(current["target"], part, content, attempt, content_hash, validate)
+                    else:
+                        receipt = self.sender(current["target"], part, content, attempt)
                     if not isinstance(receipt, str) or not receipt:
                         raise ValueError("missing_receipt")
+                except BeforeCommit as error:
+                    self.ledger.step("finish", **data, attempt=attempt, outcome="not_sent")
+                    raise ArrivalError("channel_not_committed") from error
                 except Exception:
                     self.ledger.step("finish", **data, attempt=attempt, outcome="unknown")
-                    return {"status": "unknown", "parts": {**current["parts"], part: "unknown"}}
+                    return {"phase": phase, "status": "unknown", "parts": {**current["parts"], part: "unknown"}}
                 self.ledger.step("finish", **data, attempt=attempt, outcome="sent", receipt=sha(receipt.encode()))
-        current = self.context(case_ref, grant)
+        current = self.context(case_ref, grant, phase)
         parts = current["parts"]
         status = "complete" if all(parts.get(p) == "sent" for p in ("image", "text")) else "awaiting_card"
-        return {"status": status, "parts": parts}
+        return {"phase": phase, "status": status, "parts": parts, "formal_due": phase == "preview" and current.get("formal_due", False)}

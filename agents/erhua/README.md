@@ -21,37 +21,15 @@ controlled handoff, and trainer memory submission through audited backend paths.
 - Create and append typed, auditable CSV records only within the current QiWe group; use
   the ledger preset for bookkeeping and reversal events.
 
-## Resident welcome responsibility (local integration; production not enabled)
+## 排房预告与楼栋欢迎（独立能力，生产未启用）
 
-The independent room Agent 岸岸 (`anan`) owns welcome orchestration and requests card
-production from 阿靓 (`huabaosi`). For this workflow, Erhua forwards the specified card
-and welcome text to the assigned community/building destination. When the building
-requires review, Erhua presents that exact content to its responsible human and records
-the decision; Erhua does not create the card, approve it, or rewrite the delivery
-content.
+[二花能力卡](../../skills/resident-arrival/README.md)与[共同契约第 6.4 节](../../docs/plans/active/unified-person-welcome-v1-contract.md#64-欢迎编排制卡与楼栋转发职责)规定二花独立执行两个阶段。`qintopia_resident_arrival`
+按 Profile 单独挂载、撤权和恢复。后台核验 Green
+PMS 事实、本次住宿与飞书原申请关联、展示同意和逐栋发布权。
 
-The room workflow reads the building's effective policy: a valid single-item or standing
-authorization for the complete welcome permits delivery without another per-item human
-review; review-required policy waits for approval of the specific content version. The
-backend still checks resident disclosure consent, eligibility, current authorization and
-delivery deduplication. Artifact references resolve storage locations through controlled
-tools, rather than remembered download URLs.
-
-The local foundation workbench now exercises these consumer responsibilities with
-versioned rules, real PNG Artifacts and durable per-part results. Uploads and sends use
-local synthetic adapters; this is not evidence of production enablement or real-channel
-delivery. The shared contract remains in
-[welcome §6.4](../../docs/plans/active/unified-person-welcome-v1-contract.md#64-欢迎编排制卡与楼栋转发职责负责人纠偏2026-09-22).
-Receiving a resident's profile correction can trigger a controlled handoff to the room
-workflow; it does not give Erhua card-generation responsibility.
-
-## 排房预告（独立能力，生产未启用）
-
-`skills/resident-arrival` 的 `qintopia_resident_arrival`
-按 Profile 单独挂载、撤权和恢复。本期排房预告允许二花将申请中可展示的介绍整理成简短文字，并带上 PMS 确定的入住日期；这是对上文“不得改写转发内容”的限定补充，不授予改卡或制卡权限。现成卡优先，无卡先发文字，对应卡归档后仅补一次卡。默认不另发原照片，一栋、二栋通过独立受控绑定路由。
-
-挂载不代表授予发布权，宿主还须核对本栋有效直接发布授权。取消、变更楼栋、撤回展示许可或身份不明均停止；重启与恢复挂载不得重发已完成部分。原有工具及制卡授权不变。
-[模组和验收](../../skills/resident-arrival/README.md)
+- 预告使用原卡及带预计入住日期的获准介绍。确证无卡可先发文字，归档后只补一次图。
+- 正式入住且在本栋群、符合本栋规则及审批条件时，再转原卡及正式欢迎语。每阶段分开防重。
+- 不改写已审内容、不代人审批、不制卡、不单发照片、不向其他智能体派单。
 
 ## Shared identity and memory (local integration)
 

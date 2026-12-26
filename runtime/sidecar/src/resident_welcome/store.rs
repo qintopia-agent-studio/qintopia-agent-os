@@ -208,7 +208,7 @@ async fn accept_tx(
     live: bool,
 ) -> Result<Ack> {
     let e = &event.envelope;
-    let source = sqlx::query("SELECT mode, enabled AND NOT rebuilding AND execution_epoch>0 AND admission_after IS NOT NULL AS active FROM qintopia_agent_os.welcome_sources WHERE source_instance=$1 AND property_id=$2 FOR SHARE")
+    let source = sqlx::query("SELECT mode, execution_epoch, enabled AND NOT rebuilding AND execution_epoch>0 AND admission_after IS NOT NULL AS active FROM qintopia_agent_os.welcome_sources WHERE source_instance=$1 AND property_id=$2 FOR SHARE")
         .bind(&e.source_instance).bind(&e.property_id).fetch_optional(&mut **tx).await?
         .ok_or_else(|| reject(403,"unregistered_source"))?;
     let mode = source.get::<String, _>("mode");
@@ -236,7 +236,23 @@ async fn accept_tx(
         });
     }
     let key = format!("welcome-inbox/{receipt}");
-    let work = create_work(tx, &key, "welcome_event", "anan", "queued").await?;
+    // The dedicated receiver records its own intake. Legacy fixtures keep their
+    // original task owner. The source epoch belongs to acceptance, not a later read.
+    let dedicated=live || sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM qintopia_agent_os.resident_arrival_routes r
+        JOIN qintopia_agent_os.welcome_targets t ON r.target_id=t.id WHERE t.source_instance=$1 AND t.property_id=$2 AND r.enabled)")
+        .bind(&e.source_instance).bind(&e.property_id).fetch_one(&mut **tx).await?;
+    let work = if dedicated {
+        let work =
+            create_profile_work(tx, &key, "welcome_event", "erhua", "erhua", "queued").await?;
+        sqlx::query("UPDATE qintopia_agent_os.work_items SET metadata=metadata||$2 WHERE id=$1")
+            .bind(work)
+            .bind(json!({"arrival_epoch":source.get::<i64,_>("execution_epoch")}))
+            .execute(&mut **tx)
+            .await?;
+        work
+    } else {
+        create_work(tx, &key, "welcome_event", "anan", "queued").await?
+    };
     sqlx::query("UPDATE qintopia_agent_os.welcome_inbox SET work_item_id=$2 WHERE id=$1")
         .bind(receipt)
         .bind(work)

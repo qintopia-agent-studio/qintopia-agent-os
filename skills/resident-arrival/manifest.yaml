@@ -1,12 +1,12 @@
 id: skills/resident-arrival
 type: skill
-name: Resident Arrival Announcement
+name: Resident Arrival and Building Welcome
 owner: PatrickLiveCool
 status: draft
 risk_level: high
 description:
-  Independent per-Profile forwarding of allocated-stay announcements and late archived
-  welcome cards, with building routes and durable per-part receipts.
+  Erhua independently forwards the original card and authorized text for the arrival
+  preview and formal welcome, with scoped building routes and per-phase receipts.
 source:
   path: skills/resident-arrival
   reference: current-monorepo
@@ -22,6 +22,7 @@ validation:
     - pnpm test:business -- --feature resident-arrival
     - pnpm registry:check
 dependencies:
+  - skills/qiwe
   - skills/resident-welcome-card
   - workflows/resident-welcome
   - runtime/sidecar

@@ -199,11 +199,13 @@ async def response_bytes(response, limit):
     return bytes(data)
 
 
-async def post(http, url, token, **kwargs):
+async def post(http, url, token, *, single_result=False, **kwargs):
     async with http.post(
         url, headers={"x-qiwei-token": token}, allow_redirects=False, **kwargs
     ) as resp:
         result = json.loads(await response_bytes(resp, 65536))
+    if single_result and isinstance(result.get("data"), list) and len(result["data"]) == 1:
+        result["data"] = result["data"][0]
     if (
         type(result.get("code")) is not int
         or result["code"] != 0
@@ -427,9 +429,54 @@ class ChartReplies:
                 ):
                     waiting.set_result(fields)
 
-    async def deliver(self, adapter, event, chat, digest):
+    async def upload_for_delivery(self, http, q, data, filename, hosts, media_type):
+        """Share transport and callback correlation only. Each caller checks its own grant."""
         from aiohttp import FormData
 
+        md5 = hashlib.md5(data).hexdigest()
+        upload = FormData()
+        upload.add_field("method", "/cloud/cloudUpload")
+        upload.add_field("guid", q.guid)
+        upload.add_field("file", data, filename=filename, content_type=media_type)
+        temp = await post(
+            http,
+            q.api_url,
+            q.token,
+            data=upload,
+        )
+        url = temp["cloudUrl"]
+        if https(url).hostname not in hosts:
+            raise ValueError("unapproved_media_host")
+        async with http.get(url, allow_redirects=False) as resp:
+            if await response_bytes(resp, len(data)) != data:
+                raise ValueError("temporary_bytes_changed")
+        async with self.registration:
+            receipt = await post(
+                http,
+                q.api_url,
+                q.token,
+                json={
+                    "method": "/cloud/cdnUploadByUrlAsync",
+                    "params": {
+                        "guid": q.guid,
+                        "filename": filename,
+                        "fileUrl": url,
+                        "fileType": 1,
+                    },
+                },
+            )
+            rid = receipt["requestId"]
+            if not isinstance(rid, str) or not rid.strip() or rid in self.pending:
+                raise ValueError("invalid_correlation")
+            future = asyncio.get_running_loop().create_future()
+            self.pending[rid] = (future, md5, len(data), filename, q.guid)
+        try:
+            fields = await asyncio.wait_for(future, 45)
+        finally:
+            self.pending.pop(rid, None)
+        return fields
+
+    async def deliver(self, adapter, event, chat, digest):
         if not self.allowed(adapter, event, chat):
             raise ValueError("origin_denied")
         q = adapter.qiwe
@@ -452,52 +499,12 @@ class ChartReplies:
         ):
             raise ValueError("contact_denied")
         data = upload_image(await trusted_chart(digest))
-        md5 = hashlib.md5(data).hexdigest()
         filename = digest + ".jpg"
         # Claim before any external write. Lost receipts, process death or duplicate callbacks
         # cannot repeat an upload/send for this inbound event and image.
         marker = receipt_path(q, event, chat, digest)
         async with transfer_session(marker) as http:
-            upload = FormData()
-            upload.add_field("method", "/cloud/cloudUpload")
-            upload.add_field("guid", q.guid)
-            upload.add_field("file", data, filename=filename, content_type="image/jpeg")
-            temp = await post(
-                http,
-                q.api_url,
-                q.token,
-                data=upload,
-            )
-            url = temp["cloudUrl"]
-            if https(url).hostname not in hosts:
-                raise ValueError("unapproved_media_host")
-            async with http.get(url, allow_redirects=False) as resp:
-                if await response_bytes(resp, len(data)) != data:
-                    raise ValueError("temporary_bytes_changed")
-            async with self.registration:
-                receipt = await post(
-                    http,
-                    q.api_url,
-                    q.token,
-                    json={
-                        "method": "/cloud/cdnUploadByUrlAsync",
-                        "params": {
-                            "guid": q.guid,
-                            "filename": filename,
-                            "fileUrl": url,
-                            "fileType": 1,
-                        },
-                    },
-                )
-                rid = receipt["requestId"]
-                if not isinstance(rid, str) or not rid.strip() or rid in self.pending:
-                    raise ValueError("invalid_correlation")
-                future = asyncio.get_running_loop().create_future()
-                self.pending[rid] = (future, md5, len(data), filename, q.guid)
-            try:
-                fields = await asyncio.wait_for(future, 45)
-            finally:
-                self.pending.pop(rid, None)
+            fields = await self.upload_for_delivery(http, q, data, filename, hosts, "image/jpeg")
             if not self.allowed(adapter, event, chat):
                 raise ValueError("callback_or_origin_mismatch")
             if (

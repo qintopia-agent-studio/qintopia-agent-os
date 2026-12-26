@@ -1,6 +1,6 @@
 # Agent Capability Matrix
 
-Updated: 2026-09-22
+Baseline 2026-09-22. Building welcome responsibilities updated 2026-12-26.
 
 This matrix summarizes Agent packages and explicitly local additions. It is an
 operations view, not a permission implementation.
@@ -8,8 +8,8 @@ operations view, not a permission implementation.
 | Agent                    | Status            | Main capabilities                                                            | External send risk | Writes data | Requires approval                                                   |
 | ------------------------ | ----------------- | ---------------------------------------------------------------------------- | ------------------ | ----------- | ------------------------------------------------------------------- |
 | `default`                | adopting          | routing, coordination, escalation                                            | possible           | possible    | production, publication, spending, policy, member decisions         |
-| `erhua`                  | adopting          | QiWe group replies, Public-safe context, consultation handoff, trainer notes | yes                | yes         | live ops, refunds, compensation, complaints, internal disclosure    |
-| `anan`                   | draft/local-only  | welcome orchestration through shared scopes, work items and artifacts        | no (local only)    | yes         | production activation, real attachments and real delivery           |
+| `erhua`                  | adopting          | QiWe group replies, public-safe context, handoff, training, building welcome | yes                | yes         | live ops, refunds, compensation, complaints, internal disclosure    |
+| `anan`                   | draft/local-only  | legacy local welcome simulation through shared scopes and stored artifacts   | no (local only)    | yes         | production activation, real attachments and real delivery           |
 | `xiaoman`                | adopting          | activity signals, work-item creation, visual/evidence/send preparation       | yes                | yes         | publication, group sends, private material, unverified field claims |
 | `wenyuange`              | adopting          | knowledge lookup, evidence, source quality, disclosure filtering             | no                 | yes         | member-scoped data, external/internal disclosure, writes            |
 | `silaoshi`               | adopting          | operations SOP, checklists, follow-up drafts, scheduled ops jobs             | yes                | yes         | announcements, budget, rules, member handling, production changes   |
@@ -30,9 +30,13 @@ operations view, not a permission implementation.
   internal `poster_brief` artifacts; it does not make the profile or image generation
   production-approved.
 - The foundation batch wires Erhua identity, knowledge and self-memory tools and the
-  Anan/Huabaosi/Erhua welcome executors to local durable services. Welcome PNG rendering
-  is real; source facts, application attachments and sends are synthetic. Real-model
+  legacy welcome executors to local durable services. Welcome PNG rendering is real;
+  source facts, application attachments and sends are synthetic. Real-model
   understanding, real channel ingestion and production delivery are not established.
+- [Building previews and formal welcomes](../../skills/resident-arrival/README.md)
+  belong to Erhua alone. The optional profile tool, worker and per-building publication
+  grants are disabled by default. The legacy fixture has no delivery role on these
+  routes.
 - `anan` is independently registered but excluded from production profile and deploy
   targets. A package registration does not authorize runtime activation.
 - Every active Agent template must declare `dry_run_expectations`.

@@ -1,5 +1,7 @@
 //! Independent arrival forwarding; never creates or mutates a welcome card.
+mod archive;
 mod context;
+mod formal;
 pub(super) mod receiver;
 mod refresh;
 use super::store::audit;
@@ -9,42 +11,38 @@ pub use receiver::run_ingress;
 pub(super) async fn fixture_request(
     pool: &sqlx::PgPool,
     tenant: &str,
+    mode: &str,
     value: serde_json::Value,
 ) -> anyhow::Result<serde_json::Value> {
     handle(
         pool,
         &Scope {
             tenant: tenant.into(),
-            mode: "synthetic".into(),
+            mode: mode.into(),
         },
         &serde_json::from_value(value)?,
     )
     .await
 }
 #[cfg(all(test, feature = "postgres-integration-tests"))]
-pub(super) async fn fixture_refresh(
-    pool: &sqlx::PgPool,
+pub(super) async fn fixture_refresh<F>(
+    pool: &PgPool,
     tenant: &str,
-    request: serde_json::Value,
-    root: String,
-) -> anyhow::Result<serde_json::Value> {
+    mode: &str,
+    request: Value,
+    get: F,
+) -> Result<Value>
+where
+    F: FnOnce(String, String, String) -> Result<Value> + Send + 'static,
+{
     refresh::reobserve(
         pool,
         &Scope {
             tenant: tenant.into(),
-            mode: "synthetic".into(),
+            mode: mode.into(),
         },
         &serde_json::from_value(request)?,
-        move |source, property, order| {
-            super::client::Client::synthetic(
-                &root,
-                "simulated-read-only".into(),
-                source,
-                property,
-                true,
-            )?
-            .order(&order)
-        },
+        get,
     )
     .await
 }
@@ -59,6 +57,10 @@ use uuid::Uuid;
 #[serde(deny_unknown_fields)]
 struct Request {
     operation: String,
+    phase: Option<String>,
+    proof_hash: Option<String>,
+    display_name: Option<String>,
+    member_observed_at: Option<chrono::DateTime<chrono::Utc>>,
     profile: String,
     case_ref: Option<Uuid>,
     basis_hash: Option<String>,
@@ -97,6 +99,9 @@ pub async fn run() -> Result<()> {
                 | "reservation_required"
                 | "direct_authority_required"
                 | "card_version_ambiguous"
+                | "welcome_rule_required"
+                | "current_target_membership_required"
+                | "arrival_phase_conflict"
                 | "source_changed"
                 | "part_order_required" => code.as_str(),
                 _ => "ledger_unavailable",
@@ -106,6 +111,20 @@ pub async fn run() -> Result<()> {
     };
     println!("{response}");
     Ok(())
+}
+
+/// A configured route reserves both building phases for Erhua. Disabling
+/// it cannot silently switch delivery back to an older sender.
+pub(super) async fn owns_building(
+    tx: &mut Transaction<'_, Postgres>,
+    case: Uuid,
+    target: Uuid,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_targets t WHERE t.id=$2 AND t.kind='building'
+        AND (EXISTS(SELECT 1 FROM qintopia_agent_os.resident_arrival_routes r WHERE r.target_id=t.id)
+        OR EXISTS(SELECT 1 FROM qintopia_agent_os.resident_arrival_parts p WHERE p.case_id=$1 AND p.status<>'prepared')
+        OR EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_actions a WHERE a.case_id=$1 AND a.foundation_basis ? 'arrival_destination')))")
+        .bind(case).bind(target).fetch_one(&mut **tx).await?)
 }
 
 /// A confirmed arrival can use the original card host for archive-only work.
@@ -122,6 +141,7 @@ pub(super) async fn require_archive_basis(
     let req = Request {
         profile: "erhua".into(),
         case_ref: Some(case),
+        phase: Some("preview".into()),
         ..Default::default()
     };
     context::resolve(tx, &scope, &req, true).await?;
@@ -171,13 +191,9 @@ async fn host_request() -> Result<Value> {
 }
 
 async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
+    ensure!(req.profile == "erhua", "permission_denied");
     ensure!(
-        !req.profile.is_empty()
-            && req.profile.len() <= 64
-            && req
-                .profile
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b)),
+        matches!(req.phase.as_deref(), None | Some("preview" | "formal")),
         "invalid_request"
     );
     if req.operation == "refresh" && scope.mode == "live" {
@@ -223,12 +239,31 @@ async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
         .bind(format!("resident-arrival/{case}"))
         .execute(&mut *tx)
         .await?;
+    if matches!(req.operation.as_str(), "prepare_formal" | "begin")
+        && req.phase.as_deref() == Some("formal")
+    {
+        // Same tenant -> case lock order as the shared rule and approval paths.
+        sqlx::query(
+            "SELECT 1 FROM qintopia_agent_os.collaboration_tenants WHERE tenant_key=$1 FOR UPDATE",
+        )
+        .bind(&scope.tenant)
+        .fetch_one(&mut *tx)
+        .await?;
+    }
     let output = match req.operation.as_str() {
         "refresh_route" => {
             let basis = context::resolve(&mut tx, scope, req, true).await?;
-            json!({"building":basis["destination"]["building"], "target":basis["destination"]["target"], "basis_hash":super::digest(&serde_json::to_vec(&basis)?)})
+            json!({"phase":basis["phase"],"building":basis["destination"]["building"], "target":basis["destination"]["target"], "basis_hash":super::digest(&serde_json::to_vec(&basis)?)})
         }
         "context" => context::current(&mut tx, scope, req).await?,
+        "associate" => archive::associate(&mut tx, scope, req).await?,
+        "prepare_formal" => formal::prepare(pool, &mut tx, scope, req).await?,
+        "begin" if req.phase.as_deref() == Some("formal") => {
+            formal::begin(pool, &mut tx, scope, req).await?
+        }
+        "finish" if req.phase.as_deref() == Some("formal") => {
+            formal::finish(&mut tx, scope, req).await?
+        }
         "begin" => begin(&mut tx, scope, req).await?,
         "finish" => finish(&mut tx, scope, req).await?,
         _ => return Err(anyhow!("invalid_request")),
@@ -248,19 +283,25 @@ pub(super) async fn pending(
         .bind(&scope.tenant).bind(profile).fetch_one(&mut **tx).await?;
     let mut rows = vec![];
     for _ in 0..2 {
-        rows=sqlx::query_scalar("SELECT DISTINCT c.id FROM qintopia_agent_os.welcome_cases c
+        rows=sqlx::query_scalar(&format!("SELECT DISTINCT c.id FROM qintopia_agent_os.welcome_cases c
             JOIN qintopia_agent_os.welcome_source_versions v ON v.source_instance=c.source_instance AND v.property_id=c.property_id AND v.aggregate_type='order' AND v.aggregate_id=c.order_id
             JOIN qintopia_agent_os.welcome_sources s ON s.source_instance=c.source_instance AND s.property_id=c.property_id AND s.enabled AND NOT s.rebuilding AND s.mode=$4
             JOIN qintopia_agent_os.welcome_targets t ON t.source_instance=c.source_instance AND t.property_id=c.property_id AND t.kind='building' AND t.building_code=v.projection->>'building' AND t.enabled
             JOIN qintopia_agent_os.resident_arrival_routes r ON r.target_id=t.id AND r.enabled AND r.tenant_key=$1 AND r.profile=$2
+            {events}
             WHERE ($3::uuid IS NULL OR c.id>$3) AND NOT c.manual_hold AND c.application_id IS NOT NULL
-            AND (SELECT count(*) FROM qintopia_agent_os.resident_arrival_parts p WHERE p.case_id=c.id AND p.status='sent')<2
+            AND NOT v.invalidated AND NOT v.conflicted AND s.execution_epoch>0
             AND NOT EXISTS(SELECT 1 FROM qintopia_agent_os.resident_arrival_parts p WHERE p.case_id=c.id AND p.status IN ('sending','unknown'))
-            AND EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_inbox i WHERE i.source_instance=c.source_instance AND i.property_id=c.property_id AND i.status='completed'
-                AND i.envelope->>'aggregate_type'='order' AND i.envelope->>'aggregate_id'=c.order_id AND i.envelope->>'origin'='live'
-                AND i.envelope->>'event_type' IN ('pms.order.created','pms.stay.arrangement_changed')
-                AND (i.envelope->>'recorded_at')::timestamptz>=r.activated_at AND (i.envelope->>'recorded_at')::timestamptz>=s.admission_after)
-            ORDER BY c.id LIMIT 100")
+            AND NOT EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_actions a JOIN qintopia_agent_os.welcome_targets b ON b.id=a.target_id
+                WHERE a.case_id=c.id AND b.kind='building' AND a.status IN ('sending','unknown','claimed','failed'))
+            AND ((events.preview AND (v.projection->>'state'='Reserved' OR (v.projection->>'state'='InHouse' AND EXISTS(
+                SELECT 1 FROM qintopia_agent_os.resident_arrival_parts p WHERE p.case_id=c.id AND p.part='text' AND p.status='sent')))
+                AND (SELECT count(*) FROM qintopia_agent_os.resident_arrival_parts p WHERE p.case_id=c.id AND p.status='sent')<2
+                AND NOT EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_actions a JOIN qintopia_agent_os.welcome_targets b ON b.id=a.target_id
+                    WHERE a.case_id=c.id AND b.kind='building' AND a.phase='preview' AND a.status='succeeded'))
+            OR (events.formal AND v.projection->>'state'='InHouse'
+                AND (SELECT count(*) FROM qintopia_agent_os.welcome_actions a WHERE a.case_id=c.id AND a.target_id=t.id AND a.phase='formal' AND a.status='succeeded')<2))
+            ORDER BY c.id LIMIT 100", events=context::EVENTS))
             .bind(&scope.tenant).bind(profile).bind(after).bind(&scope.mode).fetch_all(&mut **tx).await?;
         if !rows.is_empty() || after.is_none() {
             break;
@@ -280,6 +321,8 @@ async fn begin(tx: &mut Transaction<'_, Postgres>, scope: &Scope, req: &Request)
         .filter(|p| matches!(*p, "image" | "text"))
         .ok_or_else(|| anyhow!("invalid_request"))?;
     let current = context::current(tx, scope, req).await?;
+    ensure!(current["phase"] == "preview", "arrival_phase_conflict");
+    ensure!(current["card"]["archive_work"].is_null(), "source_changed");
     let states = &current["parts"];
     if states[part] == "sent" {
         return Ok(json!({"status":"sent"}));

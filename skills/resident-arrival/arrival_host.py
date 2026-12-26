@@ -1,7 +1,7 @@
 """Socket requests and bounded worker ticks share the same Profile authorization."""
 import argparse
 from collections import Counter
-from arrival_access import TOKEN, host_frame
+from arrival_access import PUBLIC_ERRORS, TOKEN, host_frame
 import json
 import os
 from pathlib import Path
@@ -9,12 +9,7 @@ import socketserver
 import sys
 
 from arrival_access import ArrivalError, FRAME_LIMIT, Grant, RouteNotAuthorized, arguments, peer_uid, private_file, unique_json
-from arrival_service import ArrivalService, Ledger
-
-PUBLIC_ERRORS = frozenset({"disabled", "invalid_request", "permission_denied", "case_or_route_not_ready",
-                          "stay_not_applicable", "pms_refresh_required", "arrival_date_required", "changed_stay_requires_review",
-                          "reservation_required", "direct_authority_required", "card_version_ambiguous", "source_changed",
-                          "part_order_required", "card_readback_required", "target_not_authorized", "ledger_unavailable"})
+from arrival_service import ArrivalService, Ledger, QiWeSender
 
 
 class ArrivalHost:
@@ -129,9 +124,9 @@ class Server(socketserver.UnixStreamServer):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="办理受权的排房预告，不制作卡片")
+    parser = argparse.ArgumentParser(description="办理获授权的排房预告和正式入住欢迎")
     parser.add_argument("--config", required=True)
-    parser.add_argument("--once", action="store_true", help="执行一次有界轮次，处理排房事项及已归档补卡")
+    parser.add_argument("--once", action="store_true", help="执行一次有界轮次，处理排房预告、已归档补卡及正式欢迎")
     parser.add_argument("--request-tick", action="store_true", help="仅请求受权二花后台一轮；不加载渠道配置")
     args = parser.parse_args()
     config = unique_json(private_file(args.config))
@@ -153,9 +148,9 @@ def main():
     os.umask(0o077)
     # This separate process imports the existing host-only adapters, not its tool or renderer.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "resident-welcome-card"))
-    from adapters import FeishuWelcomeStore, RegisteredWeComSender
+    from adapters import FeishuWelcomeStore
     provider = FeishuWelcomeStore(config["adapters"]["feishu"])
-    sender = RegisteredWeComSender(config["adapters"]["wecom"])
+    sender = QiWeSender(config["adapters"]["qiwe"])
     service = ArrivalService(Ledger(config["sidecar_binary"], config["ledger_environment"]), provider, sender, config["scratch_dir"], refresh_stale=True)
     host = ArrivalHost(config["grants_file"], service)
     if args.once:

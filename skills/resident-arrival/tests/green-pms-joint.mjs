@@ -52,7 +52,7 @@ try {
   await pms.owner.query(
     "UPDATE integration_deliveries SET next_attempt_at=clock_timestamp()+interval '1 day'"
   );
-  const { receipt } = await pms.booking(2);
+  const { receipt } = await pms.booking();
   proxy = await tlsProxy();
   receiver = spawn(
     "cargo",
@@ -67,6 +67,7 @@ try {
       "--",
       "--ignored",
       "--exact",
+      "--nocapture",
     ],
     {
       cwd: agentRoot,
@@ -112,11 +113,23 @@ try {
   await ready();
   await pms.resume();
   await pms.startWorker(proxy.ca);
+  // Check in only after Agent OS has read and confirmed this booking.
+  for (let i = 0; i < 600 && !output.includes("ARRIVAL_JOINT_PREVIEW_READY"); i++) {
+    if (receiver.exitCode !== null) break;
+    await delay(100);
+  }
+  assert.match(output, /ARRIVAL_JOINT_PREVIEW_READY/);
+  const checkedIn = await pms.command("CHECK_IN", { orderId: receipt.result.orderId });
+  await checkedIn.replay();
   assert.equal(await finished, 0, output);
   assert.match(output, /1 passed; 0 failed/);
-  assert.ok(proxy.state.records.some((record) => record.status === 202));
+  assert.match(output, /ARRIVAL_JOINT_FOUR_RECEIPTS/);
+  const accepted = new Set(
+    proxy.state.records.filter((r) => r.status === 202).map((r) => r.eventId)
+  );
+  assert.ok(accepted.size >= 2);
   console.log(
-    "PMS booking, signed delivery, order readback, confirmed application and Erhua pending case passed"
+    "PMS booking and check-in, signed delivery, independent Erhua readback and four simulated QiWe receipts passed"
   );
 } finally {
   if (receiver && receiver.exitCode === null) receiver.kill();

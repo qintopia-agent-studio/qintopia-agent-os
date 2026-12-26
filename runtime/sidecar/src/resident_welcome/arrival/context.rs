@@ -12,12 +12,37 @@ use serde_json::{json, Value};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
+// The same event must be attributable to this stay in both the bounded scan
+// and the locked send decision. A baseline, a replay from an earlier activation
+// or a later GET on its own is never a delivery trigger.
+pub(super) const EVENTS: &str = "JOIN LATERAL (
+    SELECT bool_or(i.envelope->>'event_type' IN ('pms.order.created','pms.stay.arrangement_changed')) AS preview,
+           bool_or(i.envelope->>'event_type'='pms.stay.checked_in') AS formal
+    FROM qintopia_agent_os.welcome_inbox i
+    JOIN qintopia_agent_os.work_items w ON w.id=i.work_item_id AND w.metadata->>'arrival_epoch'=s.execution_epoch::text
+    WHERE i.source_instance=c.source_instance AND i.property_id=c.property_id AND i.status='completed'
+        AND i.envelope->>'origin'='live' AND i.envelope->>'aggregate_type'='order' AND i.envelope->>'aggregate_id'=c.order_id
+        AND i.envelope->'refs'->>'order_id'=c.order_id AND i.envelope->'refs'->>'stay_id'=c.stay_id
+        AND (i.envelope->>'recorded_at')::timestamptz>=r.activated_at
+        AND (i.envelope->>'recorded_at')::timestamptz>=s.admission_after
+        AND (i.envelope->>'aggregate_revision')::numeric<=v.revision
+    ) events ON events.preview OR events.formal";
+
 pub(super) async fn current(
     tx: &mut Transaction<'_, Postgres>,
     scope: &Scope,
     req: &Request,
 ) -> Result<Value> {
-    resolve(tx, scope, req, false).await
+    let current = resolve(tx, scope, req, false).await?;
+    if let Some(attempt) = req.attempt {
+        let current_attempt:bool=sqlx::query_scalar("SELECT EXISTS(
+            SELECT 1 FROM qintopia_agent_os.resident_arrival_parts WHERE case_id=$1 AND part=$2 AND attempt_id=$3 AND status='sending' AND $4='preview'
+            UNION ALL SELECT 1 FROM qintopia_agent_os.welcome_actions WHERE case_id=$1 AND part=$2 AND attempt_id=$3 AND status='sending' AND $4='formal'
+                AND phase='formal' AND foundation_basis ? 'arrival_destination')")
+            .bind(req.case_ref).bind(&req.part).bind(attempt).bind(current["phase"].as_str()).fetch_one(&mut **tx).await?;
+        ensure!(current_attempt, "source_changed");
+    }
+    Ok(current)
 }
 
 pub(super) async fn resolve(
@@ -27,7 +52,7 @@ pub(super) async fn resolve(
     read_basis: bool,
 ) -> Result<Value> {
     let case = req.case_ref.ok_or_else(|| anyhow!("invalid_request"))?;
-    let rows = sqlx::query("SELECT c.*,a.revision AS application_revision,a.consent_version,a.field_hash,a.record_ref,
+    let rows = sqlx::query(&format!("SELECT c.*,events.preview,events.formal,a.revision AS application_revision,a.consent_version,a.field_hash,a.record_ref,
         v.projection,v.projection_hash,s.execution_epoch,t.id AS target,t.version AS target_version,t.building_code,t.namespace,t.conversation_ref,
         r.id AS route,r.version AS route_version,r.authority_person,r.authority_grant,r.resource_sha256,f.scope_id
         FROM qintopia_agent_os.welcome_cases c
@@ -42,15 +67,10 @@ pub(super) async fn resolve(
         JOIN qintopia_agent_os.welcome_foundation_targets f ON f.target_id=t.id AND f.tenant_key=r.tenant_key
         JOIN qintopia_agent_os.collaboration_scopes sc ON sc.id=f.scope_id AND sc.tenant_key=f.tenant_key AND sc.status='active'
         JOIN qintopia_agent_os.collaboration_tenants ten ON ten.tenant_key=r.tenant_key AND ten.initialized AND ten.mode=$4
-        WHERE c.id=$1 AND NOT c.manual_hold AND EXISTS(
-            SELECT 1 FROM qintopia_agent_os.welcome_inbox i WHERE i.source_instance=c.source_instance AND i.property_id=c.property_id
-            AND i.status='completed' AND i.envelope->>'aggregate_type'='order' AND i.envelope->>'aggregate_id'=c.order_id
-            AND i.envelope->>'origin'='live' AND i.envelope->>'event_type' IN ('pms.order.created','pms.stay.arrangement_changed')
-            AND (i.envelope->>'recorded_at')::timestamptz>=r.activated_at
-            AND (i.envelope->>'recorded_at')::timestamptz>=s.admission_after
-            AND (i.envelope->>'aggregate_revision')::numeric<=v.revision)
+        {EVENTS}
+        WHERE c.id=$1 AND NOT c.manual_hold
         AND EXISTS(SELECT 1 FROM qintopia_agent_os.capabilities cap WHERE cap.capability_key='resident_arrival.forward' AND cap.enabled AND $3=ANY(cap.allowed_callers))
-        ORDER BY r.id LIMIT 2 FOR SHARE OF c,a,l,p,ids,v,s,t,r,f,sc,ten")
+        ORDER BY r.id LIMIT 2 FOR SHARE OF c,a,l,p,ids,v,s,t,r,f,sc,ten"))
         .bind(case).bind(&scope.tenant).bind(&req.profile).bind(&scope.mode).fetch_all(&mut **tx).await?;
     ensure!(rows.len() == 1, "case_or_route_not_ready");
     let row = &rows[0];
@@ -95,8 +115,12 @@ pub(super) async fn resolve(
     .bind(case)
     .fetch_optional(&mut **tx)
     .await?;
-    let parts = states(tx, case).await?;
-    let effect = parts.as_object().unwrap().values().any(|v| v != "prepared");
+    let preview = states(tx, case).await?;
+    let effect = preview
+        .as_object()
+        .unwrap()
+        .values()
+        .any(|v| v != "prepared");
     if effect {
         ensure!(
             existing
@@ -105,13 +129,31 @@ pub(super) async fn resolve(
             "changed_stay_requires_review"
         );
     }
-    ensure!(
-        (snapshot.state == StayState::Reserved && arrival >= snapshot.business_date)
-            || (effect
-                && parts.get("text") == Some(&json!("sent"))
-                && snapshot.state == StayState::InHouse),
-        "reservation_required"
-    );
+    let in_house = snapshot.state == StayState::InHouse && arrival <= snapshot.business_date;
+    let formal_due = in_house && row.get::<bool, _>("formal");
+    let late = in_house && preview["text"] == "sent";
+    let formal = match req.phase.as_deref() {
+        Some("formal") => true,
+        Some("preview") => false,
+        _ => formal_due && (!late || preview["image"] == "sent"),
+    };
+    let phase = if formal { "formal" } else { "preview" };
+    let parts = super::formal::check_history(tx, case, &destination, formal, &preview).await?;
+    if formal {
+        // A late preview image is its own promised part. A concurrent formal
+        // request must not close it out or overtake an unconfirmed attempt.
+        ensure!(
+            formal_due && (!late || preview["image"] == "sent"),
+            "arrival_phase_conflict"
+        );
+    } else {
+        ensure!(
+            row.get::<bool, _>("preview")
+                && ((snapshot.state == StayState::Reserved && arrival >= snapshot.business_date)
+                    || late),
+            "reservation_required"
+        );
+    }
     let author: Uuid = row.get("authority_person");
     let target_scope: Uuid = row.get("scope_id");
     let rule = authorize_current(
@@ -137,7 +179,8 @@ pub(super) async fn resolve(
     ensure!(
         rule.status == "autonomous"
             && rule.grant_id == Some(row.get("authority_grant"))
-            && publish.status == "autonomous",
+            && (publish.status == "autonomous"
+                || (formal && publish.status == "confirmation_required")),
         "direct_authority_required"
     );
     if read_basis {
@@ -150,29 +193,21 @@ pub(super) async fn resolve(
             "pms_refresh_required"
         );
         return Ok(
-            json!({"snapshot": snapshot, "destination":destination,"parts":parts,"field_hash":row.get::<String,_>("field_hash"),"consent_version":row.get::<i64,_>("consent_version"),"version":row.get::<i64,_>("version")}),
+            json!({"phase":phase,"snapshot": snapshot, "destination":destination,"parts":parts,"field_hash":row.get::<String,_>("field_hash"),"consent_version":row.get::<i64,_>("consent_version"),"version":row.get::<i64,_>("version")}),
         );
     }
-    let cards = sqlx::query("SELECT ar.id,ar.content_hash,right(u.storage_ref,64) AS token_hash
-        FROM qintopia_agent_os.welcome_artifact_bindings b
-        JOIN qintopia_agent_os.artifacts ar ON ar.id=b.artifact_id AND ar.artifact_type='welcome_card'
-        JOIN qintopia_agent_os.welcome_upload_intents u ON u.artifact_id=ar.id AND u.status='registered' AND u.storage_ref=ar.artifact_uri AND u.content_hash=ar.content_hash
-        WHERE b.case_id=$1 AND b.application_id=$2 AND b.case_version=$3 AND b.application_revision=$4 AND b.consent_version=$5 AND b.revoked_at IS NULL
-          AND ar.metadata->>'shared_archive_resource'=$6
-          AND right(u.storage_ref,64) ~ '^[a-f0-9]{64}$'
-          AND u.storage_ref=concat('feishu-base://resident-welcome/',b.application_id,'/',ar.id,'/',right(u.storage_ref,64))
-        ORDER BY ar.created_at DESC,ar.id DESC LIMIT 2 FOR SHARE OF b,ar,u")
-        .bind(case).bind(row.get::<Uuid,_>("application_id")).bind(row.get::<i64,_>("version"))
-        .bind(row.get::<i64,_>("application_revision")).bind(row.get::<i64,_>("consent_version"))
-        .bind(row.get::<String,_>("resource_sha256")).fetch_all(&mut **tx).await?;
-    ensure!(cards.len() <= 1, "card_version_ambiguous");
-    let card = cards.first().map(|c| json!({"artifact":c.get::<Uuid,_>("id"),"digest":c.get::<String,_>("content_hash"),"token_hash":c.get::<String,_>("token_hash")}));
-    let basis = json!({"destination":destination,"case_version":row.get::<i64,_>("version"),
+    let member = if formal {
+        super::formal::member(tx, &destination).await?
+    } else {
+        Value::Null
+    };
+    let card = super::archive::current(tx, case, row, scope).await?;
+    let basis = json!({"member":member,"phase":phase,"destination":destination,"case_version":row.get::<i64,_>("version"),
         "field_hash":row.get::<String,_>("field_hash"),"application_revision":row.get::<i64,_>("application_revision"),
         "consent_version":row.get::<i64,_>("consent_version"),"projection_hash":row.get::<String,_>("projection_hash"),
         "authority":rule.grant_id,"publish":publish.grant_id,"card":card});
     Ok(
-        json!({"case_ref":case,"record":row.get::<String,_>("record_ref"),"profile":req.profile,
+        json!({"case_ref":case,"member":member,"phase":phase,"formal_due":formal_due,"scope_id":target_scope,"authority_person":author,"record":row.get::<String,_>("record_ref"),"profile":req.profile,
         "route":route,"target":row.get::<Uuid,_>("target"),"building":snapshot.building,
         "namespace":row.get::<String,_>("namespace"),"conversation":row.get::<String,_>("conversation_ref"),
         "arrival_date":arrival,"field_hash":row.get::<String,_>("field_hash"),"resource_sha256":row.get::<String,_>("resource_sha256"),
