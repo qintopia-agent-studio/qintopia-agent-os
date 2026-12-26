@@ -96,7 +96,6 @@ def main():
         assert proposal["preview"]["impact"]["active_plans"] == 0
         assert proposal["preview"]["after"]["publication_allowed"]
         assert "确认管理" not in proposal["reply"] and "在地群" in proposal["reply"]
-        assert proposal["reply"] == proposal["preview"]["display_text"]
         deliver(proposal, ok=False)
         deliver(proposal, raw={"dryRun": True})
         deliver(proposal, raw={"code": 0, "data": {}})
@@ -117,7 +116,9 @@ def main():
         assert "确认管理" not in preview["reply"]
         turn(owner, "先不要，就看看。", prepare, confirm, ok=False)
         assert not turn(owner, "查一下", query, listing)["plans"]
-        turn(owner, "按刚才的方案重新预览。", prepare, create)
+        created = turn(owner, "按刚才的方案重新预览。", prepare, create)
+        assert all(v in created["reply"] for v in ("每日新闻计划确认", "在地群", "07:30", "科技和生活", "娱乐", "15 条"))
+        deliver(created)
         saved = turn(owner, "可以。", prepare, confirm)
         assert saved["status"] == "saved" and saved["external_send_executed"] is False
         sample = turn(owner, "我先看个样稿。", query, {**listing, "view": "news_preview"})
@@ -130,6 +131,8 @@ def main():
         assert proposed["preview"]["before"] == saved["plan"]
         assert proposed["sample"]["preview_only"] and not proposed["sample"]["external_send_executed"]
         assert proposed["sample"]["text"].startswith("在地资讯") and "模拟资讯社" in proposed["sample"]["text"]
+        assert proposed["sample"]["text"] in proposed["reply"] and "周一至周五" in proposed["reply"]
+        deliver(proposed)
         changed = turn(owner, "嗯，这个可以，以后就这么发。", prepare, confirm)
         assert changed["plan"] == proposed["preview"]["after"] and changed["plan"]["version"] == 2
         assert "sample" not in changed and not changed["external_send_executed"]
@@ -137,7 +140,13 @@ def main():
         assert len(applications) == 1
         grant = {"action": "grant", "application": applications[0]["application"],
                  "group": "在地群", "capability": "daily_news", "permissions": ["view", "preview"]}
-        turn(owner, "让这位同事看在地群的新闻计划和样稿。", prepare, grant)
+        delegation = turn(owner, "让这位同事看在地群的新闻计划和样稿。", prepare, grant)
+        assert all(v in delegation["reply"] for v in ("委派确认", "在地群", delegation["preview"]["applicant_name"],
+                                                      "查看计划", "预览样稿", "未单设到期日"))
+        deliver(delegation, suffix="被改写")
+        assert turn(owner, "好的。", prepare, confirm, ok=False)["code"] == "news_preview_delivery_required"
+        assert turn(peer, "现在能查了吗？", query, listing, ok=False)["code"] == "management_scope_denied"
+        deliver(turn(owner, "请重新预览这份委派。", prepare, grant))
         allowed = turn(owner, "好的。", prepare, confirm)
         assert allowed["status"] == "granted"
         view = turn(peer, "在地群发什么？", query, listing)
@@ -145,7 +154,9 @@ def main():
         revoke = {**approve, "operation": "revoke_publish"}
         assert turn(peer, "撤销本群新闻发布。", prepare, revoke, ok=False)["code"] == "management_scope_denied"
         assert turn(peer, "我看看样稿。", query, {**listing, "view": "news_preview"})["preview_only"]
-        turn(owner, "撤回刚才的新闻授权。", prepare, {"action": "revoke", "grant": allowed["grant"]["id"]})
+        withdrawn = turn(owner, "撤回刚才的新闻授权。", prepare, {"action": "revoke", "grant": allowed["grant"]["id"]})
+        assert all(v in withdrawn["reply"] for v in ("撤销", "在地群", "预览样稿", "查看计划"))
+        deliver(withdrawn)
         assert turn(owner, "同意。", prepare, confirm)["status"] == "revoked"
         assert turn(peer, "还能看吗？", query, listing, ok=False)["code"] == "management_scope_denied"
         old_query = tools[query]
@@ -165,9 +176,9 @@ def main():
         assert plan["settings"]["limit"] == 12 and plan["settings"]["template"]["highlights"] == 3
         assert plan["settings"]["template"]["title"] == "在地资讯"
         pause = {"action": "news", "group": "在地群", "plan": plan["key"], "operation": "pause"}
-        turn(owner, "先暂停这期计划。", prepare, pause)
+        deliver(turn(owner, "先暂停这期计划。", prepare, pause))
         assert turn(owner, "确认暂停。", prepare, confirm)["plan"]["paused"]
-        turn(owner, "恢复原来的新闻计划。", prepare, {**pause, "operation": "resume"})
+        deliver(turn(owner, "恢复原来的新闻计划。", prepare, {**pause, "operation": "resume"}))
         resumed = turn(owner, "确认恢复。", prepare, confirm)["plan"]
         assert not resumed["paused"] and resumed["next_run_at"]
         assert resumed["settings"] == plan["settings"] and resumed["schedule"] == plan["schedule"]

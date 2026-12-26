@@ -245,7 +245,35 @@ impl News {
             s.ask(OWNER, QUERY, listing.clone()).await?["publication_allowed"],
             true
         );
-        let result = self.publish("在地群", false).await?;
+        // An actual plan change should still invalidate a publication preview,
+        // even when the number of affected plans is unchanged.
+        self.preview_publication("在地群", false).await?;
+        let next:DateTime<Utc> = sqlx::query_scalar(
+            "UPDATE qintopia_agent_os.automation_definition_versions
+              SET trigger_config=jsonb_set(trigger_config,'{skip_date}',to_jsonb((current_date+8)::text))
+              WHERE space_id=$1 AND status='active' AND definition_key LIKE 'daily_news.%'
+              RETURNING next_run_at").bind(self.space).fetch_one(pool).await?;
+        assert_eq!(
+            self.reply(OWNER, "确认撤销").await.unwrap_err().to_string(),
+            "management_preview_conflict"
+        );
+        assert_eq!(
+            s.ask(OWNER, QUERY, listing.clone()).await?["publication_allowed"],
+            true
+        );
+
+        // The shared dispatcher, in contrast, only advances the cursor.
+        self.preview_publication("在地群", false).await?;
+        self.dispatch(next).await?;
+        let advanced: DateTime<Utc> = sqlx::query_scalar(
+            "SELECT next_run_at FROM qintopia_agent_os.automation_definition_versions
+             WHERE space_id=$1 AND status='active' AND definition_key LIKE 'daily_news.%'",
+        )
+        .bind(self.space)
+        .fetch_one(pool)
+        .await?;
+        assert!(advanced > next);
+        let result = self.reply(OWNER, "确认撤销发布").await?;
         assert_eq!(result["policy_version"], 3);
         assert_eq!(self.news_policy().await?, other);
         self.generic_policy_attempt().await?;
@@ -267,7 +295,7 @@ impl News {
         let due = time_before(minutes);
         let time = due.with_timezone(&Shanghai).format("%H:%M").to_string();
         let change = create("在地群", &time);
-        self.s.ask(PEER, PREPARE, change).await?;
+        self.presented(PEER, change).await?;
         let plan = self.reply(PEER, "可以").await?["plan"].clone();
         self.due(&plan, due).await
     }
@@ -297,8 +325,28 @@ impl News {
         .bind(format!("space:{}", self.space))
         .fetch_one(pool)
         .await?;
-        s.ask(OWNER, PREPARE, delegate(json!(["view", "create"])))
-            .await?;
+        let request = delegate(json!(["view", "create"]));
+        s.ask(OWNER, PREPARE, request.clone()).await?;
+        assert_eq!(
+            self.reply(OWNER, "好的").await.unwrap_err().to_string(),
+            "news_preview_delivery_required"
+        );
+        assert!(s
+            .ask(PEER, QUERY, json!({"view":"news","group":"在地群"}))
+            .await
+            .is_err());
+        let p = self.presented(OWNER, request).await?;
+        let preview = p["reply"].as_str().unwrap();
+        for field in [
+            p["preview"]["applicant_name"].as_str().unwrap(),
+            "在地群",
+            "查看计划",
+            "新建计划",
+            "1 天",
+            "不能转授",
+        ] {
+            assert!(preview.contains(field));
+        }
         // A different private identity cannot consume the owner's pending proposal.
         assert!(self.reply(PEER, "同意").await.is_err());
         let grant = self.reply(OWNER, "同意").await?;

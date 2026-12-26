@@ -2582,7 +2582,9 @@ class QiWeAdapter(BasePlatformAdapter):
             reply_ref=metadata.get("qiwe_reply_ref") if isinstance(metadata.get("qiwe_reply_ref"), dict) else None,
         )
         result = await self._post_qiwe_body(body)
-        if not is_group and body["params"]["content"].startswith("每日新闻发布确认\n"):
+        if not is_group and body["params"]["content"].startswith(
+            ("每日新闻发布确认\n", "每日新闻委派确认\n", "每日新闻计划确认\n")
+        ):
             try:
                 await _record_news_preview(self.qiwe, body, result)
             except Exception:

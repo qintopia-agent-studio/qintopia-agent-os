@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 #[derive(Serialize)]
 pub(crate) struct Provider {
     pub id: &'static str,
-    name: &'static str,
+    pub(crate) name: &'static str,
     pub feeds: &'static [&'static str],
     #[serde(skip)]
     endpoint: &'static str,

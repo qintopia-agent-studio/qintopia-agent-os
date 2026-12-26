@@ -10,8 +10,8 @@ ALTER TABLE qintopia_agent_os.agent_management_grants
             AND actions <@ ARRAY['view','create','change_time','edit_content','pause','resume','preview','result']::text[])
     );
 
--- A platform acknowledgement is required only for the two news publication
--- proposals. Retain no delivery identifiers or private message bodies.
+-- Natural consent is limited to news proposals with an accepted private preview.
+-- Retain no raw delivery identifiers, private message bodies or sample articles.
 ALTER TABLE qintopia_agent_os.agent_management_proposals
     ADD COLUMN IF NOT EXISTS news_preview_accepted_at timestamptz,
     ADD COLUMN IF NOT EXISTS news_delivery_hash text,
@@ -22,8 +22,9 @@ ALTER TABLE qintopia_agent_os.agent_management_proposals
             AND news_delivery_hash ~ '^[0-9a-f]{64}$'
             AND news_preview_accepted_at >= created_at AND news_preview_accepted_at < expires_at
             AND (confirmed_at IS NULL OR news_preview_accepted_at < confirmed_at)
-            AND coalesce(change->>'action' = 'news'
-                AND change#>>'{intent,operation}' IN ('approve_publish', 'revoke_publish')
+            AND coalesce((change->>'action' = 'news'
+                OR (change->>'action' = 'grant' AND change#>>'{intent,capability}' = 'daily_news')
+                OR (change->>'action' = 'revoke' AND change#>>'{before,capability}' = 'daily_news'))
                 AND (change->>'display_hash') ~ '^[0-9a-f]{64}$', false))
     );
 CREATE UNIQUE INDEX IF NOT EXISTS agent_management_news_delivery

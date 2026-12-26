@@ -2,28 +2,6 @@
 //! This path cannot create a proposal, approve it, or initiate a send.
 use super::*;
 
-pub(super) fn render(g: &Group, allowed: bool, allow: bool, impact: &Value) -> Result<String> {
-    // Keep potentially untrusted display names on their own unambiguous line.
-    for label in [&g.name, &g.scope] {
-        ensure!(
-            !label.trim().is_empty() && !label.chars().any(|c| c.is_control()
-                || matches!(c, '「' | '」' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')),
-            "management_group_ambiguous"
-        );
-    }
-    let before = if allowed { "已允许" } else { "未生效" };
-    let action = if allow { "开通" } else { "撤销" };
-    let active = &impact["active_plans"];
-    let paused = &impact["paused_plans"];
-    let description = impact["description"]
-        .as_str()
-        .context("invalid_arguments")?;
-    Ok(format!(
-        "每日新闻发布确认\n群「{}」 · 范围「{}」\n当前许可{before}，拟{action}本群每日新闻发布许可。\n已启用 {active} 条计划，已暂停 {paused} 条。计划设置保持不变。\n{description}\n尚未变更。如同意，请在十分钟内直接回复“可以”。",
-        g.name, g.scope
-    ))
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Delivery {
@@ -63,8 +41,7 @@ pub(crate) async fn record_news_delivery(
         "UPDATE qintopia_agent_os.agent_management_proposals
          SET news_preview_accepted_at=clock_timestamp(),news_delivery_hash=$6
          WHERE tenant_key=$1 AND operation_id=$2 AND actor_hash=$3 AND expected_version=$4
-           AND change->>'display_hash'=$5 AND change->>'action'='news'
-           AND change#>>'{intent,operation}' IN ('approve_publish','revoke_publish')
+           AND change->>'display_hash'=$5
            AND confirmed_at IS NULL AND news_preview_accepted_at IS NULL
            AND expires_at>clock_timestamp()",
     )

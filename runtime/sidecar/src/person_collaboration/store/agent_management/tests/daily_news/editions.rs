@@ -66,6 +66,19 @@ impl News {
             .as_str()
             .context("missing sample")?;
         assert!(text.starts_with("在地要闻") && text.contains("模拟资讯社"));
+        let display = proposed["reply"].as_str().unwrap();
+        assert!(display.contains(text) && display.contains("07:30"));
+        assert!(self
+            .accept_preview(
+                OWNER,
+                &event,
+                &display.replace(text, "其他样稿"),
+                "wrong-sample"
+            )
+            .await
+            .is_err());
+        self.accept_preview(OWNER, &event, display, "complete-sample")
+            .await?;
         assert_eq!(proposed["sample"]["external_send_executed"], false);
         let receipt: Uuid = serde_json::from_value(proposed["receipt"].clone())?;
         let stored: Value = sqlx::query_scalar(
@@ -108,7 +121,7 @@ impl News {
 
         let update = json!({"action":"news","operation":"update","group":"在地群","with_sample":true,
             "plan":saved["plan"]["key"],"patch":{"settings":{"limit":12}}});
-        s.ask(OWNER, PREPARE, update).await?;
+        self.presented(OWNER, update).await?;
         sqlx::query("UPDATE qintopia_agent_os.space_policy_versions SET policy_config=$2 WHERE space_id=$1 AND status='active'")
             .bind(self.space).bind(json!({"capability_grants":[]})).execute(pool).await?;
         assert!(self.reply(OWNER, "确认修改").await.is_err());

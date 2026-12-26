@@ -276,7 +276,7 @@ pub(super) async fn prepare<'s>(
             return historical(&access, &stored, result);
         }
     }
-    let p = resolve(store, &mut tx, &access, &action, turn.message).await?;
+    let mut p = resolve(store, &mut tx, &access, &action, turn.message).await?;
     let mut sample = None;
     if let (
         None,
@@ -306,6 +306,12 @@ pub(super) async fn prepare<'s>(
         ensure!(checked.change == p.change, "management_preview_conflict");
         sample = Some(json!({"text":text, "preview_only":true, "external_send_executed":false}));
     }
+    let original = prior.as_ref().map(|r| r.get::<Value, _>("change"));
+    let display = news::attach_display(
+        &mut p,
+        sample.as_ref().and_then(|v| v["text"].as_str()),
+        original.as_ref(),
+    )?;
     let hash = binding(&turn, turn.message, &p.change)?;
     let code = proof(&hash)?;
     let expires: DateTime<Utc> = if let Some(row) = prior {
@@ -328,11 +334,10 @@ pub(super) async fn prepare<'s>(
         .bind(&p.change).bind(&hash).bind(digest(code.as_bytes())).fetch_optional(&mut *tx)
         .await?.context("management_preview_conflict")?
     };
-    let reply = if let Some(text) = p.preview["display_text"].as_str() {
-        text.to_owned()
+    let reply = if let Some(text) = display {
+        text
     } else if news::natural(&p.change) {
-        "请用下一条本人消息明确同意，例如「可以」「好的」「就这样」。也可以取消或继续修改。"
-            .to_owned()
+        "已生成过带样稿的预览，本次仅返回原回执。若未收到完整预览，请重新提出修改。".to_owned()
     } else {
         format!("确认管理 {code}")
     };
@@ -469,7 +474,8 @@ pub(super) async fn confirm(
         turn.version == row.get::<i64, _>("expected_version"),
         "configuration_version_conflict"
     );
-    let p = resolve(store, tx, access, &action, operation).await?;
+    let mut p = resolve(store, tx, access, &action, operation).await?;
+    news::attach_display(&mut p, None, Some(&stored))?;
     let hash = binding(turn, operation, &p.change)?;
     ensure!(
         p.change == stored

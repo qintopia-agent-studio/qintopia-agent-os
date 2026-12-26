@@ -45,6 +45,7 @@ async fn gate(
               AND cfg.human_owner=a.created_by_person_id::text AND cfg.capability_key='erhua.manage_space_configuration'
          JOIN qintopia_agent_os.agent_management_proposals d ON d.operation_id=(cfg.source_refs->>'management_operation')::uuid
               AND d.confirmed_at IS NOT NULL AND d.change->>'action'='news'
+              AND d.news_preview_accepted_at IS NOT NULL AND d.news_delivery_hash IS NOT NULL
               AND d.change#>>'{after,key}'=a.definition_key AND d.change#>>'{after,version}'=a.version::text
               AND d.change->>'space'=a.space_id::text AND d.change->'authority'=a.trigger_config->'delegation'
          JOIN qintopia_agent_os.business_definition_versions b ON b.id=a.business_definition_id AND b.space_id=a.space_id

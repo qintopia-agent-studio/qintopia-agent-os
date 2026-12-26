@@ -113,7 +113,6 @@ impl News {
         assert_eq!(p["preview"]["group"], group);
         assert_eq!(p["preview"]["impact"]["operation"], op);
         let text = p["reply"].as_str().context("missing preview")?;
-        assert_eq!(p["preview"]["display_text"], text);
         assert!(text.contains(group) && text.contains("每日新闻") && text.contains("计划"));
         assert!(!text.contains("确认管理"));
         self.accept_preview(OWNER, &msg, text, &Uuid::new_v4().to_string())
@@ -138,12 +137,21 @@ impl News {
         Ok(saved)
     }
 
-    async fn save(&self, action: Value) -> Result<Value> {
+    async fn presented(&self, who: &str, action: Value) -> Result<Value> {
+        let msg = self.s.message(who, "请展示本次新闻变更的影响。").await?;
         let preview = self
             .s
-            .ask(OWNER, PREPARE, action)
+            .call(who, &msg, PREPARE, action)
             .await
             .context("prepare news")?;
+        let text = preview["reply"].as_str().context("missing news preview")?;
+        self.accept_preview(who, &msg, text, &Uuid::new_v4().to_string())
+            .await?;
+        Ok(preview)
+    }
+
+    async fn save(&self, action: Value) -> Result<Value> {
+        let preview = self.presented(OWNER, action).await?;
         assert_eq!(preview["status"], "awaiting_confirmation");
         assert!(!preview["reply"].as_str().unwrap().contains("确认管理"));
         let event = self.s.message(OWNER, "好的。").await?;
@@ -232,7 +240,12 @@ impl News {
             .ask(OWNER, PREPARE, create(&self.target, "07:30"))
             .await
             .is_err());
-        let p = s.ask(OWNER, PREPARE, action.clone()).await?;
+        s.ask(OWNER, PREPARE, action.clone()).await?;
+        assert_eq!(
+            self.reply(OWNER, "可以").await.unwrap_err().to_string(),
+            "news_preview_delivery_required"
+        );
+        let p = self.presented(OWNER, action.clone()).await?;
         assert!(self.reply(OWNER, "先不确认，别发").await.is_err());
         assert!(self.reply(OWNER, "好的").await.is_err());
         assert_eq!(
@@ -244,11 +257,11 @@ impl News {
             .await?["status"],
             "not_confirmed"
         );
-        let p = s.ask(OWNER, PREPARE, action.clone()).await?;
-        sqlx::query("UPDATE qintopia_agent_os.agent_management_proposals SET created_at=clock_timestamp()-interval '11 minutes',expires_at=clock_timestamp()-interval '1 minute' WHERE operation_id=$1")
+        let p = self.presented(OWNER, action.clone()).await?;
+        sqlx::query("UPDATE qintopia_agent_os.agent_management_proposals SET created_at=clock_timestamp()-interval '11 minutes',news_preview_accepted_at=clock_timestamp()-interval '10 minutes',expires_at=clock_timestamp()-interval '1 minute' WHERE operation_id=$1")
             .bind(serde_json::from_value::<Uuid>(p["receipt"].clone())?).execute(&s.store.pool).await?;
         assert!(self.reply(OWNER, "可以").await.is_err());
-        s.ask(OWNER, PREPARE, action.clone()).await?;
+        self.presented(OWNER, action.clone()).await?;
         assert!(self.reply(OWNER, "确认暂停").await.is_err());
         let morning = self.save(action.clone()).await?;
         assert!(s.ask(OWNER, PREPARE, action).await.is_err());
@@ -376,9 +389,8 @@ impl News {
         let p = self.save(create("在地群", "07:30")).await?;
         let query = json!({"view":"news","group":"在地群"});
         assert!(s.ask(PEER, QUERY, query.clone()).await.is_err());
-        s.ask(
+        self.presented(
             OWNER,
-            PREPARE,
             json!({"action":"grant","application":peer,"group":"在地群",
             "capability":"daily_news","permissions":["view","change_time"]}),
         )
@@ -441,9 +453,8 @@ impl News {
         );
         let due = time_before(4);
         let time = due.with_timezone(&Shanghai).format("%H:%M").to_string();
-        s.ask(
+        self.presented(
             PEER,
-            PREPARE,
             update(
                 json!({"time":time,"days":[1,2,3,4,5,6,7],"timezone":"Asia/Shanghai",
             "skip_date":(Utc::now()+Duration::days(2)).with_timezone(&Shanghai).date_naive()}),
@@ -460,15 +471,17 @@ impl News {
             )
             .await
             .is_err());
-        s.ask(PEER, PREPARE, update(json!({"days":[1,2,3,4,5]})))
+        let revoke = json!({"action":"revoke","grant":grant["grant"]["id"]});
+        s.ask(OWNER, PREPARE, revoke.clone()).await?;
+        assert_eq!(
+            self.reply(OWNER, "同意").await.unwrap_err().to_string(),
+            "news_preview_delivery_required"
+        );
+        assert!(s.ask(PEER, QUERY, query.clone()).await.is_ok());
+        self.presented(PEER, update(json!({"days":[1,2,3,4,5]})))
             .await?;
-        s.ask(
-            OWNER,
-            PREPARE,
-            json!({"action":"revoke","grant":grant["grant"]["id"]}),
-        )
-        .await?;
-        self.reply(OWNER, "同意").await?;
+        self.presented(OWNER, revoke).await?;
+        self.reply(OWNER, "确认撤销委派").await?;
         assert!(self.reply(PEER, "好的").await.is_err());
         assert!(s.ask(PEER, QUERY, query.clone()).await.is_err());
         assert_eq!(
@@ -562,6 +575,28 @@ impl News {
         )
         .await?;
         assert_eq!(status, "news_editor_invalid");
+        // An old scheduled item alone cannot replace proof of an accepted plan preview.
+        let (unproven, item) = self.prepare_due(8).await?;
+        let erased = sqlx::query(
+            "UPDATE qintopia_agent_os.agent_management_proposals
+          SET news_preview_accepted_at=NULL, news_delivery_hash=NULL
+          WHERE tenant_key=$1 AND change#>>'{after,key}'=$2 AND confirmed_at IS NOT NULL",
+        )
+        .bind(&self.s.store.tenant)
+        .bind(unproven["key"].as_str().unwrap())
+        .execute(pool)
+        .await?;
+        assert_eq!(erased.rows_affected(), 1);
+        assert_eq!(
+            crate::daily_news::fixtures(
+                Value::Null,
+                Value::Null,
+                run_fixture(pool, item, |_, _| panic!("unverified plan"))
+            )
+            .await?,
+            "news_authorization_revoked"
+        );
+        assert_eq!(self.count().await?, 1);
         let (_, disabled) = self.prepare_due(6).await?;
         sqlx::query("UPDATE qintopia_agent_os.capabilities SET enabled=false WHERE capability_key='erhua.daily_news'")
             .execute(pool).await?;

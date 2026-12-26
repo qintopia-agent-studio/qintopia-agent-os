@@ -10,7 +10,9 @@ use crate::space_configuration::news as space;
 use chrono::NaiveDate;
 
 mod delivery;
+mod preview;
 pub(crate) use delivery::record_news_delivery;
+pub(super) use preview::attach_display;
 
 fn enabled(access: &Access) -> Result<()> {
     ensure!(
@@ -64,7 +66,10 @@ pub(super) async fn reply_proof(tx: &mut Tx<'_>, tenant: &str, turn: &Turn) -> R
         "批准发布" | "同意发布" | "确认开通发布" | "确认批准发布" => {
             &["approve_publish"]
         }
-        "确认撤销" | "确认撤销发布" | "确认关闭发布" => &["revoke_publish"],
+        "确认撤销" => &["revoke_publish", "revoke"],
+        "确认撤销发布" | "确认关闭发布" => &["revoke_publish"],
+        "确认撤销委派" | "确认收回授权" => &["revoke"],
+        "确认委派" | "确认授权" => &["grant"],
         "确认暂停" => &["pause"],
         "确认恢复" => &["resume"],
         "确认启用" => &["create", "resume"],
@@ -93,8 +98,8 @@ pub(super) async fn reply_proof(tx: &mut Tx<'_>, tenant: &str, turn: &Turn) -> R
     };
     // Only the immediately preceding inbound turn can be the proposal. No
     // model-provided proposal key. A duplicate can only read its original receipt.
-    let (proof, operation, delivered): (String, Option<String>, bool) = sqlx::query_as(
-        "SELECT p.proof_hash,p.change#>>'{intent,operation}',
+    let (proof, change, delivered): (String, Value, bool) = sqlx::query_as(
+        "SELECT p.proof_hash,p.change,
               p.news_delivery_hash IS NOT NULL AND p.news_preview_accepted_at IS NOT NULL
               AND p.news_preview_accepted_at < $5
          FROM qintopia_agent_os.agent_management_proposals p
@@ -119,19 +124,15 @@ pub(super) async fn reply_proof(tx: &mut Tx<'_>, tenant: &str, turn: &Turn) -> R
     .fetch_optional(&mut **tx)
     .await?
     .context("management_reply_invalid")?;
+    let operation = change["intent"]["operation"]
+        .as_str()
+        .or_else(|| change["action"].as_str());
     ensure!(
-        operations.is_empty()
-            || operation
-                .as_deref()
-                .is_some_and(|o| operations.contains(&o)),
+        natural(&change)
+            && (operations.is_empty() || operation.is_some_and(|o| operations.contains(&o))),
         "explicit_reply_required"
     );
-    if operation
-        .as_deref()
-        .is_some_and(|op| daily_news::PUBLICATION_ACTIONS.contains(&op))
-    {
-        ensure!(delivered, "news_preview_delivery_required");
-    }
+    ensure!(delivered, "news_preview_delivery_required");
     Ok(proof)
 }
 
@@ -199,7 +200,12 @@ pub(super) async fn resolve(
         );
         let allow = operation == "approve_publish";
         let old = space::publication_change(tx, &manager, allow).await?;
-        let plans = plans::list(tx, g.space, g.binding, g.version).await?;
+        let mut plans = plans::list(tx, g.space, g.binding, g.version).await?;
+        // This snapshot covers the scope of the permission, not a dispatch cursor.
+        // Only normalize the local copy. An actual plan change must still conflict.
+        for plan in &mut plans {
+            plan.next_run_at = None;
+        }
         let active = plans.iter().filter(|p| !p.paused).count();
         let mut p = Proposal::new(
             action,
@@ -211,9 +217,6 @@ pub(super) async fn resolve(
             "operation":operation,"plans_unchanged":true,"external_send_executed":false,
             "description":if allow {"仅允许本群每日新闻在满足执行条件时按计划发布，不会立即发送。"}else{
                 "本群全部每日新闻计划停止发布，保留设置和历史，其他业务许可不变。"}});
-        let display = delivery::render(g, old.allowed, allow, &impact)?;
-        p.change["display_hash"] = json!(digest(display.as_bytes()));
-        p.preview["display_text"] = json!(display);
         p.change["impact"] = impact.clone();
         p.preview["impact"] = impact;
         p.change["plans_hash"] = json!(digest(&serde_json::to_vec(&plans)?));
