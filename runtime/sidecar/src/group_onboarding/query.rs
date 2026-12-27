@@ -1,3 +1,6 @@
+use std::sync::LazyLock;
+
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
@@ -39,15 +42,25 @@ pub struct Selection {
 #[derive(Clone, Eq, PartialEq, Serialize)]
 pub struct Summary {
     pub name: String,
+    #[serde(skip)]
+    pub(super) name_key: String,
     pub kind: Option<Kind>,
     pub members: Option<u32>,
     pub created_at: Option<i64>,
     pub bound: Option<bool>,
 }
 
+// Formatting and emoji variation alone cannot identify a group. Keep this
+// comparison separate from the label shown to the person.
+pub(super) fn name_key(value: &str) -> String {
+    static IGNORABLE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\p{Default_Ignorable_Code_Point}").unwrap());
+    IGNORABLE.replace_all(value, "").trim().nfc().collect()
+}
+
 impl Summary {
     pub(super) fn same_name(&self, other: &Self) -> bool {
-        self.name.nfc().eq(other.name.nfc())
+        self.name_key == other.name_key
     }
 
     pub(super) fn has_distinct_detail(&self, other: &Self) -> bool {
@@ -90,15 +103,31 @@ pub struct Coverage {
     pub bindings_unknown: bool,
 }
 
+pub(super) struct NameFilter {
+    include: Option<Regex>,
+    exclude: Option<Regex>,
+}
+
+fn literal(term: &str) -> Result<Regex, Error> {
+    if term.chars().count() > 128 || term.chars().any(char::is_control) {
+        return Err(Error::InvalidQuery);
+    }
+    let key = name_key(term);
+    if key.is_empty() {
+        return Err(Error::InvalidQuery);
+    }
+    // Compile once per query. Only Unicode simple case folding is requested,
+    // never regular expression syntax supplied by a caller.
+    RegexBuilder::new(&regex::escape(&key))
+        .case_insensitive(true)
+        .build()
+        .map_err(|_| Error::InvalidQuery)
+}
+
 impl Search {
-    pub(super) fn validate(&self) -> Result<(), Error> {
-        let invalid_term = |s: &String| {
-            s.trim().is_empty() || s.chars().count() > 128 || s.chars().any(char::is_control)
-        };
+    pub(super) fn validate(&self) -> Result<NameFilter, Error> {
         if self.snapshot.is_none() && (self.offset != 0 || self.advance)
             || self.offset > super::MAX_GROUPS
-            || self.name_contains.as_ref().is_some_and(invalid_term)
-            || self.name_excludes.as_ref().is_some_and(invalid_term)
             || matches!((self.min_members, self.max_members), (Some(a),Some(b)) if a > b)
             || matches!((self.created_from,self.created_before), (Some(a),Some(b)) if a >= b)
             || [self.created_from, self.created_before]
@@ -108,21 +137,22 @@ impl Search {
         {
             return Err(Error::InvalidQuery);
         }
-        Ok(())
+        Ok(NameFilter {
+            include: self.name_contains.as_deref().map(literal).transpose()?,
+            exclude: self.name_excludes.as_deref().map(literal).transpose()?,
+        })
     }
 
     // A definite mismatch takes precedence over a missing field on another axis.
-    fn matches(&self, group: &Summary) -> Option<bool> {
-        let term = |s: &str| s.trim().nfc().collect::<String>().to_lowercase();
-        let name = term(&group.name);
-        if self
-            .name_contains
+    fn matches(&self, group: &Summary, names: &NameFilter) -> Option<bool> {
+        if names
+            .include
             .as_ref()
-            .is_some_and(|s| !name.contains(&term(s)))
-            || self
-                .name_excludes
+            .is_some_and(|s| !s.is_match(&group.name_key))
+            || names
+                .exclude
                 .as_ref()
-                .is_some_and(|s| name.contains(&term(s)))
+                .is_some_and(|s| s.is_match(&group.name_key))
         {
             return Some(false);
         }
@@ -149,7 +179,7 @@ impl Search {
 }
 
 impl Snapshot {
-    pub(super) fn page(&mut self, query: Search) -> Page {
+    pub(super) fn page(&mut self, query: Search, names: &NameFilter) -> Page {
         const PAGE_SIZE: usize = 10;
         let mut groups = Vec::new();
         let mut filter_unknown = 0;
@@ -157,7 +187,7 @@ impl Snapshot {
         // Positions in this vector never move. Matches can fall out of the
         // filter on a later channel page, so counting matches would skip rows.
         for (position, room) in self.verified.iter().enumerate() {
-            match query.matches(&room.group) {
+            match query.matches(&room.group, names) {
                 Some(true) if position >= query.offset => {
                     if groups.len() < PAGE_SIZE {
                         self.presented.insert(room.choice);

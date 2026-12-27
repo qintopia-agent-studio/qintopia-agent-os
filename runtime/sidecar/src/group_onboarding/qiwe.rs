@@ -1,8 +1,9 @@
 //! QiWe doApi read operations. The caller owns the endpoint, token, timeouts and
 //! response byte ceiling. No network or configuration is accessed in this module.
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::LazyLock};
 
 use base64ct::{Base64, Base64Unpadded, Encoding};
+use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::strict_json::{parse_strict_bounded_slice, RAW_EVENT_ENVELOPE_LIMITS};
@@ -203,17 +204,17 @@ fn display_name(value: &Value, encoding: NameEncoding) -> Option<String> {
             std::str::from_utf8(&decoded).ok()?
         }
     };
-    if name.trim().is_empty()
-        || name.chars().count() > 128
-        || name.chars().any(|c| {
-            c.is_control()
-                || matches!(c,
-            '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}')
-        })
-    {
+    static UNSAFE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[\p{Cc}\p{Bidi_Control}\u{2028}\u{2029}]").unwrap());
+    // Preserve joiners, selectors and emoji tag sequences in the visible
+    // label. These still do not count as differences for identification.
+    static HIDDEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[\p{Default_Ignorable_Code_Point}--[\p{Join_Control}\p{Variation_Selector}\u{E0020}-\u{E007F}]]").unwrap()
+    });
+    if name.chars().count() > 128 || UNSAFE.is_match(name) {
         return None;
     }
-    Some(name.trim().to_owned())
+    Some(HIDDEN.replace_all(name, "").trim().to_owned())
 }
 
 fn summary(room: &Value, ctx: &Context<'_>, bound: Option<bool>) -> Option<Summary> {
@@ -248,8 +249,14 @@ fn summary(room: &Value, ctx: &Context<'_>, bound: Option<bool>) -> Option<Summa
         .as_i64()
         .or_else(|| created.as_str()?.parse().ok())
         .filter(|&t| t > 0 && chrono::DateTime::from_timestamp(t, 0).is_some());
+    let name = display_name(&room["roomName"], ctx.name_encoding)?;
+    let name_key = super::query::name_key(&name);
+    if name_key.is_empty() {
+        return None;
+    }
     Some(Summary {
-        name: display_name(&room["roomName"], ctx.name_encoding)?,
+        name,
+        name_key,
         kind: match room["roomExtType"].as_i64() {
             Some(0) => Some(Kind::Internal),
             Some(2) => Some(Kind::External),

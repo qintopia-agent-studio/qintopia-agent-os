@@ -412,7 +412,10 @@ fn stale_references_and_revoked_or_cross_account_access_are_rejected_before_io()
         dir.search(&ctx, Search::default(), &mut no_io),
         Err(Error::AccountUnavailable)
     ));
-    dir.login.as_mut().unwrap().checked -= LOGIN_INTERVAL;
+    dir.logins
+        .get_mut(&digest(GUID.as_bytes()))
+        .unwrap()
+        .checked -= LOGIN_INTERVAL;
     let fresh = initial(&mut dir, &ctx);
     assert_ne!(fresh.snapshot, page.snapshot);
     assert_ne!(fresh.groups[0].choice, page.groups[0].choice);
@@ -420,6 +423,56 @@ fn stale_references_and_revoked_or_cross_account_access_are_rejected_before_io()
         dir.verify(&ctx, select(&page, 0), &mut no_io),
         Err(Error::Stale)
     ));
+}
+
+#[test]
+fn switching_devices_checks_the_new_source_without_reusing_old_login() {
+    let src = source();
+    let bound = HashSet::new();
+    let original = known(&src, &bound);
+    let ctx = context(&original);
+    let mut dir = Directory::default();
+    let page = initial(&mut dir, &ctx);
+    dir.invalidate();
+    let second = digest(b"other-device\nother-receiver");
+    let other = known(&second, &bound);
+    let changed = Context {
+        guid: "other-device",
+        receiver: "other-receiver",
+        ..context(&other)
+    };
+    let mut io = Script::default();
+    io.expect(
+        "/login/checkLogin",
+        json!({}),
+        json!({"userId":changed.receiver,"userOnlineStatus":2}),
+    );
+    io.created(0, &[], None);
+    io.sessions(0, vec![], None);
+    for (body, ..) in &mut io.0 {
+        body["params"]["guid"] = json!(changed.guid);
+    }
+    let fresh = dir.search(&changed, Search::default(), &mut io).unwrap();
+    assert!(fresh.groups.is_empty());
+    assert!(matches!(
+        dir.verify(&changed, select(&page, 0), &mut io),
+        Err(Error::Stale)
+    ));
+    io.complete();
+
+    // A device cannot change its receiving account to escape its own cooldown.
+    let switched = digest(b"other-device\nsim-account");
+    let rebound = known(&switched, &bound);
+    let same_device = Context {
+        guid: changed.guid,
+        ..context(&rebound)
+    };
+    for source in [&same_device, &ctx] {
+        assert!(matches!(
+            dir.search(source, Search::default(), &mut io),
+            Err(Error::AccountUnavailable)
+        ));
+    }
 }
 
 #[test]
@@ -450,7 +503,10 @@ fn account_mismatch_logout_and_rejected_channel_drop_all_candidates() {
     let mut dir = Directory::default();
     let page = initial(&mut dir, &ctx);
     let mut io = Script::default();
-    dir.login.as_mut().unwrap().checked -= LOGIN_INTERVAL;
+    dir.logins
+        .get_mut(&digest(GUID.as_bytes()))
+        .unwrap()
+        .checked -= LOGIN_INTERVAL;
     io.expect(
         "/login/checkLogin",
         json!({}),
@@ -578,6 +634,8 @@ fn malformed_parameters_and_unpresented_choices_never_trigger_reads() {
     for args in [
         json!({"min_members":9,"max_members":8}),
         json!({"name_contains":"  "}),
+        json!({"name_contains":"\u{200b}"}),
+        json!({"name_excludes":"\u{feff}  "}),
         json!({"created_from":2,"created_before":2}),
         json!({"offset":1}),
         json!({"created_before":-1}),
@@ -876,6 +934,185 @@ fn missing_evidence_does_not_distinguish_namesakes() {
                 Err(Error::Indistinguishable)
             ));
         }
+    }
+    io.complete();
+}
+
+#[test]
+fn later_hidden_namesakes_retire_only_the_affected_choices() {
+    let src = source();
+    let bound = HashSet::new();
+    let known = known(&src, &bound);
+    let ctx = context(&known);
+    let mut dir = Directory::default();
+    let mut io = Script::default();
+    io.login();
+    io.created(0, &["first", "other"], Some(1));
+    io.sessions(0, vec![], None);
+    let first = room("first", "河畔");
+    io.details(
+        &["first", "other"],
+        vec![first.clone(), room("other", "雨巷")],
+    );
+    let small = || Search {
+        max_members: Some(2),
+        ..Search::default()
+    };
+    let initial = dir.search(&ctx, small(), &mut io).unwrap();
+    assert!(!initial.groups[0].same_name);
+    let mut older = select(&initial, 0);
+    let mut peers = vec![first];
+    for (page, id) in [(1, "second"), (2, "third")] {
+        let mut peer = room(id, "河畔");
+        peer["roomCreateTime"] = json!(1735689600 + page * 86400);
+        peer["memberList"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"userId":"third"}));
+        io.created(page, &[id], (page == 1).then_some(2));
+        io.details(&[id], vec![peer.clone()]);
+        peers.push(peer);
+        let next = dir
+            .search(
+                &ctx,
+                Search {
+                    snapshot: Some(initial.snapshot),
+                    advance: true,
+                    ..small()
+                },
+                &mut io,
+            )
+            .unwrap();
+        assert_eq!(next.groups.len(), 2);
+        assert!(next.groups[0].same_name);
+        assert_ne!(older.choice, next.groups[0].choice);
+        assert_eq!(initial.groups[1].choice, next.groups[1].choice);
+        assert!(matches!(
+            dir.verify(&ctx, older, &mut io),
+            Err(Error::Stale)
+        ));
+        older = select(&next, 0);
+    }
+    io.details(&["first", "second", "third"], peers);
+    assert_eq!(dir.verify(&ctx, older, &mut io).unwrap().room_id, "first");
+    io.complete();
+}
+
+#[test]
+fn invisible_formatting_is_never_a_distinguishing_name() {
+    use base64ct::{Base64, Encoding};
+    let src = source();
+    let bound = HashSet::new();
+    let known = known(&src, &bound);
+    for name_encoding in [NameEncoding::Plain, NameEncoding::Base64Utf8] {
+        let ctx = Context {
+            name_encoding,
+            ..context(&known)
+        };
+        let mut dir = Directory::default();
+        let mut io = Script::default();
+        let ids = ["a", "b", "c", "d", "emoji", "invisible"];
+        let names = [
+            "读书群",
+            "读书\u{200b}群",
+            "读书\u{2060}群",
+            "读书\u{200d}群",
+            "👩‍🚀",
+            "\u{200b}",
+        ];
+        io.login();
+        io.created(0, &ids, None);
+        io.sessions(0, vec![], None);
+        io.details(
+            &ids,
+            ids.iter()
+                .zip(names)
+                .map(|(id, name)| match name_encoding {
+                    NameEncoding::Plain => room(id, name),
+                    NameEncoding::Base64Utf8 => room(id, &Base64::encode_string(name.as_bytes())),
+                })
+                .collect(),
+        );
+        let page = dir.search(&ctx, Search::default(), &mut io).unwrap();
+        assert_eq!(page.groups.len(), 5);
+        assert_eq!(page.coverage.unverified, 1);
+        assert_eq!(page.groups[1].group.name, "读书群");
+        assert_eq!(page.groups[4].group.name, "👩‍🚀");
+        for i in 0..4 {
+            assert!(page.groups[i].same_name);
+            assert!(matches!(
+                dir.verify(&ctx, select(&page, i), &mut io),
+                Err(Error::Indistinguishable)
+            ));
+        }
+        let visible = dir
+            .search(
+                &ctx,
+                Search {
+                    snapshot: Some(page.snapshot),
+                    name_excludes: Some("读书群".into()),
+                    ..Search::default()
+                },
+                &mut io,
+            )
+            .unwrap();
+        assert_eq!(visible.groups.len(), 1);
+        assert_eq!(visible.groups[0].group.name, "👩‍🚀");
+        io.complete();
+    }
+}
+
+#[test]
+fn inclusion_and_exclusion_use_the_same_literal_unicode_folding() {
+    let src = source();
+    let bound = HashSet::new();
+    let known = known(&src, &bound);
+    let ctx = context(&known);
+    let mut dir = Directory::default();
+    let mut io = Script::default();
+    io.login();
+    io.created(0, &["first", "second", "literal"], None);
+    io.sessions(0, vec![], None);
+    io.details(
+        &["first", "second", "literal"],
+        vec![
+            room("first", "ΟΣ"),
+            room("second", "ος"),
+            room("literal", "A.*B"),
+        ],
+    );
+    let page = dir.search(&ctx, Search::default(), &mut io).unwrap();
+    for (term, total) in [("Σ", 2), ("σ", 2), ("ς", 2), (".*", 1), ("A.B", 0)] {
+        let query = || Search {
+            snapshot: Some(page.snapshot),
+            ..Search::default()
+        };
+        let inc = dir
+            .search(
+                &ctx,
+                Search {
+                    name_contains: Some(term.into()),
+                    ..query()
+                },
+                &mut io,
+            )
+            .unwrap();
+        let exc = dir
+            .search(
+                &ctx,
+                Search {
+                    name_excludes: Some(term.into()),
+                    ..query()
+                },
+                &mut io,
+            )
+            .unwrap();
+        assert_eq!(inc.groups.len(), total);
+        assert_eq!(exc.groups.len(), 3 - total);
+        assert!(inc
+            .groups
+            .iter()
+            .all(|a| exc.groups.iter().all(|b| a.choice != b.choice)));
     }
     io.complete();
 }

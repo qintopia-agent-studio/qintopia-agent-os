@@ -190,6 +190,17 @@ impl Snapshot {
         }
     }
 
+    fn retire_choices(&mut self, name_key: &str) {
+        if self.presented.is_empty() {
+            return;
+        }
+        for room in &mut self.verified {
+            if room.group.name_key == name_key && self.presented.remove(&room.choice) {
+                room.choice = Uuid::new_v4();
+            }
+        }
+    }
+
     fn enqueue(&mut self, leads: impl IntoIterator<Item = Lead>) {
         for Lead { id, listed } in leads {
             if !valid_id(&id) {
@@ -206,8 +217,8 @@ impl Snapshot {
                     // A later page can contradict a group already shown to the owner.
                     if let Some(room) = self.verified.iter_mut().find(|r| r.room_id == id) {
                         if size.reconcile(&mut room.group) {
-                            self.presented.remove(&room.choice);
-                            room.choice = Uuid::new_v4();
+                            let key = room.group.name_key.clone();
+                            self.retire_choices(&key);
                         }
                     }
                 }
@@ -275,6 +286,9 @@ impl Snapshot {
                 if let Some(mut group) = group {
                     self.missing.remove(&room_id);
                     self.seen[&room_id].reconcile(&mut group);
+                    // A new namesake changes what the user needs to know, even
+                    // when that group falls outside the current filters.
+                    self.retire_choices(&group.name_key);
                     self.verified.push(Candidate {
                         choice: Uuid::new_v4(),
                         room_id,
@@ -332,13 +346,13 @@ struct Login {
 #[derive(Default)]
 pub struct Directory {
     active: Option<Snapshot>,
-    login: Option<Login>,
+    logins: HashMap<String, Login>,
 }
 
 impl Directory {
     pub fn invalidate(&mut self) {
         self.active = None;
-        if let Some(login) = &mut self.login {
+        for login in self.logins.values_mut() {
             login.online = false;
         }
     }
@@ -359,22 +373,21 @@ impl Directory {
     }
 
     fn check_account(&mut self, reader: &mut Reader<'_>) -> Result<(), Error> {
-        if self
-            .login
-            .as_ref()
-            .is_none_or(|l| l.checked.elapsed() >= LOGIN_INTERVAL)
-        {
-            self.login = Some(Login {
-                source: reader.ctx.source_hash.to_owned(),
-                checked: Instant::now(),
-                online: reader.logged_in(),
-            });
-        }
-        if self
-            .login
-            .as_ref()
-            .is_some_and(|l| l.source == reader.ctx.source_hash && l.online)
-        {
+        // The cooldown belongs to a device. An online result only belongs to
+        // the exact source and must not survive switching away and back.
+        let key = digest(reader.ctx.guid.as_bytes());
+        self.logins.retain(|id, login| {
+            if id != &key {
+                login.online = false;
+            }
+            login.checked.elapsed() < LOGIN_INTERVAL
+        });
+        let login = self.logins.entry(key).or_insert_with(|| Login {
+            source: reader.ctx.source_hash.to_owned(),
+            checked: Instant::now(),
+            online: reader.logged_in(),
+        });
+        if login.source == reader.ctx.source_hash && login.online {
             Ok(())
         } else {
             self.invalidate();
@@ -389,7 +402,7 @@ impl Directory {
         transport: &mut dyn ReadTransport,
     ) -> Result<Page, Error> {
         let scope = self.authorize(ctx)?;
-        query.validate()?;
+        let names = query.validate()?;
         let mut scan = match query.snapshot {
             None => {
                 self.active = None;
@@ -415,7 +428,7 @@ impl Directory {
         if scan.started.elapsed() >= TTL {
             return Err(Error::Stale);
         }
-        let page = scan.page(query);
+        let page = scan.page(query, &names);
         self.active = Some(scan);
         Ok(page)
     }
