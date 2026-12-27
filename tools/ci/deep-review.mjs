@@ -206,13 +206,55 @@ function references(head, main, gaps, name) {
   }
 }
 
+// The shared inventory deliberately splits renames. Rejoin them for screening only.
+function screenMoves(fork, head, changes, gaps) {
+  const fields = git(
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-relative",
+    "--name-status",
+    "-z",
+    "--find-renames",
+    "--diff-filter=ADR",
+    fork,
+    head,
+    "--"
+  ).split("\0");
+  if (fields.pop() !== "") throw Error("Incomplete move inventory");
+  const allowed = new Set(changes.map((item) => item.path));
+  const additions = [];
+  let unknownSource = false;
+  for (let i = 0; i < fields.length;) {
+    const status = fields[i++],
+      from = fields[i++];
+    if (!from) throw Error("Invalid move inventory");
+    if (status === "D") unknownSource ||= !allowed.has(from);
+    else if (status === "A") additions.push(from);
+    else if (/^R\d+$/.test(status)) {
+      const to = fields[i++];
+      if (!to) throw Error("Missing move destination");
+      if (!allowed.has(from) || !allowed.has(to)) {
+        allowed.delete(from);
+        allowed.delete(to);
+      }
+    } else throw Error("Invalid move status");
+  }
+  if (unknownSource) for (const path of additions) allowed.delete(path);
+  return changes.filter((item) => {
+    if (allowed.has(item.path)) return true;
+    gaps.push(`重命名未能安全核对：${item.path}`);
+    return false;
+  });
+}
+
 export function prepare(base, head, limit) {
   const { all, revision } = scope(base, head);
   const code = all.filter((p) => !p.endsWith(".md"));
   if (!code.length) return;
   const fork = git("merge-base", base, head).trim();
   const gaps = [],
-    changes = [];
+    candidates = [];
   for (const { path, regular } of changedFiles(fork, head)) {
     if (!regular || !permitted(path)) {
       gaps.push(`未发送：${safeText(path) ? path : "已隐藏敏感路径"}`);
@@ -221,7 +263,7 @@ export function prepare(base, head, limit) {
     try {
       const item = change(fork, head, path);
       if (item) {
-        changes.push(item);
+        candidates.push(item);
         continue;
       }
     } catch {
@@ -229,6 +271,7 @@ export function prepare(base, head, limit) {
     }
     gaps.push(`无法安全取材：${path}`);
   }
+  const changes = screenMoves(fork, head, candidates, gaps);
   if (
     !gaps.length &&
     new Set(code.map(packageOf)).size < 2 &&
@@ -676,6 +719,7 @@ async function main(env, mode) {
     return response.json();
   };
   if (mode === "current") {
+    if (JSON.parse(readFileSync(planFile, "utf8")) === null) return;
     const pr = await verifyCurrent(event, env.GITHUB_REPOSITORY, api);
     const branch = ({ ref, sha, repo }) => ({
       ref,

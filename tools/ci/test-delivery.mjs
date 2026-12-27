@@ -878,7 +878,7 @@ try {
     const root = process.cwd();
     const simulated = "sampleValueForReviewOnly";
     const assignment = ["API", "KEY"].join("_") + "=" + simulated;
-    let plan, base, head, mixed, screened;
+    let plan, base, head, mixed, screened, moved, rewritten, docsHead;
     try {
       process.chdir(scratch);
       git("init", "-q", "--initial-branch=main", "deep");
@@ -913,6 +913,9 @@ try {
       fs.writeFileSync("runtime/test/README.md", "Rules");
       base = snapshot();
       assert.equal(prepare(initial, base, 160000), undefined);
+      fs.writeFileSync("runtime/test/README.md", "Updated rules");
+      docsHead = snapshot();
+      fs.writeFileSync("runtime/test/README.md", "Rules");
       fs.renameSync("runtime/test/old.rs", "runtime/test/worker.rs");
       fs.writeFileSync(
         "runtime/test/confirm.py",
@@ -1003,6 +1006,17 @@ try {
         "配置与授权",
         "外部数据",
       ]);
+      const renamed = "runtime/test/new-settings.ts";
+      fs.renameSync(distant, renamed);
+      fs.writeFileSync(
+        renamed,
+        "const value = `\n" + "padding\n".repeat(15) + simulated + "Changed`\n"
+      );
+      fs.writeFileSync("runtime/test/provider.rs", "updated provider\n");
+      moved = prepare(next, snapshot(), 160000);
+      fs.writeFileSync(renamed, `export const example = '${simulated}';\n`);
+      fs.renameSync("runtime/test/access.rs", "runtime/test/access-new.rs");
+      rewritten = prepare(next, snapshot(), 160000);
     } finally {
       process.chdir(root);
     }
@@ -1023,6 +1037,21 @@ try {
         ...overrides,
       });
     const bodies = [];
+    for (const change of [moved, rewritten]) {
+      const requests = [];
+      await review(change, settings, async (_, options) => {
+        requests.push(options.body);
+        return response({ checked: [], gaps: [], findings: [] });
+      });
+      assert.ok(requests.some((body) => body.includes("updated provider")));
+      assert.ok(
+        requests.every((body) => !body.includes(simulated)),
+        "renamed material was sent"
+      );
+      assert.ok(change.gaps.some((g) => g.includes("new-settings.ts")));
+      if (change === rewritten)
+        assert.ok(requests.some((body) => body.includes("access-new.rs")));
+    }
     const missing = await review(screened, settings, async (_, options) => {
       bodies.push(options.body);
       return response({
@@ -1171,10 +1200,12 @@ try {
         return Response.json({model:'gpt-6.3-astra',choices:[{finish_reason:'stop',message:{content:JSON.stringify({checked,findings:[],gaps:[]})}}]});
       };`
     );
-    for (const test of ["current", "failure", "stale"]) {
+    for (const test of ["current", "failure", "stale", "docs"]) {
       const temp = fs.mkdtempSync(path.join(scratch, "entry-"));
       const eventPath = path.join(temp, "event.json");
-      fs.writeFileSync(eventPath, JSON.stringify(event));
+      const input = structuredClone(event);
+      if (test === "docs") input.pull_request.head.sha = docsHead;
+      fs.writeFileSync(eventPath, JSON.stringify(input));
       const result = spawnSync("bash", ["-e", "-c", runDeep.run], {
         cwd,
         encoding: "utf8",
@@ -1193,6 +1224,19 @@ try {
           NODE_OPTIONS: `--require ${JSON.stringify(mock)}`,
         },
       });
+      if (test === "docs") {
+        assert.equal(result.status, 0, result.stderr);
+        assert.match(result.stdout, /No additional high-risk review required/);
+        assert.deepEqual(
+          fs.readFileSync(path.join(temp, "calls"), "utf8").trim().split("\n"),
+          ["prepare", "current", "review"]
+        );
+        assert.equal(
+          JSON.parse(fs.readFileSync(path.join(temp, "deep-51-1.json"))),
+          null
+        );
+        continue;
+      }
       const ok = test === "current";
       assert.equal(result.status, ok ? 0 : 1, result.stderr);
       assert.deepEqual(
