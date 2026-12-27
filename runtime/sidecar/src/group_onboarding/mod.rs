@@ -507,9 +507,9 @@ impl Directory {
         if selected.group.bound.is_none() {
             return Err(Error::BindingUnavailable);
         }
-        // Finish the current channel page via search(advance) before selection.
-        // Never bypass the discovery budget to drain work here.
-        if !scan.pending.is_empty() {
+        // Pending rows can be drained via search(advance). Dropped rows
+        // cannot be checked for collisions, so capped results stay read-only.
+        if scan.coverage.limit_reached || !scan.pending.is_empty() {
             return Err(Error::DiscoveryIncomplete);
         }
         let title = digest(selected.group.name_key.as_bytes());

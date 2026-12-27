@@ -1753,6 +1753,12 @@ fn full_snapshot_still_reconciles_later_rows_in_the_received_batch() {
         dir.verify(&ctx, old.unwrap(), &mut io),
         Err(Error::Stale)
     ));
+    // A newly shown choice is still unsafe after the queue drains: an
+    // overflow row was already received and could be a namesake.
+    assert!(matches!(
+        dir.verify(&ctx, select(&page, 0), &mut io),
+        Err(Error::DiscoveryIncomplete)
+    ));
     io.complete();
 }
 
