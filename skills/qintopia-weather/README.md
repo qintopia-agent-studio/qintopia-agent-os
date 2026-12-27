@@ -45,6 +45,8 @@ flowchart TD
   表示没有足够的相关数据。分项状态须与问题覆盖一起读。`success`
   和日摘要完整性均不代表主源整体健康。
 - 用脱敏请求引用关联来源、分项、观测时间、预报有效区间、生成时间与原因类别。不保存原消息、凭据或原始异常。
+- 对实际使用的数据附上
+  `attributions`。根据可信来源生成归属链接和预警时效声明，不透传供应商任意文本或外部链接。备用源响应中断时保留已有主源证据。AQI 未给出发布时间时，无发送预览也须注明。
 - 仅二花聊天入口按 Profile 控制挂载和执行。撤权或暂停时不接新请求，在途结果返回前复核。改变挂载需刷新插件注册，旧处理函数失效。管理与机器变更另行授权。
 
 ### P1 查询窗口
@@ -154,7 +156,8 @@ unavailable optional detail:
 4. Official warning state.
 5. Morning observation under `今早参考`.
 6. AQI under `空气（鄠邑区）`; missing AQI says `AQI 暂未确认`.
-7. A risk-matched reminder ending with `二花…播报完毕～`.
+7. A compact attribution line for the sources used.
+8. A risk-matched reminder ending with `二花…播报完毕～`.
 
 The first line must not begin with `现在` or `此时`, and the complete broadcast must
 contain no more than eight non-empty lines. When hourly data is partial or unknown, the

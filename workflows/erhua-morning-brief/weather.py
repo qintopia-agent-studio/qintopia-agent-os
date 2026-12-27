@@ -146,6 +146,15 @@ def _from_capability_payload(payload: dict[str, Any]) -> Optional[WeatherInfo]:
         temp_max=temp_max,
         temp_min=temp_min,
     )
+    components = payload.get("components")
+    if isinstance(components, dict):
+        notes = []
+        for name in ("current", "hourly"):
+            component = components.get(name)
+            if isinstance(component, dict) and isinstance(component.get("attributions"), list):
+                notes.extend(note for note in component["attributions"] if isinstance(note, str))
+        if notes:
+            summary += " 来源：" + " ".join(dict.fromkeys(notes))
     return WeatherInfo(
         condition=condition,
         current_temp=current_temp,

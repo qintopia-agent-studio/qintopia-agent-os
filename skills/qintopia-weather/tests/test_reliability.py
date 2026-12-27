@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import unittest
+from http.client import IncompleteRead
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
@@ -61,6 +62,27 @@ class Reliability(unittest.TestCase):
         self.assertFalse(result["success"])
         self.assertEqual(result["warning_status"], "unknown")
         self.assertEqual(result["status"], "unavailable")
+
+    def test_interrupted_backup_preserves_valid_primary_evidence(self):
+        self.w.urlrequest.urlopen.side_effect = IncompleteRead(b"private marker")
+        self.bundle["current"] = current()
+        result = self.ask(datasets=["current", "hourly"], hours=2)
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["current"]["temp_c"], "0")
+        self.assertEqual(result["components"]["hourly"]["fallback_reason"], "fallback_unavailable")
+        self.assertNotIn("Open-Meteo", json.dumps(result))
+
+    def test_origin_follows_evidence_without_copying_provider_instructions(self):
+        self.alert.return_value = ok(
+            metadata={"zeroResult": True, "attributions": ["private marker"]}
+        )
+        self.fallback(current={"time": NOW, "temperature_2m": 2})
+        result = self.ask(datasets=["current", "warnings"])
+        self.assertEqual(result["status"], "degraded")
+        self.assertIn("Open-Meteo", str(result["components"]["current"]["attributions"]))
+        warning_notes = result["components"]["warnings"]["attributions"]
+        self.assertIn("https://developer.qweather.com/attribution.html", warning_notes)
+        self.assertIn("官方", str(warning_notes))
 
     def test_mixed_data_preserves_active_warning_and_aqi(self):
         self.alert.return_value = ok(
@@ -158,6 +180,8 @@ class Reliability(unittest.TestCase):
 
     def test_broadcast_and_brief_share_evidence_without_a_chat_grant(self):
         self.bundle["current"] = current()
+        self.bundle["air_quality"] = ok(indexes=[{"code": "cn-mee", "aqi": 47}])
+        self.alert.return_value = ok(metadata={"zeroResult": True})
         self.bundle["hourly"] = ok(
             hourly=[
                 {
@@ -176,7 +200,11 @@ class Reliability(unittest.TestCase):
             self.assertEqual(info.current_temp, 0)
             self.assertIsNone(info.temp_max)
             self.assertNotIn("最高", info.summary)
+            self.assertEqual(info.summary.count("developer.qweather.com"), 1)
+            self.assertNotIn("预警", info.summary)
             output = render.extract_morning_broadcast(raw)
+            self.assertEqual(output.count("developer.qweather.com"), 1)
+            self.assertIn("发布时间未提供", output)
             self.assertEqual(output, json.loads(raw)["morning_broadcast"])
             self.assertLessEqual(len(output.splitlines()), 8)
             self.assertIn("暂未确认", output)

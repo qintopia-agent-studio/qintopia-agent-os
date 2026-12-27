@@ -15,6 +15,7 @@ import re
 import uuid
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timedelta
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 from urllib import request as urlrequest
@@ -86,7 +87,7 @@ QINTOPIA_WEATHER_LOOKUP_SCHEMA = {
     "description": (
         "仅查秦托邦·栗峪口。根据对话目标自主组合 datasets、metrics 及预报时段，按需要补查。"
         "今天和明天按上海时间。实况、预警和鄠邑区 AQI 只描述当前。"
-        "依照 components 来源、coverage 缺口和有效时间回答，注明降级及不确定性。"
+        "依照 components 来源、coverage 缺口和有效时间回答，附引用分项的 attributions，注明降级及不确定性。"
         "预警仅 none 可说暂无。用有依据的建议回答，不照搬早播，不猜测缺测值。"
     ),
     "parameters": {
@@ -759,6 +760,7 @@ def _weather_daily_forecast(
     warning_source: dict[str, Any],
     current: Any,
     air_quality: Any,
+    attributions: list[str],
     forecast_date: str | None = None,
 ) -> dict[str, Any]:
     forecast_date = forecast_date or _forecast_date()
@@ -823,8 +825,12 @@ def _weather_daily_forecast(
         category = _clean_text(air_quality.get("category"), max_len=40)
     if aqi or category:
         lines.append(f"空气（鄠邑区）：AQI {aqi} {category}".strip())
+        if not air_quality.get("pub_time"):
+            lines[-1] += "（发布时间未提供）"
     else:
         lines.append("空气（鄠邑区）：AQI 暂未确认")
+    if attributions:
+        lines.append("来源：" + " ".join(attributions))
     lines.append(f"出行提示：{tips[0]} 二花播报完毕～")
     return {
         "forecast_date": forecast_date,
@@ -1084,7 +1090,7 @@ def _open_meteo_fallback(needed, days=1):
             data = json.loads(raw)
         if not isinstance(data, dict):
             raise TypeError
-    except (OSError, ValueError, TypeError, RecursionError) as exc:
+    except (OSError, HTTPException, ValueError, TypeError, RecursionError) as exc:
         reason = "timeout" if isinstance(exc, TimeoutError) else "fallback_unavailable"
         return {name: {"success": False, "error": reason} for name in needed}
 
@@ -1218,7 +1224,25 @@ def _windows(hourly, minutely):
     return sorted([*minute, *rain], key=lambda item: item["start"])[:8], thunder
 
 
-def _day(values, now):
+def _attribute(components):
+    """Use the providers' reviewed notices, never arbitrary upstream links or text."""
+    collected = []
+    for name, item in components.items():
+        if item["status"] == "unavailable":
+            continue
+        notices = []
+        if item["source"] in {"qweather", "mixed"}:
+            notices.append("https://developer.qweather.com/attribution.html")
+            if name in {"weather_alert", "warnings"}:
+                notices.append("当前预警数据可能存在延迟或信息过时，以官方数据发布为准。")
+        if item["source"] in {"open_meteo_fallback", "mixed"}:
+            notices.append("Open-Meteo https://open-meteo.com/")
+        item["attributions"] = notices
+        collected.extend(notices)
+    return list(dict.fromkeys(collected))
+
+
+def _day(values, now, attributions):
     day = now.date().isoformat()
     hours = [r for r in values.get("hourly") or [] if r["fxTime"].startswith(day)]
     minutes = [r for r in values.get("minutely") or [] if r["fxTime"].startswith(day)]
@@ -1243,6 +1267,7 @@ def _day(values, now):
         warning_source={"success": alerts is not None},
         current=values.get("current"),
         air_quality=values.get("air_quality"),
+        attributions=attributions,
         forecast_date=day,
     )
     return daily, rain, thunder
@@ -1258,7 +1283,7 @@ def _summary(components, usable):
 
 
 def _payload(values, components, now, usable):
-    daily, rain, thunder = _day(values, now)
+    daily, rain, thunder = _day(values, now, _attribute(components))
     status = _summary(components, usable)
     degraded = status == "degraded"
     errors = {
@@ -1441,6 +1466,7 @@ def _consult(datasets, window, now):
         values[name] = _scope(window, name, values.get(name), item)
     primary_status = _primary_status(components)
     _supplement(window, now, values, components)
+    _attribute(components)
     result = {}
     coverage = {}
     for name in names:
