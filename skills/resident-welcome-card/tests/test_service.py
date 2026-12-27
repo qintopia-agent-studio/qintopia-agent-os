@@ -65,11 +65,12 @@ class ServiceTests(unittest.TestCase):
                 receipts.append(data["attempt"])
                 if len(receipts) == 1:
                     raise TimeoutError
+                self.assertEqual(data["field_hash"], "1"*64)
             result = original(operation, **data)
             if operation == "begin_upload":
                 claims.append(result["attempt"])
             if operation == "open" and claims:
-                result.update(receipt_only=True, attempt=claims[0])
+                result.update(receipt_only=True, attempt=claims[0], receipt_field_hash="1"*64)
             if operation == "finish_upload":
                 result["historical"] = True
             return result
@@ -78,6 +79,7 @@ class ServiceTests(unittest.TestCase):
             self.service.card(args, source, self.spool / "verified.png", lambda *_: None)
         with self.assertRaises(TimeoutError):
             run()
+        self.service = WelcomeCardService(self.ledger, self.provider, self.render, self.provider, self.spool, "fixture-v1")
         saved = self.provider.images
         self.provider.images = {}
         with self.assertRaisesRegex(WelcomeError, "attachment_needs_review"):

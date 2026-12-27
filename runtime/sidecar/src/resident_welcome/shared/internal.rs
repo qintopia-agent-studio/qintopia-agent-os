@@ -84,27 +84,30 @@ async fn current_archive(
             && saved["resource"] == r.resource
             && saved["token_hash"].as_str().is_some_and(sha)
             && saved["digest"].as_str().is_some_and(sha);
-        if completed && existing != current {
-            if legacy && (now != (1, 1) || saved["receipt_only"] == true) {
-                continue;
-            }
-            let prior = &saved["source"];
-            if let (Some(revision), Some(consent)) = (
-                prior["revision"].as_i64(),
-                prior["consent_version"].as_i64(),
-            ) {
-                if (1..=now.0).contains(&revision)
+        let prior = &saved["source"];
+        let older = match (
+            prior["revision"].as_i64(),
+            prior["consent_version"].as_i64(),
+        ) {
+            (Some(revision), Some(consent)) => {
+                (1..=now.0).contains(&revision)
                     && (1..=now.1).contains(&consent)
                     && (revision, consent) != now
                     && (existing == base || existing == format!("{base}/{revision}/{consent}"))
-                {
-                    continue;
-                }
             }
+            _ => false,
+        };
+        if completed && (older || (legacy && (now != (1, 1) || saved["receipt_only"] == true))) {
+            continue;
         }
-        // The old key proves material and template, never a revision.
-        // Reopen only to read back an already submitted upload.
-        let recover = legacy
+        // A restart loses the attempt in memory. The original uploader may
+        // recover it only to read back a previously submitted attachment.
+        let recover = (legacy
+            || (older
+                && existing != base
+                && prior["material"] == r.material
+                && prior["template"] == r.template
+                && prior["field_hash"].as_str().is_some_and(sha)))
             && r.operation == "open"
             && saved["status"] == "uploading"
             && row.get::<&str, _>("status") == "processing"
@@ -118,8 +121,9 @@ async fn current_archive(
                 .is_some_and(|id| Uuid::parse_str(id).is_ok());
         ensure!(
             matched.is_none()
-                && (existing == base || existing == current)
-                && (saved["source"] == source || (legacy && completed && now == (1, 1)) || recover),
+                && (recover
+                    || ((existing == base || existing == current)
+                        && (saved["source"] == source || (legacy && completed && now == (1, 1))))),
             "source_changed"
         );
         matched = Some(existing);
@@ -246,9 +250,11 @@ pub(super) async fn archive(
         let known = known_attachments(tx, scope, app, &r.resource).await?;
         let attempt = (state["status"] == "uploading" && state["profile"] == r.profile)
             .then(|| state["attempt"].clone());
-        let receipt_only = attempt.is_some() && state.get("source").is_none();
+        let receipt_only = attempt.is_some() && state["source"] != source;
         return Ok(
-            json!({"work":work,"attempt":attempt,"receipt_only":receipt_only,"known_attachments":known,"digest":state["digest"],"upload_status":state["status"],"token_hash":state["token_hash"]}),
+            json!({"work":work,"attempt":attempt,"receipt_only":receipt_only,
+                   "receipt_field_hash":receipt_only.then(|| state["source"]["field_hash"].clone()),
+                   "known_attachments":known,"digest":state["digest"],"upload_status":state["status"],"token_hash":state["token_hash"]}),
         );
     }
     let hash = r

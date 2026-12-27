@@ -357,6 +357,10 @@ class WelcomeCardService:
         if not attempt:
             self.check_current(record, source, authorize)
         receipt = {"attempt": attempt} if attempt else {}
+        if receipt_only and opened.get("receipt_field_hash"):
+            # The verified upload can predate a change to the application.
+            # Settle only its recorded source. No later step inherits it.
+            args = {**args, "field_hash": opened["receipt_field_hash"]}
         result = self.ledger.step("finish_upload", digest=digest, attachment=found, **args, **receipt)
         if path.exists():
             if png_hash(path) != digest:

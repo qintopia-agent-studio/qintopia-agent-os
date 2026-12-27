@@ -398,7 +398,8 @@ Worker、回环 HTTPS 代理、Sidecar、二花宿主、QiWe 出口和回执账�
 [Light check](https://github.com/qintopia-agent-studio/qintopia-agent-os/actions/runs/52163337098/job/161301322759)
 在本报告第 375 和 380 行报
 `MD013`，汇总检查随之失败。拆分长句并改用文末引用后，先格式化再对全仓 543 个文档执行
-`pnpm lint:md`，未报告问题。后续报告修改在最后一次格式化后再检查行长。远端复验以新提交的 CI 为准，未修改 CI。
+`pnpm lint:md`，未报告问题。后续报告修改在最后一次格式化后再检查行长。[后续 CI](https://github.com/qintopia-agent-studio/qintopia-agent-os/actions/runs/52165059975)
+在 `1feafbd9` 通过，未修改 CI。
 
 ### 升级和慢速复核补验
 
@@ -411,6 +412,22 @@ Worker、回环 HTTPS 代理、Sidecar、二花宿主、QiWe 出口和回执账�
   `unknown`，现在同一尝试完成并获得图文各一条模拟回执。读帧上限 20 秒，随后复核与渠道共用 280 秒上限，子调用仍有各自时限。断网 Linux
   Python 3.11、3.12、3.13 各通过 39 项排房测试及对端身份检查。
 - [双库联调](../../skills/resident-arrival/tests/green-pms-joint.mjs)从本次订单的发布记录提取排房和入住两个不同事件编号，分别核对 202。模拟用无关事件替换任一条均未通过断言。原顺序得到四条模拟回执，确认重放无新增。
+
+### 换版重启、领取前回查与手动办理
+
+- 排房 `20261227202310-3d22d9e91b` 通过 5 个场景、45 项检查。原欢迎
+  `20261227202406-72ce60e98b` 通过 16 个场景、86 项检查。两套合计 131 项，无跳过。
+- 在 `1feafbd9` 上复核 5 条反馈。内部归档用例 `original_file` 已传本次上传尝试。另一处
+  `checkin_only_archive`
+  走住宿制卡分支，对应账本按已登记产物、摘要和附件校验。两种场景均实际执行。
+- 模拟原宿主已提交附件，尚未结案即退出。受理人相同、材料与模板一致且留有提交凭据时，换版重启仍可由
+  `open`
+  取回原尝试并回验。只结算旧工作，新申请不获得旧卡使用资格。缺少凭据或换人时停止。
+- 模拟准备耗时 68 秒，首次领取因住宿观测过期被明确拒绝。在相同目标和依据下，回查后各分项只成功领取一次。授权变化、附件移除、依据变化、再次过期和账本响应丢失时无发送。另在双栋行程中使住宿和成员观测同时过期，核对正式图文和原先的八笔回执。
+- 手动工具通过真实本机套接字，以缩短的等待时间复现补图和正式图文跨阶段超时。按阶段和分项预留等待时间后，取得完整正式回执。此项采用时间缩放，生产渠道耗时待验。
+- 同单双库联调增加代理响应延迟模拟。即使无关事件已有成功响应，也等待本次入住事件登记，最多 10 秒。两次替换事件编号的反例保留。
+- 对每日新闻 `8b3382a9`
+  再次在副本核对，共享文件 5 个，排房通过 41 项，QiWe 通过 433 项。受控目录使用实际绝对路径，另在断网 Linux 的三个 Python 版本通过排房及对端身份核验。
 
 ### 逐条核验
 
@@ -462,6 +479,11 @@ Worker、回环 HTTPS 代理、Sidecar、二花宿主、QiWe 出口和回执账�
 | [接管后跨代次漏发文字](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068204577)               | 复用接管时的完整领取检查。新代次仅补文字，原图尝试和回执不变。                                                                                                    |
 | [单次复核预算不足](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068204580)                   | 移除单次复核的额外截断，保留子调用和整体时限。正式复核耗时 52 秒时仅一次上传，图文均结案。                                                                        |
 | [事件验收未绑定](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068204582)                     | 双库按本单两个事件编号逐一核对响应。分别替换一个编号时均能识别漏验。                                                                                              |
+| [归档测试漏传尝试](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068261646)                   | 逐一比对两条入口。内部归档已有尝试号，住宿制卡走共享归档契约。真实执行隔离库场景，未出现所述错误。                                                                |
+| [换版重启后取不到旧尝试](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068261649)             | 同意换版后通过原工作项回读原尝试。重启后只核对已提交附件并登记历史回执。                                                                                          |
+| [领取前观测过期](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068261654)                     | 仅原步骤明确因观测过期被拒时允许回查一次。核对原依据、成员、图文及授权，失败不领许可。                                                                            |
+| [手动调用先于投递超时](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068261659)               | 手动请求等待时间覆盖两个阶段，单次出口和后台等待时限不变。模拟慢速补图后正式欢迎完整结案。                                                                        |
+| [回执检查竞态](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068261666)                       | 双库代理登记延后时限定时间等候该笔事件，未用其他事件补足数量。                                                                                                    |
 
 ## 本期范围及仍待接入的事项
 

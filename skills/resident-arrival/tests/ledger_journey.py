@@ -141,7 +141,22 @@ def restarted_host(root, path, contexts, calls, ready):
                 return receipt
 
             provider.adapter.send_resident_arrival = record
-            service = ArrivalService(DatabaseLedger(path), Provider(contexts), provider.sender, root, refresh_stale=True)
+            ledger = DatabaseLedger(path)
+            original_step = ledger.step
+            expired = False
+
+            def step(operation, **value):
+                nonlocal expired
+                if (not expired and operation == "begin" and value["phase"] == "formal"
+                        and value["part"] == "image" and value["case_ref"] == contexts[0]["case_ref"]):
+                    # Preparation and file verification consumed the observation
+                    # before the first formal claim. No attempt exists yet.
+                    expired = True
+                    original_step(fixture="expire", member=True)
+                return original_step(operation, **value)
+
+            ledger.step = step
+            service = ArrivalService(ledger, Provider(contexts), provider.sender, root, refresh_stale=True)
             with Server(root / "host.sock", ArrivalHost(root / "grants.json", service)) as server:
                 ready.set()
                 try:
@@ -406,7 +421,8 @@ def main():
                 save()
                 source.reads.clear()
                 tick()
-                assert source.reads == [('same', True)] * 2, source.reads
+                # Entry, pre-claim expiry and in-flight callback expiry.
+                assert source.reads == [('same', True)] * 3, source.reads
                 tick()
                 assert [c[:2] for c in sender.calls[6:]] == [(contexts[0]["target"], "image"), (contexts[0]["target"], "text")]
                 ledger.step(fixture="card", index=0, replace=True)

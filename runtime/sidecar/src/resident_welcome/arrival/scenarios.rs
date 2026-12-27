@@ -1236,18 +1236,31 @@ async fn prepared_before_consent_change() -> Result<()> {
         other[key] = json!(value);
         assert_eq!(call(other).await.unwrap_err().to_string(), "source_changed");
     }
-    // With an outstanding upload, a later revision cannot create another attempt.
-    sqlx::query(change)
-        .bind(case(&f, 0))
-        .bind(true)
-        .execute(pool)
-        .await?;
-    assert!(call(open.clone()).await.is_err());
+    // A restarted host knows only the application. It must recover the
+    // same attempt from open, without gaining another upload or send.
+    for active in [false, true] {
+        sqlx::query(change)
+            .bind(case(&f, 0))
+            .bind(active)
+            .execute(pool)
+            .await?;
+    }
+    let mut other_host = open.clone();
+    other_host["profile"] = json!("intake");
+    assert!(call(other_host).await.is_err());
+    let reopened = call(open.clone()).await?;
+    assert_eq!(reopened["receipt_only"], true);
+    assert_eq!(reopened["work"], current["work"]);
+    assert_eq!(reopened["attempt"], permit["attempt"]);
+    assert_eq!(reopened["digest"], active["digest"]);
     let mut receipt = open.clone();
     receipt["operation"] = json!("finish_upload");
-    receipt["work"] = current["work"].clone();
-    receipt["digest"] = active["digest"].clone();
-    receipt["attempt"] = permit["attempt"].clone();
+    receipt["work"] = reopened["work"].clone();
+    receipt["digest"] = reopened["digest"].clone();
+    receipt["attempt"] = reopened["attempt"].clone();
+    let mut again = receipt.clone();
+    again["operation"] = json!("begin_upload");
+    assert!(call(again).await.is_err());
     receipt["attachment"] = json!("simulated-original");
     for (key, bad) in [
         ("attempt", json!(Uuid::new_v4())),
@@ -1262,8 +1275,9 @@ async fn prepared_before_consent_change() -> Result<()> {
         forged[key] = bad;
         assert!(call(forged).await.is_err(), "{key}");
     }
-    assert!(call(open.clone()).await.is_err());
+    assert_eq!(call(open.clone()).await?, reopened);
     let result = call(receipt.clone()).await?;
+    assert_eq!(result["historical"], true);
     assert_eq!(result["artifact"], active["artifact"]);
     assert_eq!(call(receipt.clone()).await?, result);
     receipt["attachment"] = json!("simulated-different");

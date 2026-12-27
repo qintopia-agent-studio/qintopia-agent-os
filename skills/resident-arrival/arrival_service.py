@@ -260,14 +260,37 @@ class ArrivalService:
             raise ArrivalError("card_readback_required")
         return content
 
-    def reobserve(self, case_ref, grant, phase=None):
+    def before_claim(self, grant, expected, action, *, source=None, formal=None):
+        # Retry only an explicit rejection before a claim. A lost reply,
+        # an issued attempt or an external send must never be replayed here.
+        try:
+            return action()
+        except ArrivalError as error:
+            if not self.refresh_stale or error.code != "pms_refresh_required":
+                raise
+        phase = expected.get("phase", "preview")
+        self.authorize(grant, expected)
+        fresh = self.reobserve(expected["case_ref"], grant, phase, expected.get("archive_selection"))
+        if (fresh["basis_hash"] != expected["basis_hash"] or fresh["parts"] != expected["parts"]
+                or fresh.get("destination") != expected.get("destination")):
+            raise ArrivalError("source_changed")
+        # A slow preparation can age both the PMS and the membership
+        # observations. A refresh cannot silently replace the approved pair.
+        if source is not None and self.source(fresh, recheck=True) != source:
+            raise ArrivalError("source_changed")
+        if formal and self.prepare_formal(fresh, grant, source) != formal:
+            raise ArrivalError("source_changed")
+        return action()
+
+    def reobserve(self, case_ref, grant, phase=None, selection=None):
         route = self.scoped_step(grant, "refresh_route", profile=grant(), case_ref=case_ref, phase=phase)
         profile = self.authorize(grant, route)
         phase = route["phase"]
-        result = self.scoped_step(grant, "refresh", profile=profile, case_ref=case_ref, phase=phase, basis_hash=route["basis_hash"])
+        result = self.scoped_step(grant, "refresh", profile=profile, case_ref=case_ref, phase=phase,
+                                  basis_hash=route["basis_hash"], archive_selection=selection)
         if result.get("refreshed") is not True:
             raise ArrivalError("pms_refresh_required")
-        current = self.context(case_ref, grant, phase)
+        current = self.context(case_ref, grant, phase, selection=selection)
         if current["basis_hash"] != result.get("basis_hash"):
             raise ArrivalError("source_changed")
         return current
@@ -325,7 +348,7 @@ class ArrivalService:
             if not material.get("card_material") or not attachments:
                 raise ArrivalError("card_readback_required")
             selection = {"material": material["card_material"], "attachments": attachments}
-            matched = self.context(case_ref, grant, phase, selection=selection)
+            matched = self.before_claim(grant, current, lambda: self.context(case_ref, grant, phase, selection=selection))
             if matched["destination"] != current["destination"] or matched["record"] != current["record"]:
                 raise ArrivalError("source_changed")
             current = matched
@@ -336,9 +359,10 @@ class ArrivalService:
                 self.verified_card(current, scratch)
                 if self.source(current) != source:
                     raise ArrivalError("source_changed")
-                link = self.scoped_step(grant, "associate", profile=self.authorize(grant, current), case_ref=case_ref, phase=phase,
-                                        basis_hash=current["basis_hash"], content_hash=card["digest"], proof_hash=card["token_hash"],
-                                        archive_selection=selection)
+                link = self.before_claim(grant, current, lambda: self.scoped_step(
+                    grant, "associate", profile=self.authorize(grant, current), case_ref=case_ref, phase=phase,
+                    basis_hash=current["basis_hash"], content_hash=card["digest"], proof_hash=card["token_hash"],
+                    archive_selection=selection))
             linked = self.context(case_ref, grant, phase, selection=selection)
             if (not linked["card"] or linked["card"]["artifact"] != link["artifact"]
                     or linked["card"]["digest"] != card["digest"] or linked["card"]["token_hash"] != card["token_hash"]
@@ -349,13 +373,14 @@ class ArrivalService:
         if phase == "formal":
             if not current["card"]:
                 return {"phase": phase, "status": "awaiting_card", "parts": current["parts"]}
-            formal = self.prepare_formal(current, grant, source)
+            formal = self.before_claim(grant, current, lambda: self.prepare_formal(current, grant, source))
             if formal is None:
                 return {"phase": phase, "status": "awaiting_approval", "parts": current["parts"]}
         message = None
         verified_basis = current["basis_hash"]
         for part in ("image", "text"):
-            current = self.context(case_ref, grant, phase, selection=selection)
+            current = self.before_claim(grant, current, lambda: self.context(
+                case_ref, grant, phase, selection=selection), source=source, formal=formal)
             if current["basis_hash"] != verified_basis:
                 raise ArrivalError("source_changed")
             if any(s in ("sending", "unknown") for s in current["parts"].values()):
@@ -383,8 +408,10 @@ class ArrivalService:
                 data = {"profile": self.authorize(grant, current), "case_ref": case_ref, "part": part, "phase": phase}
                 proof = {"display_name": formal["display_name"], "proof_hash": formal["proof_hash"],
                          "verification_fields": source["verification_fields"]} if formal else {}
-                started = self.scoped_step(grant, "begin", **data, **proof, basis_hash=current["basis_hash"],
-                                           content_hash=content_hash, artifact=artifact, archive_selection=selection)
+                started = self.before_claim(grant, current, lambda: self.scoped_step(
+                    grant, "begin", **data, **proof, basis_hash=current["basis_hash"],
+                    content_hash=content_hash, artifact=artifact, archive_selection=selection),
+                    source=source, formal=formal)
                 if started["status"] == "sent":
                     continue
                 if started["status"] != "started":
@@ -458,7 +485,7 @@ class ArrivalService:
                 if part == "text" or current["parts"].get("text") == "sent":
                     break
         else:
-            current = self.context(case_ref, grant, phase, selection=selection)
+            current = self.before_claim(grant, current, lambda: self.context(case_ref, grant, phase, selection=selection))
         parts = current["parts"]
         status = "complete" if all(parts.get(p) == "sent" for p in ("image", "text")) else "awaiting_card"
         formal_due = phase == "preview" and current.get("formal_due", False)

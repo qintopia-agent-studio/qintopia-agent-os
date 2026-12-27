@@ -133,6 +133,72 @@ class ServiceTests(unittest.TestCase):
 
     grant = BackgroundGrant()
 
+    def test_slow_preparation_rechecks_the_original_pair_before_claim(self):
+        for change in ("none", "basis", "approval", "attachment", "still_stale", "lost_reply"):
+            with self.subTest(change=change):
+                provider, sender = Source(), Sender()
+                provider.attachments = [digest(TOKEN.encode())]
+                state = dict(context(card=True), phase="formal")
+                age = 0
+                reads, attempts, claims = [], [], []
+                material, reconcile = provider.arrival_material, provider.reconcile
+
+                def row(*args, **kwargs):
+                    nonlocal age
+                    if len(reads) == 1:
+                        age += 12
+                    return material(*args, **kwargs)
+
+                def image(*args):
+                    nonlocal age
+                    age += 12
+                    return reconcile(*args)
+
+                def step(operation, **data):
+                    nonlocal age
+                    if operation == "context":
+                        return state
+                    if operation == "refresh_route":
+                        return state
+                    if operation == "refresh":
+                        reads.append(age)
+                        age = 0
+                        if len(reads) == 2 and change == "basis":
+                            return {"refreshed": True, "basis_hash": "8"*64}
+                        if len(reads) == 2 and change == "attachment":
+                            provider.attachments = []
+                        return {"refreshed": True, "basis_hash": state["basis_hash"]}
+                    if operation == "prepare_formal":
+                        age += 8
+                        changed = len(reads) > 1 and change == "approval"
+                        return {"status": "ready", "proof_hash": ("2" if changed else "1")*64, "text": "欢迎 小禾"}
+                    if operation == "begin":
+                        attempts.append(data["part"])
+                        if change == "lost_reply":
+                            raise ArrivalError("ledger_unavailable")
+                        if age > 60 or change == "still_stale":
+                            raise ArrivalError("pms_refresh_required")
+                        claims.append(data["part"])
+                        state["parts"][data["part"]] = "sending"
+                        return {"status": "started", "attempt": str(UUID(int=len(claims)))}
+                    if operation == "verify_formal":
+                        return {"verified": True}
+                    self.assertEqual(operation, "finish")
+                    state["parts"][data["part"]] = data["outcome"]
+                    return {"status": data["outcome"]}
+
+                provider.arrival_material, provider.reconcile = row, image
+                worker = ArrivalService(types.SimpleNamespace(step=step), provider, sender, self.temp.name, refresh_stale=True)
+                if change == "none":
+                    self.assertEqual(worker.process(CASE, self.grant)["status"], "complete")
+                    self.assertEqual((claims, [call[1] for call in sender.calls]), (["image", "text"], ["image", "text"]))
+                else:
+                    with self.assertRaises(ArrivalError):
+                        worker.process(CASE, self.grant)
+                    self.assertEqual((sender.calls, claims), ([], []))
+                self.assertEqual(reads, [0] if change == "lost_reply" else [0, 68])
+                self.assertEqual(attempts.count("image"), 2 if change in ("none", "still_stale") else 1)
+
     def test_no_card_sends_only_date_and_public_text(self):
         c = context()
         service, ledger = self.service([("context", c), ("context", c), ("context", c),
@@ -281,6 +347,55 @@ class ProfileTests(unittest.TestCase):
     def save(self):
         self.grants_path.write_text(json.dumps(self.config))
         self.grants_path.chmod(0o600)
+
+    def test_slow_manual_preview_and_formal_pair_share_one_tool_request(self):
+        self.config["profiles"]["erhua"]["formal_routes"] = {"一栋": TARGET}
+        self.save()
+        provider, sender = Source(), Sender()
+        provider.attachments = [digest(TOKEN.encode())]
+        stages = {"preview": dict(context({"text": "sent"}, True), phase="preview", formal_due=True),
+                  "formal": dict(context(card=True), phase="formal")}
+        attempts = []
+
+        def step(operation, **data):
+            phase = data.get("phase") or "preview"
+            current = stages[phase]
+            if operation == "context":
+                return current
+            if operation == "prepare_formal":
+                return {"status": "ready", "proof_hash": "1"*64, "text": "欢迎 小禾"}
+            if operation == "verify_formal":
+                return {"verified": True}
+            if operation == "begin":
+                attempts.append((phase, data["part"]))
+                current["parts"][data["part"]] = "sending"
+                return {"status": "started", "attempt": str(UUID(int=len(attempts)))}
+            self.assertEqual(operation, "finish")
+            current["parts"][data["part"]] = data["outcome"]
+            return {"status": data["outcome"]}
+
+        # Scale the time window and both slow deliveries together. Each
+        # image takes a little over half the old whole-request timeout.
+        window = 0.6
+        def delayed():
+            if sender.calls[-1][1] == "image":
+                threading.Event().wait(window * 0.55)
+        sender.after = delayed
+        service = ArrivalService(types.SimpleNamespace(step=step), provider, sender, self.root)
+        path = self.root / "slow.sock"
+        with Server(path, ArrivalHost(self.grants_path, service)) as server:
+            thread = threading.Thread(target=server.handle_request, daemon=True)
+            thread.start()
+            try:
+                with patch("arrival_access.HOST_SECONDS", window):
+                    response = request_host({"case_ref": CASE}, "erhua", TURN, socket_path=str(path),
+                                            server_uid=os.geteuid(), credential_file=self.credential)
+            finally:
+                thread.join(5)
+        self.assertEqual(response, {"ok": True, "result": {"phase": "formal", "status": "complete",
+                                                         "parts": {"image": "sent", "text": "sent"}}})
+        self.assertEqual(attempts, [("preview", "image"), ("formal", "image"), ("formal", "text")])
+        self.assertEqual([c[1] for c in sender.calls], ["image", "image", "text"])
 
     def test_formal_worker_claim_after_preview_finish_keeps_manual_receipt(self):
         before = dict(context({"text": "sent"}, True), phase="preview", formal_due=True)

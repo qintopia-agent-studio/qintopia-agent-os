@@ -502,6 +502,11 @@ async fn run_journey(
                     event(f,n,"pms.stay.checked_in","live",StayState::InHouse,None).await?;
                     Ok(json!({}))
                 } else if value["fixture"]=="expire" {
+                    if value["member"]==true {
+                        let stale = sqlx::query("UPDATE qintopia_agent_os.welcome_members SET observed_at=clock_timestamp()-interval '2 minutes' WHERE target_id=$1 AND current")
+                            .bind(target(f,0)).execute(&f.welcome.pool).await?;
+                        ensure!(stale.rows_affected()>0,"missing_member_observation");
+                    }
                     sqlx::query("UPDATE qintopia_agent_os.welcome_source_versions SET projection=jsonb_set(projection,'{observed_at}',to_jsonb(clock_timestamp()-interval '2 minutes')) WHERE source_instance=$1 AND aggregate_type='order' AND aggregate_id='synthetic-order-0'")
                         .bind(f.seed["source"].as_str().unwrap()).execute(&f.welcome.pool).await?; Ok(json!({}))
                 } else if value["operation"]=="refresh" {

@@ -15,7 +15,7 @@ const pg = require("pg");
 const { preparePms } = await import(
   pathToFileURL(path.join(pmsRoot, "tests/joint/pms-fixture.mjs"))
 );
-const { tlsProxy } = await import(
+const { tlsProxy, until } = await import(
   pathToFileURL(path.join(pmsRoot, "tests/joint/support.mjs"))
 );
 const temp = await realpath(process.env.ARRIVAL_JOINT_DIR);
@@ -142,7 +142,33 @@ try {
       assert.ok(accepted.has(event_id), `missing 202 for ${kind}`);
     }
   }
-  verifyDeliveries(proxy.state.records);
+  async function awaitDeliveries(records) {
+    await until(
+      () =>
+        rows.every(({ event_id }) =>
+          records.some((r) => r.eventId === event_id && r.status === 202)
+        ),
+      "timed out waiting for this booking and check-in to be accepted",
+      10000
+    );
+    verifyDeliveries(records);
+  }
+  await awaitDeliveries(proxy.state.records);
+  // Replay only local observations. A delayed response must be awaited
+  // even when another event already has a 202.
+  const delayed = proxy.state.records.map((r) =>
+    r.eventId === checkIn ? { ...r, status: null } : r
+  );
+  delayed.push({ eventId: "unrelated", status: 202 });
+  assert.throws(
+    () => verifyDeliveries(delayed),
+    /missing 202 for pms\.stay\.checked_in/
+  );
+  const recorded = delay(25).then(() =>
+    delayed.push({ eventId: checkIn, status: 202 })
+  );
+  await awaitDeliveries(delayed);
+  await recorded;
   for (const { event_id, kind } of rows) {
     const substituted = proxy.state.records.map((r) =>
       r.eventId === event_id ? { ...r, eventId: "unrelated" } : r

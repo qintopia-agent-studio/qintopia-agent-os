@@ -224,6 +224,11 @@ def host_frame(body, profile, socket_path, server_uid, credential_file):
         if peer_uid(sock) != server_uid:
             raise PermissionError("host_identity_mismatch")
         sock.sendall(frame)
+        if "arguments" in body:
+            # A single manual request can finish a late preview and then
+            # handle a formal pair. Budget preparation and two outlet
+            # handoffs per phase without changing any delivery lease.
+            sock.settimeout(2 * (HOST_SECONDS + 2 * HOST_SECONDS))
         with sock.makefile("rb") as stream:
             response = stream.readline(FRAME_LIMIT + 1)
     if len(response) > FRAME_LIMIT or not response.endswith(b"\n"):
