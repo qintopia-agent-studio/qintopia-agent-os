@@ -59,8 +59,10 @@ where
         context::resolve(&mut tx, scope, req, true).await? == basis,
         "source_changed"
     );
-    let updated = sqlx::query("UPDATE qintopia_agent_os.welcome_source_versions SET projection=$4 WHERE source_instance=$1 AND property_id=$2 AND aggregate_type='order' AND aggregate_id=$3 AND revision=$5::numeric AND projection_hash=$6 AND NOT invalidated AND NOT conflicted")
-        .bind(&old.source).bind(&old.property).bind(&old.order).bind(expected).bind(&fresh.revision).bind(&fresh.source_hash).execute(&mut *tx).await?;
+    // Preserve the local check-in proof. A GET may refresh only these two fields.
+    let times = json!({"observed_at":fresh.observed_at,"business_date":fresh.business_date});
+    let updated = sqlx::query("UPDATE qintopia_agent_os.welcome_source_versions SET projection=projection || $4 WHERE source_instance=$1 AND property_id=$2 AND aggregate_type='order' AND aggregate_id=$3 AND revision=$5::numeric AND projection_hash=$6 AND NOT invalidated AND NOT conflicted")
+        .bind(&old.source).bind(&old.property).bind(&old.order).bind(times).bind(&fresh.revision).bind(&fresh.source_hash).execute(&mut *tx).await?;
     ensure!(updated.rows_affected() == 1, "source_changed");
     let current = context::current(&mut tx, scope, req).await?;
     if req.attempt.is_some() {

@@ -217,9 +217,22 @@ impl Store {
         let hash = snapshot.stable_hash()?;
         let mut stale = false;
         let mut building_changed = false;
+        // Admission is local provenance, never part of the PMS wire hash. A
+        // later snapshot may keep the event only for the same continuous stay.
+        let mut check_in = None;
         if let Some(row) = existing {
-            let old: Snapshot = serde_json::from_value(row.get("projection"))?;
+            let previous: Value = row.get("projection");
+            let prior = previous.get("arrival_check_in").cloned();
+            let old: Snapshot = serde_json::from_value(previous)?;
             building_changed = old.building != snapshot.building;
+            if old.state == StayState::InHouse
+                && snapshot.state == StayState::InHouse
+                && old.stay == snapshot.stay
+                && old.arrival_date == snapshot.arrival_date
+                && !building_changed
+            {
+                check_in = prior;
+            }
             // A higher order revision may replace an inventory reference; a
             // higher related revision may replace a parent/reference set. Missing
             // obsolete keys alone must not make every later readback stale.
@@ -266,6 +279,37 @@ impl Store {
             tx.commit().await?;
             return Ok(vec![]);
         }
+        if let Some(event) = e.as_ref().filter(|event| {
+            matches!(
+                event.event_type.as_str(),
+                "pms.stay.checked_in"
+                    | "pms.stay.check_in_revoked"
+                    | "pms.stay.checked_out"
+                    | "pms.stay.check_out_revoked"
+            ) && check_in
+                .as_ref()
+                .and_then(|prior| prior["revision"].as_str())
+                .is_none_or(|revision| {
+                    compare_revision(&event.aggregate_revision, revision).is_ge()
+                })
+        }) {
+            // An older event may observe the current projection. It cannot
+            // replace a newer check-in, nor can the GET grant admission.
+            check_in = None;
+            if event.event_type == "pms.stay.checked_in"
+                && event.origin == "live"
+                && event.aggregate_revision == snapshot.revision
+                && event.refs.get("stay_id") == Some(&snapshot.stay)
+                && snapshot.state == StayState::InHouse
+            {
+                check_in =
+                    Some(json!({"event": event.event_id, "revision": event.aggregate_revision}));
+            }
+        }
+        let mut projection = serde_json::to_value(snapshot)?;
+        if let Some(proof) = check_in {
+            projection["arrival_check_in"] = proof;
+        }
         if building_changed {
             sqlx::query("UPDATE qintopia_agent_os.welcome_cases SET version=version+1 WHERE source_instance=$1 AND property_id=$2 AND order_id=$3")
                 .bind(&snapshot.source).bind(&snapshot.property).bind(&snapshot.order).execute(&mut *tx).await?;
@@ -289,7 +333,7 @@ impl Store {
             ensure!(!conflicted, "related_entity_requires_correction");
         }
         sqlx::query("INSERT INTO qintopia_agent_os.welcome_source_versions(source_instance,property_id,aggregate_type,aggregate_id,revision,projection_hash,projection) VALUES ($1,$2,'order',$3,$4::numeric,$5,$6) ON CONFLICT (source_instance,property_id,aggregate_type,aggregate_id) DO UPDATE SET revision=EXCLUDED.revision,projection_hash=EXCLUDED.projection_hash,projection=EXCLUDED.projection")
-            .bind(&snapshot.source).bind(&snapshot.property).bind(&snapshot.order).bind(&snapshot.revision).bind(&hash).bind(serde_json::to_value(snapshot)?).execute(&mut *tx).await?;
+            .bind(&snapshot.source).bind(&snapshot.property).bind(&snapshot.order).bind(&snapshot.revision).bind(&hash).bind(projection).execute(&mut *tx).await?;
         sqlx::query("UPDATE qintopia_agent_os.welcome_source_versions SET invalidated=false,conflicted=false WHERE source_instance=$1 AND property_id=$2 AND aggregate_type='order' AND aggregate_id=$3")
             .bind(&snapshot.source).bind(&snapshot.property).bind(&snapshot.order).execute(&mut *tx).await?;
         let source=sqlx::query("SELECT mode,rebuilding,enabled,admission_after FROM qintopia_agent_os.welcome_sources WHERE source_instance=$1 AND property_id=$2 FOR SHARE")

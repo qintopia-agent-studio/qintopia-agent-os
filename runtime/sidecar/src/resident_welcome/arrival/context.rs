@@ -17,7 +17,8 @@ use uuid::Uuid;
 // or a later GET on its own is never a delivery trigger.
 pub(super) const EVENTS: &str = "JOIN LATERAL (
     SELECT bool_or(i.envelope->>'event_type' IN ('pms.order.created','pms.stay.arrangement_changed')) AS preview,
-           bool_or(i.envelope->>'event_type'='pms.stay.checked_in') AS formal
+           bool_or(i.envelope->>'event_type'='pms.stay.checked_in'
+               AND i.event_id IS NOT DISTINCT FROM v.projection->'arrival_check_in'->>'event') AS formal
     FROM qintopia_agent_os.welcome_inbox i
     JOIN qintopia_agent_os.work_items w ON w.id=i.work_item_id AND w.metadata->>'arrival_epoch'=s.execution_epoch::text
     WHERE i.source_instance=c.source_instance AND i.property_id=c.property_id AND i.status='completed'

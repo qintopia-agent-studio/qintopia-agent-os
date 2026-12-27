@@ -442,6 +442,20 @@ Worker、回环 HTTPS 代理、Sidecar、二花宿主、QiWe 出口和回执账�
 - [二花工具说明](../../skills/resident-arrival/SKILL.md)补齐了预告补图截止条件。另核对执行计划和本次新增中文文档的模拟术语。未使用真实模型或外发。
 - 双库同一订单取得 4 条模拟回执。每日新闻副本中排房通过 43 项，QiWe 通过 433 项。三个断网 Linux 环境各通过 43 项排房及对端身份检查。
 
+### 本次入住、群标识与分项恢复
+
+- 复核 `f69cbba5`
+  的评审。在两栋路由都已启用、没有发送记录的临时库中，先实时入住，再退回预订并历史更正至另一栋。另测历史换栋后再换回。修复前两个事项都进入待发队列。
+- 现有订单投影在同一事务内保存本次实时入住事件编号与版本。退回预订、换栋、撤销和历史重新入住均不能继承旧凭据。普通资料变更和同版回查保留依据。乱序到达的旧事件不能授予资格，也不覆盖更新的有效入住。未能核对对应版本时停止。
+- 群详情同时返回目标 `roomId` 和其他群的 `chatId`
+  时，修复前仍生成成员证据。修复后冲突、无标识、重复账号均被拒绝，一致的标识和唯一匹配通过。两类反例均在本机模拟环境先失败再通过。
+- 共同契约第 6.1 节与现有发送事务一致。已发图片保留回执，复核图文完整授权后仅补未发文字，结果不明不重发。
+- 排房 `20261227204639-c5cebac3fd` 和原欢迎 `20261227204751-986cc429ac`
+  共 21 个场景、133 项检查全部通过。Green PMS 与 Agent
+  OS 双库联调得到四条模拟回执，重放无新增。
+- 每日新闻临时副本再次合入五个共享文件，排房 43 项及 QiWe
+  433 项通过。Linux 三个 Python 版本另验对端身份。
+
 ### 逐条核验
 
 | 原讨论                                                                                                                           | 结论及验收依据                                                                                                                                                    |
@@ -502,6 +516,9 @@ Worker、回环 HTTPS 代理、Sidecar、二花宿主、QiWe 出口和回执账�
 | [复核耗尽观测有效期](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068316758)                 | 末次校验超时只重核该段证据，回查绑定原尝试和依据。模拟超过 60 秒的复核仍取得有效图文回执。                                                                        |
 | [补卡截止条件缺失](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068316759)                   | 指引限定同一代次、有效预告直发权、正式投递未开始且无未决外发。                                                                                                    |
 | [模拟术语不一致](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068316761)                     | 已统一执行计划验收表的两处用词，复查本次新增行。                                                                                                                  |
+| [旧入住事件误准入](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068366377)                   | 同次入住证据由待发扫描和办理入口共用。回退、跨栋和迟到的旧事件均不能冒用历史资格。                                                                                |
+| [矛盾群标识未拒绝](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068366384)                   | 仅在所有返回的群标识一致且唯一命中居民账号时提供成员证明。                                                                                                        |
+| [部分回执恢复](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068366391)                       | 资格表按待发分项判断。隔离场景覆盖原图已发、下一代次只补文字和未决停发。                                                                                          |
 
 ## 本期范围及仍待接入的事项
 

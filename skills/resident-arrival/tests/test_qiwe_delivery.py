@@ -146,12 +146,15 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
         same_name = {"userId": "other", "name": "模拟小禾"}
         member = service.sha(verified["userId"].encode())
         for rooms in ([], [{"roomId": "other", "memberList": [verified]}],
+                      [{"roomId": "building-1", "chatId": "other", "memberList": [verified]}],
+                      [{"room_id": "building-1", "id": "other", "memberList": [verified]}],
+                      [{"memberList": [verified]}],
                       [{"roomId": "building-1", "memberList": [same_name]}],
                       [{"roomId": "building-1", "memberList": [verified, verified]}]):
             self.rooms = rooms
             with self.assertRaisesRegex(service.ArrivalError, "current_target_membership_required"):
                 await asyncio.to_thread(self.sender.member_observation, self.target, member)
-        self.rooms = [{"roomId": "building-1", "memberList": [same_name, verified]}]
+        self.rooms = [{"roomId": "building-1", "chatId": "building-1", "memberList": [same_name, verified]}]
         observed = await asyncio.to_thread(self.sender.member_observation, self.target, member)
         self.assertTrue(observed.endswith("+00:00"))
         self.assertEqual(self.calls, [])

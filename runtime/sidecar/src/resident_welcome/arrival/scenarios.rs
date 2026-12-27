@@ -122,6 +122,108 @@ pub(super) async fn formal_receipts(f: &Fixture) -> Result<()> {
     Ok(())
 }
 
+pub(super) async fn current_check_in() -> Result<()> {
+    let f = configured(false).await?;
+    for n in 0..2 {
+        event(
+            &f,
+            n,
+            "pms.stay.checked_in",
+            "live",
+            StayState::InHouse,
+            None,
+        )
+        .await?;
+        event(
+            &f,
+            n,
+            "pms.order.context_changed",
+            "live",
+            StayState::InHouse,
+            None,
+        )
+        .await?;
+        assert_eq!(context(&f, n).await?["phase"], "formal");
+    }
+    // No past sends or manual holds. Both routes were active before check-in.
+    // Neither a return to Reserved nor a move and move back restores the old event.
+    event(
+        &f,
+        0,
+        "pms.stay.arrangement_changed",
+        "historical_correction",
+        StayState::Reserved,
+        None,
+    )
+    .await?;
+    event(
+        &f,
+        0,
+        "pms.stay.checked_in",
+        "historical_correction",
+        StayState::InHouse,
+        Some("二栋"),
+    )
+    .await?;
+    event(
+        &f,
+        1,
+        "pms.stay.arrangement_changed",
+        "historical_correction",
+        StayState::InHouse,
+        Some("一栋"),
+    )
+    .await?;
+    let pending = || {
+        fixture_request(
+            &f.welcome.pool,
+            &f.tenant,
+            "synthetic",
+            json!({"profile":"erhua","operation":"pending"}),
+        )
+    };
+    assert_eq!(pending().await?["cases"], json!([]));
+    for n in 0..2 {
+        assert!(context(&f, n).await.is_err());
+    }
+    event(
+        &f,
+        1,
+        "pms.stay.arrangement_changed",
+        "historical_correction",
+        StayState::InHouse,
+        Some("二栋"),
+    )
+    .await?;
+    assert!(context(&f, 1).await.is_err());
+    event(
+        &f,
+        0,
+        "pms.stay.checked_in",
+        "live",
+        StayState::InHouse,
+        None,
+    )
+    .await?;
+    // A delayed check-in with an ahead-of-event readback neither grants a new
+    // admission nor replaces a more recent confirmed one.
+    for n in 0..2 {
+        observed_event(
+            &f,
+            n,
+            "pms.stay.checked_in",
+            "live",
+            StayState::InHouse,
+            None,
+            Some("1"),
+        )
+        .await?;
+    }
+    assert_eq!(pending().await?["cases"], json!([case(&f, 0)]));
+    assert_eq!(context(&f, 0).await?["building"], "二栋");
+    Ok(())
+}
+
 pub(super) async fn conflicting_receipts() -> Result<()> {
     let f = configured(true).await?;
     setting(&f, 0, "direct", &["image", "text"], None, 0).await?;

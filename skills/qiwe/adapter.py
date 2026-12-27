@@ -2596,7 +2596,8 @@ class QiWeAdapter(BasePlatformAdapter):
         if not isinstance(rooms, list) or len(rooms) != 1 or not isinstance(rooms[0], dict):
             return False
         room = rooms[0]
-        if (_text(room.get("roomId") or room.get("room_id") or room.get("chatId") or room.get("id")) != chat
+        identifiers = [room[key] for key in ("roomId", "room_id", "chatId", "id") if key in room]
+        if (not identifiers or any(type(value) not in (str, int) or _text(value) != chat for value in identifiers)
                 or room.get("guid", q.guid) != q.guid or not isinstance(room.get("memberList"), list)):
             return False
         return sum(1 for member in room["memberList"] if isinstance(member, dict)

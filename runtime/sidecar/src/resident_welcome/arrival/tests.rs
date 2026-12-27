@@ -36,6 +36,18 @@ async fn event(
     state: StayState,
     building: Option<&str>,
 ) -> Result<()> {
+    observed_event(f, n, kind, origin, state, building, None).await
+}
+
+async fn observed_event(
+    f: &Fixture,
+    n: usize,
+    kind: &str,
+    origin: &str,
+    state: StayState,
+    building: Option<&str>,
+    event_revision: Option<&str>,
+) -> Result<()> {
     let raw:Value=sqlx::query_scalar("SELECT v.projection FROM qintopia_agent_os.welcome_cases c JOIN qintopia_agent_os.welcome_source_versions v ON v.source_instance=c.source_instance AND v.property_id=c.property_id AND v.aggregate_type='order' AND v.aggregate_id=c.order_id WHERE c.id=$1")
         .bind(case(f,n)).fetch_one(&f.welcome.pool).await?;
     let mut snapshot: Snapshot = serde_json::from_value(raw)?;
@@ -51,7 +63,7 @@ async fn event(
     }
     let envelope = json!({"schema_version":"pms.events.v1","event_id":format!("arrival-{}",Uuid::new_v4()),
         "source_instance":snapshot.source,"property_id":snapshot.property,"event_type":kind,"aggregate_type":"order",
-        "aggregate_id":snapshot.order,"aggregate_revision":snapshot.revision,"recorded_at":Utc::now(),"effective_at":null,
+        "aggregate_id":snapshot.order,"aggregate_revision":event_revision.unwrap_or(&snapshot.revision),"recorded_at":Utc::now(),"effective_at":null,
         "source_fact_ref":"simulated-allocation","publish_seq":snapshot.revision,"refs":{"order_id":snapshot.order,"stay_id":snapshot.stay},"origin":origin});
     let verified = VerifiedEvent::from_feed(
         &serde_json::to_vec(&envelope)?,
@@ -322,6 +334,7 @@ async fn resident_arrival_postgres_admission_and_revocation() -> Result<()> {
     // The provider's already-authorized receipt still closes after revocation.
     finish(&f, 1, "image", &started, "sent").await?;
     assert!(start(&f, 1, "text").await.is_err());
+    scenarios::current_check_in().await?;
     scenarios::approval_and_membership().await?;
     takeover_tests::registered_before_renewal().await?;
     takeover_tests::checkin_only_archive().await?;
@@ -493,7 +506,7 @@ async fn run_journey(
                     ensure!(n<2,"fixture_index");
                     let wire=projection::order(&value["wire"],source,"fixture-property",Some(&format!("synthetic-order-{n}")))?;
                     let snap=projection::normalize(&wire)?;
-                    let updated=sqlx::query("UPDATE qintopia_agent_os.welcome_source_versions SET projection=$2,projection_hash=$3 WHERE source_instance=$1 AND property_id='fixture-property' AND aggregate_type='order' AND aggregate_id=$5 AND revision=$4::numeric")
+                    let updated=sqlx::query("UPDATE qintopia_agent_os.welcome_source_versions SET projection=projection || $2,projection_hash=$3 WHERE source_instance=$1 AND property_id='fixture-property' AND aggregate_type='order' AND aggregate_id=$5 AND revision=$4::numeric")
                         .bind(source).bind(json!(snap)).bind(&snap.source_hash).bind(&snap.revision).bind(&snap.order).execute(&f.welcome.pool).await?;
                     ensure!(updated.rows_affected()==1,"fixture_revision");
                     read_roots.insert(case(f,n),value["root"].as_str().unwrap().to_owned()); Ok(json!({}))
