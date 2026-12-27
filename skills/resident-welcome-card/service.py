@@ -331,6 +331,9 @@ class WelcomeCardService:
 
         journal = MediaReceipt(path, downloaded.parent, args, digest)
         pending = journal.read()
+        receipt_only = opened.get("receipt_only", False)
+        if receipt_only and (not opened.get("attempt") or not pending or pending["state"] != "submitted"):
+            raise WelcomeError("attachment_needs_review")
         if pending and pending["state"] == "submitted":
             pending_hash = hashlib.sha256(pending["token"].encode()).hexdigest()
             if token_hash and token_hash != pending_hash:
@@ -338,6 +341,8 @@ class WelcomeCardService:
             token_hash = pending_hash
         self.check_current(record, source, authorize)
         found = self.provider.reconcile(record, digest, downloaded, token_hash)
+        if receipt_only and found != pending["token"]:
+            raise WelcomeError("attachment_needs_review")
         if historical_token is not None and found != historical_token:
             raise WelcomeError("attachment_needs_review")
         if not found:
@@ -353,15 +358,15 @@ class WelcomeCardService:
             self.check_current(record, source, authorize)
         receipt = {"attempt": attempt} if attempt else {}
         result = self.ledger.step("finish_upload", digest=digest, attachment=found, **args, **receipt)
-        if attempt:
-            self.check_current(record, source, authorize)
-            if result.get("historical"):
-                raise WelcomeError("source_changed")
         if path.exists():
             if png_hash(path) != digest:
                 raise WelcomeError("artifact_conflict")
             path.unlink()
         journal.path.unlink(missing_ok=True)
+        if receipt_only or result.get("historical"):
+            raise WelcomeError("source_changed")
+        if attempt:
+            self.check_current(record, source, authorize)
         return result["artifact"], digest, hashlib.sha256(found.encode()).hexdigest()
 
     def complete_attachment(self, record, source, args, opened, path, downloaded, digest, journal, pending, authorize):

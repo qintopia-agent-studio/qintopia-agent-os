@@ -21,7 +21,7 @@ PROFILE, TOKEN = _shared.PROFILE, _shared.TOKEN
 TOOL = "qintopia_resident_arrival"
 FRAME_LIMIT = 8192
 OUTLET_FRAME_SECONDS = 20
-HOST_CHECK_SECONDS = 50
+HOST_SECONDS = 300
 # Stage, CDN request, callback, download and send (4 x 15 + 45), plus slack.
 CHANNEL_SECONDS = 110
 PUBLIC_ERRORS = frozenset({"disabled", "invalid_request", "permission_denied", "case_or_route_not_ready",
@@ -219,7 +219,7 @@ def host_frame(body, profile, socket_path, server_uid, credential_file):
     if len(frame) > FRAME_LIMIT:
         raise ValueError("invalid_arguments")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(300)
+        sock.settimeout(HOST_SECONDS)
         sock.connect(socket_path)
         if peer_uid(sock) != server_uid:
             raise PermissionError("host_identity_mismatch")

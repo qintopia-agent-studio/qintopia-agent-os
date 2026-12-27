@@ -57,6 +57,67 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(checks, [0, 40, 123])
         self.assertEqual((len(self.uploads), len(self.calls)), (1, 1))
 
+    async def test_formal_check_after_cdn_can_span_multiple_valid_call_timeouts(self):
+        from test_arrival import CASE, Source, TOKEN, context
+
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        source = Source()
+        source.attachments = [service.sha(TOKEN.encode())]
+        state = dict(context(card=True), target=self.target, conversation="building-1",
+                     phase="formal", member={"hash": service.sha(b"synthetic-resident")})
+        elapsed = 0
+        active = False
+        calls = []
+
+        def uploaded():
+            nonlocal active
+            active = True
+
+        def delay(name, seconds):
+            nonlocal elapsed
+            if active:
+                calls.append(name)
+                elapsed += seconds
+
+        def step(operation, **data):
+            nonlocal active
+            if operation == "finish":
+                active = False
+                state["parts"][data["part"]] = data["outcome"]
+                return {"status": data["outcome"]}
+            if operation == "begin":
+                state["parts"][data["part"]] = "sending"
+                return {"status": "started", "attempt": str(uuid4())}
+            delay(operation, 10)
+            if operation == "context":
+                return state
+            if operation == "prepare_formal":
+                return {"status": "ready", "proof_hash": "1"*64, "text": "欢迎 小禾"}
+            self.assertEqual(operation, "verify_formal")
+            return {"verified": True}
+
+        def timed(name, seconds, fn):
+            def wrapped(*args, **kwargs):
+                result = fn(*args, **kwargs)
+                delay(name, seconds)
+                return result
+            return wrapped
+
+        self.after_upload = uploaded
+        source.arrival_attachments = timed("attachments", 4, source.arrival_attachments)
+        source.arrival_material = timed("row", 4, source.arrival_material)
+        self.sender.member_observation = timed("members", 14, self.sender.member_observation)
+        grant = Mock(return_value="erhua")
+        grant.operator_route.return_value = None
+        worker = service.ArrivalService(Mock(step=step), source, self.sender, self.root)
+        with (patch.object(loop, "time", lambda: clock() + elapsed),
+              patch.object(loop, "slow_callback_duration", 200)):
+            result = await asyncio.to_thread(worker.process, CASE, grant)
+        self.assertEqual(calls, ["context", "members", "prepare_formal", "attachments", "row", "verify_formal"])
+        self.assertEqual((elapsed, result["status"]), (52, "complete"))
+        self.assertEqual((len(self.uploads), len(self.calls)), (1, 2))
+
     async def test_membership_requires_exact_account_and_room(self):
         verified = {"userId": "90071992547409931234", "name": "模拟小禾"}
         same_name = {"userId": "other", "name": "模拟小禾"}

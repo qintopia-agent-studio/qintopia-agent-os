@@ -227,7 +227,8 @@ pub(super) async fn resolve(
     };
     ensure!(formal || current_preview, "changed_stay_requires_review");
     let phase = if formal { "formal" } else { "preview" };
-    let parts = super::formal::check_history(tx, case, &destination, formal, &preview).await?;
+    let parts =
+        super::formal::check_history(tx, scope, case, &destination, formal, &preview).await?;
     if formal {
         // A late preview image is its own promised part. A concurrent formal
         // request must not close it out or overtake an unconfirmed attempt.

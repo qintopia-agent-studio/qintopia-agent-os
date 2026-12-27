@@ -63,9 +63,83 @@ pub(super) async fn manual_history() -> Result<()> {
 }
 
 pub(super) async fn registered_before_renewal() -> Result<()> {
+    settle_pre_upgrade_upload().await?;
     for legacy in [false, true] {
         renew_completed_archive(legacy).await?;
     }
+    Ok(())
+}
+
+async fn settle_pre_upgrade_upload() -> Result<()> {
+    let f = configured(true).await?;
+    scenarios::application(&f, 0).await?;
+    let pool = &f.welcome.pool;
+    let binding:Uuid=sqlx::query_scalar("SELECT binding_id FROM qintopia_agent_os.application_intake_states WHERE tenant_key=$1 AND record_ref='recArrival0'")
+        .bind(&f.tenant).fetch_one(pool).await?;
+    let mode = "UPDATE qintopia_agent_os.collaboration_tenants SET mode=$2 WHERE tenant_key=$1";
+    sqlx::query(mode)
+        .bind(&f.tenant)
+        .bind("live")
+        .execute(pool)
+        .await?;
+    let call = |v| crate::resident_welcome::shared::fixture_step(pool, &f.tenant, binding, v);
+    let open = json!({"operation":"open","profile":"silaoshi","internal_only":true,"record":"recArrival0","template":"fixture-v10",
+        "authorization":{"scope":"assigned_work","owner":"silaoshi"},"material":digest(b"legacy"),"resource":"2".repeat(64),"field_hash":application_hash("recArrival0")});
+    let mut args = open.clone();
+    args["work"] = call(open.clone()).await?["work"].clone();
+    args["digest"] = json!(digest(b"original"));
+    args["operation"] = json!("register");
+    call(args.clone()).await?;
+    args["operation"] = json!("begin_upload");
+    let claim = call(args.clone()).await?;
+    // The old host appended the original and stopped before recording its receipt.
+    let old = id(&args["work"]);
+    let changed = sqlx::query(
+        "UPDATE qintopia_agent_os.work_items SET metadata=metadata #- '{internal_card,source}',
+        idempotency_key=left(idempotency_key,-4) WHERE id=$1 AND right(idempotency_key,4)='/1/1'",
+    )
+    .bind(old)
+    .execute(pool)
+    .await?;
+    assert_eq!(changed.rows_affected(), 1);
+    assert!(call(args.clone()).await.is_err());
+    let pending = call(open.clone()).await?;
+    assert_eq!(pending["attempt"], claim["attempt"]);
+    assert_eq!(pending["receipt_only"], true);
+    args["operation"] = json!("finish_upload");
+    args["attachment"] = json!("simulated-old-card");
+    assert!(call(args.clone()).await.is_err());
+    args["attempt"] = claim["attempt"].clone();
+    for (key, bad) in [
+        ("work", json!(Uuid::new_v4())),
+        ("profile", json!("intake")),
+        ("attempt", json!(Uuid::new_v4())),
+        ("digest", json!(digest(b"other"))),
+        ("material", json!(digest(b"other"))),
+        ("template", json!("other")),
+    ] {
+        let mut altered = args.clone();
+        altered[key] = bad;
+        assert!(call(altered).await.is_err());
+    }
+    let settled = call(args.clone()).await?;
+    assert_eq!(settled["historical"], true);
+    assert_eq!(call(args.clone()).await?, settled);
+    args["attachment"] = json!("other-card");
+    assert!(call(args).await.is_err());
+    let next = call(open).await?;
+    assert_ne!(id(&next["work"]), old);
+    assert!(next["upload_status"].is_null());
+    assert_eq!(
+        next["known_attachments"],
+        json!([digest(b"simulated-old-card")])
+    );
+    sqlx::query(mode)
+        .bind(&f.tenant)
+        .bind("synthetic")
+        .execute(pool)
+        .await?;
+    assert!(context(&f, 0).await?["card"].is_null());
     Ok(())
 }
 

@@ -124,10 +124,33 @@ try {
   assert.equal(await finished, 0, output);
   assert.match(output, /1 passed; 0 failed/);
   assert.match(output, /ARRIVAL_JOINT_FOUR_RECEIPTS/);
-  const accepted = new Set(
-    proxy.state.records.filter((r) => r.status === 202).map((r) => r.eventId)
+  const { rows } = await pms.owner.query(
+    "SELECT event_id, body::jsonb->>'event_type' AS kind FROM integration_published_events WHERE body::jsonb->>'aggregate_id'=$1 ORDER BY publish_seq",
+    [receipt.result.orderId]
   );
-  assert.ok(accepted.size >= 2);
+  assert.deepEqual(
+    rows.map((r) => r.kind),
+    ["pms.order.created", "pms.stay.checked_in"]
+  );
+  const [booking, checkIn] = rows.map((r) => r.event_id);
+  assert.notEqual(booking, checkIn);
+  function verifyDeliveries(records) {
+    const accepted = new Set(
+      records.filter((r) => r.status === 202).map((r) => r.eventId)
+    );
+    for (const { event_id, kind } of rows) {
+      assert.ok(accepted.has(event_id), `missing 202 for ${kind}`);
+    }
+  }
+  verifyDeliveries(proxy.state.records);
+  for (const { event_id, kind } of rows) {
+    const substituted = proxy.state.records.map((r) =>
+      r.eventId === event_id ? { ...r, eventId: "unrelated" } : r
+    );
+    assert.throws(() => verifyDeliveries(substituted), {
+      message: `missing 202 for ${kind}`,
+    });
+  }
   console.log(
     "PMS booking and check-in, signed delivery, independent Erhua readback and four simulated QiWe receipts passed"
   );

@@ -372,12 +372,14 @@ Worker、回环 HTTPS 代理、Sidecar、二花宿主、QiWe 出口和回执账�
 
 ### 新增反例与修复
 
-- [宿主](../../skills/resident-arrival/arrival_service.py)和[住宿回查](../../runtime/sidecar/src/resident_welcome/arrival/refresh.rs)在原许可上复验。修复前，[双栋模拟](../../skills/resident-arrival/tests/ledger_journey.py)在 CDN 回调后让住宿观测过期，群提交失败。修复后预告及正式图片各发生一次在途回查，没有重传。锁外读 PMS，读前读后核验相同尝试及原依据，随后重新核对本栋成员、原卡、展示同意和有效批准。
+- [宿主][arrival-service]和[住宿回查][arrival-refresh]在原许可上复验。[双栋模拟][journey]在 CDN 回调后让住宿观测过期，原先群提交失败。
+  - 预告及正式图片现在各发生一次在途回查，没有重传。锁外读 PMS，读前读后核验相同尝试及原依据，随后重新核对本栋成员、原卡、展示同意和有效批准。
 - [手动回执测试](../../skills/resident-arrival/tests/test_arrival.py)在补图结案后立即模拟后台领取正式图片。修复前，无论手动入口有无正式权限都报阶段冲突。修复后，两种授权下均显示预告完成，手动操作只有一笔补图。原测试继续覆盖正式回执不明和后台撤权。
 - [切换及归档测试](../../runtime/sidecar/src/resident_welcome/arrival/scenarios.rs)从旧流程准备两项、开启楼栋接管、取得新入住事件开始。旧工作项请求方保持原样。未领取的正式图文用现行批准办理，明确未提交的原图能续办，文字结果不明后不再领新许可。内部归档换版时原尝试可登记已经回验的原附件，重放同一回执幂等，不恢复旧版使用权。没有核实附件的未决上传继续阻止重复上传。
 - [飞书适配器测试](../../skills/resident-welcome-card/tests/test_adapters.py)核对稳定字段 ID、类型、列名和原行。已核实本机 CLI
   1.0.96 的[记录矩阵列对应关系](https://github.com/larksuite/cli/blob/v1.0.96/shortcuts/base/recordexport/dataset.go)，沿用现有投影，不额外申请表结构权限。仅使用模拟记录，真实原表仍待验。
-- [本机套接字](../../skills/resident-arrival/tests/test_qiwe_delivery.py)按步骤核验，每次宿主复核上限 50 秒。模拟时钟另配合两次实际等待，固定账本持续有效。三次复核各 40 秒和 43 秒回调共约 163 秒，三次复核各 38 秒和图文回执各 10 秒共约 134 秒。两例均只暂存及上传一次，群图文各一条。实际网络和成员查询时延待验。
+- [本机套接字][arrival-socket]首轮验证各步骤总耗时，后续移除单次 50 秒限制。两次实际等待期间固定账本持续有效。实际网络和成员查询时延待验。
+  - 三次复核各 40 秒和 43 秒回调共约 163 秒，三次复核各 38 秒和图文回执各 10 秒共约 134 秒。两例均只暂存及上传一次，群图文各一条。
 
 ### 复验结果
 
@@ -389,6 +391,18 @@ Worker、回环 HTTPS 代理、Sidecar、二花宿主、QiWe 出口和回执账�
   的临时副本合入本分支，5 个共享文件无冲突。排房通过 38 项，QiWe 通过 433 项。macOS 跳过的 1 项 Linux 对端身份检查已在断网的 Python
   3.11、3.12、3.13 容器中分别通过，三个环境各另通过 38 项排房测试。没有修改每日新闻工作树。
 - 初次运行仓库检查时修正了文档格式，改用操作系统私有临时目录和常规文件权限。默认端口占用期间仅用独立端口，控制面写入检查因数据库地址不在许可范围内停止。待默认端口释放后，新建本次独占实例并回读数据目录复验，未改变许可范围或 CI。
+
+### 升级和慢速复核补验
+
+- 以 `06fdd164`
+  为起点，隔离库先复现旧上传无法结案和跨代次补文字被拒，随后在原场景加入失败反例和成功回执核验。复验排房
+  `20261227200746-8b5050f446` 通过 5 个场景、43 项检查，原欢迎
+  `20261227200832-6ef8199d25` 通过 16 个场景、86 项检查，共 129 项，无跳过。
+- [升级前上传](../../runtime/sidecar/src/resident_welcome/arrival/takeover_tests.rs)保留无版本工作键和在途尝试。原宿主只回读已提交的附件。缺少证据、原件不符或错用尝试均不结案。结案后不能选作当前原卡，也不阻塞新登记。[接管](../../runtime/sidecar/src/resident_welcome/arrival/scenarios.rs)切换代次后仅允许从未领取的文字接续。旧文字曾有领取痕迹时拒绝。
+- 正式图片的 CDN 回调后，在真实本机套接字上用模拟时钟让三次账本查询各耗时 10 秒、查群 14 秒、两次飞书读取各 4 秒。原先 52 秒后得到
+  `unknown`，现在同一尝试完成并获得图文各一条模拟回执。读帧上限 20 秒，随后复核与渠道共用 280 秒上限，子调用仍有各自时限。断网 Linux
+  Python 3.11、3.12、3.13 各通过 39 项排房测试及对端身份检查。
+- [双库联调](../../skills/resident-arrival/tests/green-pms-joint.mjs)从本次订单的发布记录提取排房和入住两个不同事件编号，分别核对 202。模拟用无关事件替换任一条均未通过断言。原顺序得到四条模拟回执，确认重放无新增。
 
 ### 逐条核验
 
@@ -436,6 +450,10 @@ Worker、回环 HTTPS 代理、Sidecar、二花宿主、QiWe 出口和回执账�
 | [慢速图片交接超时](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5063352307)                   | 分配请求、宿主复核和渠道等待时间。两次慢速模拟均只上传一次，并得到图文各一条回执。                                                                                |
 | [在途住宿观测过期](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5063581531)                   | 在回调后将观测置为过期，预告及正式图片均在原尝试下完成。错误阶段、分项、依据、尝试及不明状态拒绝。                                                                |
 | [正式领取与预告结案并发](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5063581533)             | 预告补图确认后模拟后台立即取得正式许可。手动调用仍报告预告完成，正式图不重复，正式不明仍须核查。                                                                  |
+| [升级前上传无法结案](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068204571)                 | 限原工作、原办理身份、原尝试及已回验附件。只登记历史回执。错误尝试、材料、模板、摘要和附件均拒绝。                                                                |
+| [接管后跨代次漏发文字](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068204577)               | 复用接管时的完整领取检查。新代次仅补文字，原图尝试和回执不变。                                                                                                    |
+| [单次复核预算不足](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068204580)                   | 移除单次复核的额外截断，保留子调用和整体时限。正式复核耗时 52 秒时仅一次上传，图文均结案。                                                                        |
+| [事件验收未绑定](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068204582)                     | 双库按本单两个事件编号逐一核对响应。分别替换一个编号时均能识别漏验。                                                                                              |
 
 ## 本期范围及仍待接入的事项
 
@@ -449,6 +467,9 @@ Worker、回环 HTTPS 代理、Sidecar、二花宿主、QiWe 出口和回执账�
 [joint]: ../../skills/resident-arrival/tests/green-pms-joint.mjs
 [cases]: ../../runtime/sidecar/src/resident_welcome/arrival/tests.rs
 [journey]: ../../skills/resident-arrival/tests/ledger_journey.py
+[arrival-service]: ../../skills/resident-arrival/arrival_service.py
+[arrival-refresh]: ../../runtime/sidecar/src/resident_welcome/arrival/refresh.rs
+[arrival-socket]: ../../skills/resident-arrival/tests/test_qiwe_delivery.py
 [tool-tests]: ../../skills/resident-arrival/tests/test_arrival.py
 [ledger]: ../../runtime/sidecar/src/resident_welcome/arrival/mod.rs
 [smoke]: ../../deploy/sidecar/scripts/operations-control-plane-apply-smoke.sh

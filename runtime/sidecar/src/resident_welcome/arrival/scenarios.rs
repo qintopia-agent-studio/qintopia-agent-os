@@ -866,7 +866,32 @@ async fn prepared_before_cutover() -> Result<()> {
         "attempt":image["attempt"],"outcome":"sent","receipt":digest(b"image")}),
     )
     .await?;
-    let mut text = args.clone();
+    // A prepared legacy text is not a delivery attempt. Only the new
+    // live check-in can allow it, and never after a prior claim.
+    bump_epoch(&f).await?;
+    assert!(context(&f, 0).await.is_err());
+    event(
+        &f,
+        0,
+        "pms.stay.checked_in",
+        "live",
+        StayState::InHouse,
+        None,
+    )
+    .await?;
+    sqlx::query(change)
+        .bind(case_ref)
+        .bind(1_i64)
+        .execute(pool)
+        .await?;
+    assert!(image_request(&f, 0).await.is_err());
+    sqlx::query(change)
+        .bind(case_ref)
+        .bind(0_i64)
+        .execute(pool)
+        .await?;
+    let mut text = image_request(&f, 0).await?;
+    assert_eq!(request(&f, 0, text.clone()).await?["status"], "sent");
     text["part"] = json!("text");
     text["artifact"] = Value::Null;
     text["content_hash"] = json!(digest(
@@ -882,6 +907,10 @@ async fn prepared_before_cutover() -> Result<()> {
     )
     .await?;
     assert_eq!(request(&f, 0, text).await?["status"], "unknown");
+    let original: Uuid = sqlx::query_scalar("SELECT attempt_id FROM qintopia_agent_os.welcome_actions
+        WHERE case_id=$1 AND phase='formal' AND part='image' AND status='succeeded' AND receipt_hash=$2")
+        .bind(case_ref).bind(digest(b"image")).fetch_one(pool).await?;
+    assert_eq!(original, id(&image["attempt"]));
     let count:i64=sqlx::query_scalar("SELECT count(*) FROM qintopia_agent_os.welcome_actions a
        JOIN qintopia_agent_os.work_items w ON a.work_item_id=w.id WHERE a.case_id=$1 AND a.phase='formal'
        AND a.status IN ('succeeded','unknown') AND w.requester_agent='anan' AND w.target_agent='erhua'")

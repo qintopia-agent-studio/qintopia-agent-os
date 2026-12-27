@@ -66,6 +66,7 @@ pub(super) async fn current(
         JOIN qintopia_agent_os.work_items w ON w.metadata->'internal_card' @> jsonb_build_object('application',a.id,'binding',b.id,'resource',$3::text,'status','registered')
         WHERE i.tenant_key=$1 AND a.id=$2 AND i.property_id=$4 AND i.completed_token=i.read_token
             AND w.status='completed' AND w.work_item_type='welcome_card' AND w.capability_key='resident_welcome.coordinate'
+            AND NOT (w.metadata->'internal_card' ? 'receipt_only')
             AND w.idempotency_key LIKE concat('internal-card/',b.id,'/',a.id,'/',$3::text,'/%')
             AND ((w.metadata->'internal_card'->'source' @> jsonb_build_object('revision',a.revision,'consent_version',a.consent_version,'field_hash',a.field_hash))
                 OR (w.metadata->'internal_card'->'source' IS NULL AND a.revision=1 AND a.consent_version=1))

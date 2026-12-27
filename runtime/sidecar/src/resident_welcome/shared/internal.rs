@@ -85,7 +85,7 @@ async fn current_archive(
             && saved["token_hash"].as_str().is_some_and(sha)
             && saved["digest"].as_str().is_some_and(sha);
         if completed && existing != current {
-            if legacy && now != (1, 1) {
+            if legacy && (now != (1, 1) || saved["receipt_only"] == true) {
                 continue;
             }
             let prior = &saved["source"];
@@ -102,10 +102,24 @@ async fn current_archive(
                 }
             }
         }
+        // The old key proves material and template, never a revision.
+        // Reopen only to read back an already submitted upload.
+        let recover = legacy
+            && r.operation == "open"
+            && saved["status"] == "uploading"
+            && row.get::<&str, _>("status") == "processing"
+            && saved["binding"] == json!(scope.binding)
+            && saved["application"] == json!(app)
+            && saved["resource"] == r.resource
+            && saved["profile"] == r.profile
+            && saved["digest"].as_str().is_some_and(sha)
+            && saved["attempt"]
+                .as_str()
+                .is_some_and(|id| Uuid::parse_str(id).is_ok());
         ensure!(
             matched.is_none()
                 && (existing == base || existing == current)
-                && (saved["source"] == source || (legacy && completed && now == (1, 1))),
+                && (saved["source"] == source || (legacy && completed && now == (1, 1)) || recover),
             "source_changed"
         );
         matched = Some(existing);
@@ -149,6 +163,7 @@ async fn receipt_basis(
         JOIN qintopia_agent_os.work_items w ON w.id=$5
         WHERE i.binding_id=$1 AND i.tenant_key=$2 AND i.resource_alias=$3 AND i.record_ref=$4
         AND w.work_item_type='welcome_card' AND w.target_agent='silaoshi'
+        AND w.capability_key='resident_welcome.coordinate'
         AND w.metadata->'internal_card' @> jsonb_build_object('application',a.id,'binding',i.binding_id,
             'profile',$6::text,'attempt',$7::uuid,'resource',$8::text)
         FOR SHARE OF i,a FOR UPDATE OF w")
@@ -157,6 +172,19 @@ async fn receipt_basis(
         .fetch_optional(&mut **tx).await?.ok_or_else(||anyhow!("artifact_conflict"))?;
     let app: Uuid = row.get("id");
     let card: Value = row.get("card");
+    let base = key(scope, app, r);
+    if card.get("source").is_none() {
+        ensure!(
+            row.get::<&str, _>("idempotency_key") == base
+                && (card["status"] == "uploading"
+                    || (card["status"] == "registered" && card["receipt_only"] == true))
+                && card["artifact"]
+                    .as_str()
+                    .is_some_and(|id| Uuid::parse_str(id).is_ok()),
+            "artifact_conflict"
+        );
+        return Ok((app, base, Value::Null, true));
+    }
     let source = &card["source"];
     let revision = source["revision"]
         .as_i64()
@@ -168,7 +196,7 @@ async fn receipt_basis(
         row.get::<i64, _>("revision"),
         row.get::<i64, _>("consent_version"),
     );
-    let key = format!("{}/{revision}/{consent}", key(scope, app, r));
+    let key = format!("{base}/{revision}/{consent}");
     ensure!(
         row.get::<&str, _>("idempotency_key") == key
             && matches!(card["status"].as_str(), Some("uploading" | "registered"))
@@ -218,8 +246,9 @@ pub(super) async fn archive(
         let known = known_attachments(tx, scope, app, &r.resource).await?;
         let attempt = (state["status"] == "uploading" && state["profile"] == r.profile)
             .then(|| state["attempt"].clone());
+        let receipt_only = attempt.is_some() && state.get("source").is_none();
         return Ok(
-            json!({"work":work,"attempt":attempt,"known_attachments":known,"digest":state["digest"],"upload_status":state["status"],"token_hash":state["token_hash"]}),
+            json!({"work":work,"attempt":attempt,"receipt_only":receipt_only,"known_attachments":known,"digest":state["digest"],"upload_status":state["status"],"token_hash":state["token_hash"]}),
         );
     }
     let hash = r
@@ -263,6 +292,9 @@ pub(super) async fn archive(
                 state["token_hash"].is_null() || state["token_hash"] == token_hash,
                 "artifact_conflict"
             );
+            if historical && source.is_null() {
+                state["receipt_only"] = json!(true);
+            }
             state["status"] = json!("registered");
             state["token_hash"] = json!(token_hash);
             json!({"artifact":state["artifact"],"historical":historical})

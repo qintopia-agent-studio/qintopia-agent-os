@@ -190,11 +190,11 @@ class ArrivalGateway:
         if sha256(data).hexdigest() != header["digest"] or (part == "image" and not data.startswith(b"\x89PNG\r\n\x1a\n")):
             raise ValueError("arrival_content_mismatch")
 
-        # Budget the full media path separately from the three host
-        # round trips. A slow header/body cannot consume that allowance.
-        checks = 3 if part == "image" else 1
-        channel = access.CHANNEL_SECONDS if part == "image" else access.OUTLET_FRAME_SECONDS
-        deadline.reschedule(asyncio.get_running_loop().time() + checks * access.HOST_CHECK_SECONDS + channel)
+        # One authorization can include several timed ledger, membership
+        # and Feishu calls. Share the remaining window across the steps
+        # without cutting any one of them off at a fraction of that limit.
+        remaining = access.HOST_SECONDS - access.OUTLET_FRAME_SECONDS
+        deadline.reschedule(asyncio.get_running_loop().time() + remaining)
 
         async def authorize(step="commit"):
             check_route()
@@ -202,10 +202,9 @@ class ArrivalGateway:
             if step != "commit":
                 request["media"] = step
             writer.write(json.dumps(request).encode() + b"\n")
-            async with asyncio.timeout(access.HOST_CHECK_SECONDS):
-                await writer.drain()
-                if access.unique_json(await reader.readline()) != {step: attempt}:
-                    raise PermissionError("arrival_not_committed")
+            await writer.drain()
+            if access.unique_json(await reader.readline()) != {step: attempt}:
+                raise PermissionError("arrival_not_committed")
             check_route()
 
         # Re-read the outlet policy after receiving a potentially slow body.

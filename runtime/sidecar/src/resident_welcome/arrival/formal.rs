@@ -125,6 +125,7 @@ pub(super) async fn preview_is_current(
 
 pub(super) async fn check_history(
     tx: &mut Transaction<'_, Postgres>,
+    scope: &Scope,
     case: Uuid,
     destination: &Value,
     formal: bool,
@@ -150,9 +151,9 @@ pub(super) async fn check_history(
         FOR SHARE OF a")
         .bind(case).fetch_all(&mut **tx).await?;
     // The host must claim before any external send. No text action means it
-    // never reached that boundary. Once an action exists, require its exact
-    // pre-channel result or the current epoch's attempt. A confirmed image
-    // stays read-only and its content is rechecked before granting the text.
+    // never reached that boundary. Old writers could pre-create the pair,
+    // so also accept a legacy text with the same proof as first takeover.
+    // Otherwise require an exact pre-channel result or a current attempt.
     let continuing_text = formal
         && rows.iter().any(|r| {
             r.get::<&str, _>("phase") == "formal"
@@ -181,7 +182,13 @@ pub(super) async fn check_history(
                 .is_some_and(super::sha)
             && basis["arrival_content"].is_object()
             && formal
-            && (row.get::<bool, _>("text_unclaimed") || continuing_text);
+            && row.get::<i64, _>("execution_epoch") < epoch
+            && (row.get::<bool, _>("text_unclaimed")
+                || continuing_text
+                || untouched_legacy(tx, scope, case, row.get("target_id"), destination)
+                    .await?
+                    .iter()
+                    .any(|(_, part)| part == "text"));
         // Compare the route separately from the attempt evidence below.
         // A missing proof is a phase conflict, not a changed stay.
         let stopped_attempt = matches!(state, "retryable" | "cancelled");
@@ -376,15 +383,14 @@ pub(super) async fn prepare(
 // Legacy preparations already target Erhua, but retain their original
 // requester. Lock the entire pair before the first effect. A prior claim
 // can be reset to prepared, so status alone is never sufficient.
-async fn check_legacy_work(
+async fn untouched_legacy(
     tx: &mut Transaction<'_, Postgres>,
     scope: &Scope,
     case: Uuid,
     target: Uuid,
-    work: Uuid,
-    current: &Value,
-) -> Result<bool> {
-    let rows = sqlx::query("SELECT a.work_item_id,a.foundation_basis ? 'arrival_destination' AS owned,
+    destination: &Value,
+) -> Result<Vec<(Uuid, String)>> {
+    let rows = sqlx::query("SELECT a.work_item_id,a.part,a.foundation_basis ? 'arrival_destination' AS owned,
         a.status='prepared' AND a.fence=0 AND a.attempt_id IS NULL AND a.receipt_hash IS NULL
         AND a.execution_epoch<=$3 AND a.target_version=$4 AND a.foundation_basis->>'tenant'=$5
         AND w.requester_agent='anan' AND w.target_agent='erhua' AND w.work_item_type='welcome_delivery'
@@ -393,10 +399,10 @@ async fn check_legacy_work(
         AND w.attempts=0 AND w.claimed_by IS NULL AND w.locked_at IS NULL AND w.claim_expires_at IS NULL AS untouched
         FROM qintopia_agent_os.welcome_actions a JOIN qintopia_agent_os.work_items w ON w.id=a.work_item_id
         WHERE a.case_id=$1 AND a.target_id=$2 AND a.phase='formal' FOR UPDATE OF a,w")
-        .bind(case).bind(target).bind(current["destination"]["epoch"].as_i64())
-        .bind(current["destination"]["target_version"].as_i64()).bind(&scope.tenant)
+        .bind(case).bind(target).bind(destination["epoch"].as_i64())
+        .bind(destination["target_version"].as_i64()).bind(&scope.tenant)
         .fetch_all(&mut **tx).await?;
-    let mut adopt = false;
+    let mut prepared = Vec::new();
     for row in rows {
         if row.get::<Option<bool>, _>("owned") == Some(true) {
             continue;
@@ -405,9 +411,9 @@ async fn check_legacy_work(
             row.get::<Option<bool>, _>("untouched") == Some(true),
             "arrival_phase_conflict"
         );
-        adopt |= row.get::<Uuid, _>("work_item_id") == work;
+        prepared.push((row.get("work_item_id"), row.get("part")));
     }
-    Ok(adopt)
+    Ok(prepared)
 }
 
 pub(super) async fn begin(
@@ -468,7 +474,10 @@ pub(super) async fn begin(
         "awaiting_publish",
     )
     .await?;
-    let adopt = check_legacy_work(tx, scope, case, target, work, &current).await?;
+    let adopt = untouched_legacy(tx, scope, case, target, &current["destination"])
+        .await?
+        .iter()
+        .any(|(id, saved_part)| *id == work && saved_part == part);
     // check_history locked the previous attempt and required its exact
     // not_sent event. Cancellation alone never grants a fresh attempt.
     let resume_cancelled: bool = sqlx::query_scalar(

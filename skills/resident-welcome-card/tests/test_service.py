@@ -51,6 +51,45 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual((self.provider.uploads, self.provider.appends, self.ledger.status), (1, 1, "registered"))
         self.assertFalse(self.provider.sends)
 
+    def test_pre_upgrade_attempt_only_reconciles_the_submitted_original(self):
+        record = "recFixture"
+        source = self.provider.read(record)
+        args = {"profile": "silaoshi", "record": record, "internal_only": True,
+                "resource": source["resource_sha256"], "material": source["revision"],
+                "field_hash": source["intake_field_hash"], "template": "fixture-v1"}
+        original = self.ledger.step
+        claims = []
+        receipts = []
+        def step(operation, **data):
+            if operation == "finish_upload":
+                receipts.append(data["attempt"])
+                if len(receipts) == 1:
+                    raise TimeoutError
+            result = original(operation, **data)
+            if operation == "begin_upload":
+                claims.append(result["attempt"])
+            if operation == "open" and claims:
+                result.update(receipt_only=True, attempt=claims[0])
+            if operation == "finish_upload":
+                result["historical"] = True
+            return result
+        self.ledger.step = step
+        def run():
+            self.service.card(args, source, self.spool / "verified.png", lambda *_: None)
+        with self.assertRaises(TimeoutError):
+            run()
+        saved = self.provider.images
+        self.provider.images = {}
+        with self.assertRaisesRegex(WelcomeError, "attachment_needs_review"):
+            run()
+        self.provider.images = saved
+        with self.assertRaisesRegex(WelcomeError, "source_changed"):
+            run()
+        self.assertEqual(receipts, claims * 2)
+        self.assertEqual((self.provider.uploads, self.provider.appends, self.ledger.status), (1, 1, "registered"))
+        self.assertFalse(list(self.spool.glob("*.media.json")))
+        self.assertFalse(self.provider.sends)
+
     def test_two_workers_one_upload_same_verified_artifact(self):
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(self.run_card, ["silaoshi", "anan"]))
