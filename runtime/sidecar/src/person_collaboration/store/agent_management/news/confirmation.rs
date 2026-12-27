@@ -55,6 +55,9 @@ pub(in super::super) async fn reply_proof(
     let row = sqlx::query(
         "SELECT p.proof_hash,p.change,p.news_delivery_hash,p.news_delivery_alias_hash,
               p.news_preview_accepted_at IS NOT NULL AND p.news_preview_accepted_at < $5 AS delivered,
+              p.confirmed_by_message IS NOT NULL OR
+                (p.news_preview_accepted_at < date_trunc('second',$6::timestamptz)
+                 AND date_trunc('second',$6::timestamptz) <= $5) AS sent_after_preview,
               p.confirmed_by_message IS NOT NULL OR NOT EXISTS (
                 SELECT 1 FROM qintopia_agent_os.agent_management_proposals other
                  WHERE other.tenant_key=p.tenant_key AND other.actor_hash=p.actor_hash
@@ -82,6 +85,7 @@ pub(in super::super) async fn reply_proof(
     .bind(&turn.sender)
     .bind(turn.message)
     .bind(turn.received)
+    .bind(turn.sent)
     .fetch_optional(&mut **tx)
     .await?
     .context("management_reply_invalid")?;
@@ -102,7 +106,13 @@ pub(in super::super) async fn reply_proof(
     // A late response to an unrelated private question may have intervened.
     // Never infer the target of an unquoted "yes" from the inbound sequence.
     let addressed = match &turn.reference {
-        Reference::Absent => direct && row.get::<bool, _>("unique_direct_reply"),
+        // The raw QiWe timestamp is precise to seconds. A delayed callback
+        // cannot establish order within that second without a matching quote.
+        Reference::Absent => {
+            direct
+                && row.get::<bool, _>("sent_after_preview")
+                && row.get::<bool, _>("unique_direct_reply")
+        }
         Reference::Invalid => false,
         Reference::Quoted {
             deliveries,

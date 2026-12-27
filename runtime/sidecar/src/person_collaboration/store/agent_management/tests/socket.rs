@@ -106,7 +106,28 @@ pub(super) async fn exercise_client(store: Store, news: Option<(Value, Value)>) 
     // the executor available to serve its socket even when called in a task.
     let mut lines = BufReader::new(client.stdout.take().unwrap()).lines();
     while let Some(line) = tokio::task::block_in_place(|| lines.next()) {
-        let [raw, message]: [Value; 2] = serde_json::from_str(&line?)?;
+        let line = line?;
+        if news_enabled && line == "next-qiwe-second" {
+            // Use the receipt clock for an unquoted decision. The host and
+            // database may disagree about the current second at a boundary.
+            let clock = || {
+                sqlx::query_scalar::<_, DateTime<Utc>>("SELECT clock_timestamp()").fetch_one(&pool)
+            };
+            let first = clock().await?;
+            let sent = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                let mut now = first;
+                while now.timestamp() <= first.timestamp() {
+                    let remaining = 1_000_000 - u64::from(now.timestamp_subsec_micros());
+                    tokio::time::sleep(std::time::Duration::from_micros(remaining)).await;
+                    now = clock().await?;
+                }
+                Ok::<_, sqlx::Error>(now.timestamp())
+            })
+            .await??;
+            writeln!(input, "{sent}")?;
+            continue;
+        }
+        let [raw, message]: [Value; 2] = serde_json::from_str(&line)?;
         let mut raw = RawQiweEvent::from_value(raw)?;
         assert!(!raw.ingress_auth_verified);
         // Only the protected subject establishes this fact on actual NATS.

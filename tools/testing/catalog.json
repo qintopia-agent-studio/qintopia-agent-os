@@ -304,6 +304,27 @@
           }
         },
         {
+          "id": "daily-news/delayed-reply",
+          "name": "未引用预览的迟到确认须核对可信发送时间",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/person_collaboration/store/agent_management/tests/daily_news/publication.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": ["postgres-integration-tests"],
+            "filter": "person_collaboration::store::agent_management::tests::daily_news::publication::daily_news_delayed_direct_reply",
+            "args": ["--", "--ignored", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["docker", "postgres", "rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": ["原文核验、受理顺序、审批与回读"],
+            "simulated": ["群、本人私聊、平台回执和消息时间"]
+          }
+        },
+        {
           "id": "daily-news/publication",
           "name": "主管理员无额外群角色时批准和撤销发布",
           "aliases": [],
@@ -477,6 +498,69 @@
               "QiWe 解析、二花插件、Unix 套接字、人员服务、数据库事务和重挂后回读"
             ],
             "simulated": ["微信入站、模型意图、新闻源和编辑结果"]
+          }
+        },
+        {
+          "id": "daily-news/queue-timeout",
+          "name": "取数和编辑排队超时后不再发起请求",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/provider.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::provider::tests::queued_request_cannot_start_after_timeout",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["阻塞线程排队、时限与连接检查"],
+            "simulated": ["供稿和编辑端点、授权时窗"]
+          }
+        },
+        {
+          "id": "daily-news/cancel-pages",
+          "name": "取消或撤权后停止后续分页",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/provider.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::provider::tests::cancelling_in_flight_stops_pagination",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["HTTP 请求、取消与下一页授权复查"],
+            "simulated": ["本机供稿服务与授权"]
+          }
+        },
+        {
+          "id": "daily-news/english-summary",
+          "name": "英文摘要保留完整句子与原文数字",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::english_summary_keeps_complete_sentences",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["摘要分句、原文摘编与呈现"],
+            "simulated": ["英文报道和编辑选择"]
           }
         },
         {

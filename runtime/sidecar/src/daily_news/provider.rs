@@ -283,7 +283,7 @@ pub(crate) fn ready(settings: &Settings) -> bool {
 
 pub(crate) async fn produce(
     s: Settings,
-    now: DateTime<Utc>,
+    _fixture_at: DateTime<Utc>,
     day: NaiveDate,
     history: HashSet<String>,
     preview_chars: Option<usize>,
@@ -293,7 +293,7 @@ pub(crate) async fn produce(
     #[cfg(all(test, feature = "postgres-integration-tests"))]
     if let Ok((source, selection)) = SIMULATED.try_with(Clone::clone) {
         gate.authorize().await?.check()?;
-        let candidates = editor::select(list(&source)?, &s, now, day, &history)?;
+        let candidates = editor::select(list(&source)?, &s, _fixture_at, day, &history)?;
         gate.authorize().await?.check()?;
         let edition = editor::render(preview_chars, &s, day, &candidates, selection)?;
         if let Ok(barrier) = AFTER_EDIT.try_with(Clone::clone) {
@@ -303,13 +303,13 @@ pub(crate) async fn produce(
         return Ok(edition);
     }
     let client = Client::load(resolve(&s)?)?;
-    produce_with(client, s, now, day, history, preview_chars, &mut gate).await
+    produce_with(client, s, Utc::now, day, history, preview_chars, &mut gate).await
 }
 
 async fn produce_with(
     client: Client,
     s: Settings,
-    now: DateTime<Utc>,
+    clock: impl FnOnce() -> DateTime<Utc>,
     day: NaiveDate,
     history: HashSet<String>,
     preview_chars: Option<usize>,
@@ -324,7 +324,9 @@ async fn produce_with(
         move |check| client.fetch(&read, preview, check).map(|r| (client, r)),
     )
     .await?;
-    let candidates = editor::select(&raw, &s, now, day, &history)?;
+    // Freshness is measured after the final page. The scheduled date still
+    // determines the title and the Monday lookback if the read crosses midnight.
+    let candidates = editor::select(&raw, &s, clock(), day, &history)?;
     within(
         Timeout::from_secs(if preview { 5 } else { 35 }),
         "news_editor_failed",
@@ -387,7 +389,7 @@ mod tests {
             let result = produce_with(
                 client,
                 Settings::default(),
-                "2026-12-26T00:00:00Z".parse()?,
+                || panic!("read never started"),
                 "2026-12-26".parse()?,
                 HashSet::new(),
                 Some(3500),
@@ -556,6 +558,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let client = loopback(addr)?;
+        let start: DateTime<Utc> = "2026-12-26T00:00:00Z".parse()?;
+        let clock = std::cell::Cell::new(start);
         let server = async {
             for stage in 1..=pages + 1 {
                 let (stream, _) = listener.accept().await?;
@@ -565,10 +569,14 @@ mod tests {
                     assert!(head.starts_with("POST /news HTTP/1.1"));
                     assert!(!head.contains("Authorization") && !head.contains("sim-editor"));
                     assert_eq!(data,format!("key=sim-supplier&page_size=20&page={stage}&type=tech"));
+                    if stage == pages { clock.set(start + Duration::seconds(2)); }
                     let article=json!({"id":"sim","title":"模拟大模型应用发布",
-                        "url":"https://example.invalid/n","publish_date":"2026-12-26 07:50:00",
+                        "url":"https://example.invalid/n","publish_date":"2026-12-26 08:00:01",
                         "author_name":"模拟编辑部","summary":"本期包含 3 个案例。"});
-                    let rows=if stage<pages {vec![json!({});20]} else {vec![article]};
+                    let future=json!({"id":"later","title":"模拟明日科技报道",
+                        "url":"https://example.invalid/later","publish_date":"2026-12-26 08:00:03",
+                        "author_name":"模拟资讯社","summary":"稍后发布。"});
+                    let rows=if stage<pages {vec![json!({});20]} else {vec![article,future]};
                     json!({"error_code":0,"result":{"list":rows}})
                 }else{
                     assert!(head.starts_with("POST /chat/completions HTTP/1.1"));
@@ -578,6 +586,7 @@ mod tests {
                     assert_eq!(payload["model"],"fixture");
                     assert!(payload["tools"].is_null());
                     let fields:Value=serde_json::from_str(payload["messages"][1]["content"].as_str().unwrap())?;
+                    assert_eq!(fields["candidates"].as_array().unwrap().len(),1);
                     assert_eq!(fields["candidates"][0]["id"],"sim");
                     assert_eq!(fields["limit"],15);
                     json!({"choices":[{"finish_reason":"stop","message":{"content":json!({"items":[{"id":"sim","sentences":[0]}]}).to_string()}}]})
@@ -595,10 +604,10 @@ mod tests {
         let production = produce_with(
             client,
             Settings::default().changed(&json!({"category":"ai"}))?,
-            "2026-12-26T00:00:00Z".parse()?,
+            || clock.get(),
             "2026-12-26".parse()?,
             HashSet::new(),
-            None,
+            (pages == 1).then_some(3500),
             &mut authorize,
         );
         let (_, edition) = tokio::time::timeout(Timeout::from_secs(6), async {
@@ -610,6 +619,7 @@ mod tests {
             pages + 1,
             "each page and the editor need distinct grants"
         );
+        assert!(edition.text.contains("12月26日"));
         assert!(edition.text.contains("本期包含 3 个案例。"));
         assert!(edition
             .text

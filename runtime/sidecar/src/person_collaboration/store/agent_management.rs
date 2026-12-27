@@ -177,6 +177,7 @@ struct Turn {
     actor_hash: String,
     sender: String,
     message: Uuid,
+    sent: DateTime<Utc>,
     received: DateTime<Utc>,
     text: String,
     reference: news::Reference,
@@ -226,6 +227,7 @@ pub(crate) async fn invoke(
 
 struct Receipt {
     message: Uuid,
+    sent: DateTime<Utc>,
     received: DateTime<Utc>,
     text: String,
     reference: news::Reference,
@@ -256,9 +258,11 @@ async fn trusted_receipt(
            AND r.source='qiwe' AND r.ingress_auth_verified AND r.subject='qintopia.qiwe.raw.authenticated'")
         .bind(&store.tenant).bind(&t.sender_id).bind(&t.message_id).fetch_optional(&store.pool).await?;
     let Some(row) = row else { return Ok(None) };
-    let (text, reference) = original_message(&row.get("payload"), t, source, row.get("sent_at"))?;
+    let sent = row.get("sent_at");
+    let (text, reference) = original_message(&row.get("payload"), t, source, sent)?;
     Ok(Some(Receipt {
         message: row.get("id"),
+        sent,
         received: row.get("received_at"),
         text,
         reference,
@@ -283,6 +287,7 @@ async fn invoke_verified(
         actor_hash,
         sender: t.sender_id.clone(),
         message: receipt.message,
+        sent: receipt.sent,
         received: receipt.received,
         text: receipt.text,
         reference: receipt.reference,

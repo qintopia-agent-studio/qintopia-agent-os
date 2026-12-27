@@ -30,8 +30,8 @@ def main():
     tools = mount()
     query, prepare = ("qintopia_person_management_" + key for key in ("query", "prepare"))
 
-    def turn(sender, text, tool, arguments, *, ok=True, reply=None):
-        item = {"cmd": 15000, "timestamp": int(time.time()), "msgType": 2, "guid": "sim-device",
+    def turn(sender, text, tool, arguments, *, ok=True, reply=None, sent_at=None):
+        item = {"cmd": 15000, "timestamp": int(time.time()) if sent_at is None else sent_at, "msgType": 2, "guid": "sim-device",
                 "senderId": sender, "userId": "sim-receiver", "msgUniqueIdentifier": str(uuid4()),
                 "fromRoomId": 0, "msgData": {"content": text}}
         if reply is not None:
@@ -80,6 +80,11 @@ def main():
             data = response.get("data") or {}
             return {"msgId": data.get("msgUniqueIdentifier") or data.get("msgServerId"),
                     "content": text, "userId": "sim-receiver", "msgType": 0}
+
+        def unquoted_decision(text, *, ok=True):
+            # Produce a genuine later timestamp on the same test database clock.
+            print("next-qiwe-second", flush=True)
+            return turn(owner, text, prepare, confirm, ok=ok, sent_at=int(input()))
 
         # An in-scope owner has news management without a per-capability grant.
         assert turn(owner, "我给谁授权了？", query, {"view": "grants"})["grants"] == []
@@ -132,7 +137,8 @@ def main():
                      "conflict": {**current, "msgUniqueIdentifier": unrelated["msgId"]},
                      "ambiguous": None, "direct_wrong": unrelated}[mode]
             answer = "同意AI 群发布每日新闻" if mode in ("ambiguous", "direct_wrong") else "好的"
-            err = turn(owner, answer, prepare, confirm, ok=False, reply=quote)
+            err = (unquoted_decision(answer, ok=False) if mode == "ambiguous" else
+                   turn(owner, answer, prepare, confirm, ok=False, reply=quote))
             assert err["code"] == "news_preview_reference_required", (mode, err["code"])
             previous = current
         # A valid primary cannot mask a conflicting server identifier.
@@ -152,7 +158,7 @@ def main():
         proposal = turn(owner, "我想再确认一下开通在地群新闻的影响。", prepare, approve)
         deliver(proposal)
         assert "同意在地群发布每日新闻" in proposal["reply"]
-        approved = turn(owner, "同意在地群发布每日新闻。", prepare, confirm)
+        approved = unquoted_decision("同意在地群发布每日新闻。")
         assert approved["status"] == "publication_approved" and not approved["external_send_executed"]
         assert turn(owner, "现在能发了吗？", query, listing)["publication_allowed"]
         preview = turn(owner, "每天七点半给在地群发综合新闻，多关注科技和生活，去掉娱乐。", prepare, create)
@@ -244,7 +250,7 @@ def main():
         assert plan["settings"]["template"]["title"] == "在地资讯"
         pause = {"action": "news", "group": "在地群", "plan": plan["key"], "operation": "pause"}
         deliver(turn(owner, "先暂停这期计划。", prepare, pause))
-        assert turn(owner, "确认暂停在地群07:30的每日新闻。", prepare, confirm)["plan"]["paused"]
+        assert unquoted_decision("确认暂停在地群07:30的每日新闻。")["plan"]["paused"]
         quote = deliver(turn(owner, "恢复原来的新闻计划。", prepare, {**pause, "operation": "resume"}))
         resumed = turn(owner, "确认恢复。", prepare, confirm, reply=quote)["plan"]
         assert not resumed["paused"] and resumed["next_run_at"]

@@ -35,6 +35,63 @@ impl News {
         Ok(())
     }
 
+    async fn direct_timing<const SECONDS: i64>(self: Arc<Self>) -> Result<()> {
+        let s = &self.s;
+        let request = s.message(OWNER, "开通在地群每日新闻").await?;
+        let p = s
+            .call(OWNER, &request, PREPARE, permission("在地群", true))
+            .await?;
+        self.accept_preview(OWNER, &request, p["reply"].as_str().unwrap(), "accepted")
+            .await?;
+        // Keep the inbound callback later than the receipt in every case.
+        // The authenticated QiWe clock distinguishes whole seconds only.
+        let pool = &s.store.pool;
+        let accepted: DateTime<Utc> = sqlx::query_scalar(
+            "SELECT p.news_preview_accepted_at FROM qintopia_agent_os.agent_management_proposals p
+             JOIN qintopia_messages.messages m ON m.id=p.operation_id
+             WHERE m.tenant_id=$1 AND m.event_id=$2",
+        )
+        .bind(&s.store.tenant)
+        .bind(&request)
+        .fetch_one(pool)
+        .await?;
+        if SECONDS > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+        let reply = s.message(OWNER, "同意在地群发布每日新闻").await?;
+        let sent = accepted.timestamp() + SECONDS;
+        let delayed = sqlx::query(
+            "WITH original AS (
+                UPDATE qintopia_messages.raw_events
+                SET payload=jsonb_set(payload,'{data,timestamp}',to_jsonb($2::bigint))
+                WHERE source='qiwe' AND event_id=$1
+                  AND received_at > $3 AND received_at > to_timestamp($2::bigint) RETURNING id)
+             UPDATE qintopia_messages.messages m SET sent_at=to_timestamp($2::bigint)
+             FROM original r WHERE m.raw_event_id=r.id",
+        )
+        .bind(&reply)
+        .bind(sent)
+        .bind(accepted)
+        .execute(pool)
+        .await?;
+        assert_eq!(delayed.rows_affected(), 1);
+        let confirm = || s.call(OWNER, &reply, PREPARE, json!({"action":"check_reply"}));
+        if SECONDS <= 0 {
+            assert_eq!(
+                confirm().await.unwrap_err().to_string(),
+                "news_preview_reference_required"
+            );
+            assert!(self.news_policy().await?.is_null());
+        } else {
+            let saved = confirm().await?;
+            assert_eq!(saved["publication_allowed"], true);
+            let repeated = confirm().await?;
+            assert_eq!(repeated["receipt"], saved["receipt"]);
+            assert_eq!(repeated["historical_receipt"], true);
+        }
+        Ok(())
+    }
+
     async fn preview_evidence(&self, approve: &Value) -> Result<()> {
         let s = &self.s;
         let start = || s.message(OWNER, "开通在地群每日新闻");
@@ -667,6 +724,36 @@ impl News {
             run_fixture(pool, work, |_, _| panic!("replayed on approval")).await?,
             "no_claimable_space_automation_run"
         );
+        // This second item has never been claimed, even once. A new grant
+        // cannot replace the one recorded by the dispatcher for this item.
+        let (_, queued) = self.prepare_due(9).await?;
+        let bound = || {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT w.payload->>'space_policy_version_id'=p.id::text
+             FROM qintopia_agent_os.work_items w JOIN qintopia_agent_os.space_policy_versions p
+               ON w.space_id=p.space_id AND p.definition_key='default' AND p.status='active'
+             WHERE w.id=$1 AND w.status='queued' AND w.attempts=0
+               AND NOT EXISTS (SELECT FROM qintopia_agent_os.work_item_events
+                 WHERE work_item_id=w.id AND event_type='news_fetch_started')",
+            )
+            .bind(queued)
+            .fetch_one(pool)
+        };
+        assert!(bound().await?);
+        assert_eq!(
+            self.publish("在地群", false).await?["publication_allowed"],
+            false
+        );
+        assert_eq!(
+            self.publish("在地群", true).await?["publication_allowed"],
+            true
+        );
+        assert_eq!(
+            run_fixture(pool, queued, |_, _| panic!("restored old authorization")).await?,
+            "no_claimable_space_automation_run"
+        );
+        assert!(!bound().await?);
+        assert_eq!(self.count().await?, 0);
         self.check_handoff().await?;
         assert_eq!(self.count().await?, 3);
         // Revoke the actual appointment between selection and reservation.
@@ -691,6 +778,14 @@ impl News {
         assert_eq!(self.count().await?, 3);
         Ok(())
     }
+}
+
+#[tokio::test]
+#[ignore = "explicit disposable PostgreSQL required"]
+async fn daily_news_delayed_direct_reply() -> Result<()> {
+    isolated_with_policy(News::direct_timing::<-1>, false).await?;
+    isolated_with_policy(News::direct_timing::<0>, false).await?;
+    isolated_with_policy(News::direct_timing::<1>, false).await
 }
 
 #[tokio::test]
