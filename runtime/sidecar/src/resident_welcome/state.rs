@@ -257,7 +257,7 @@ impl Store {
         let existing=sqlx::query("SELECT revision::text,projection_hash,projection,conflicted FROM qintopia_agent_os.welcome_source_versions WHERE source_instance=$1 AND property_id=$2 AND aggregate_type='order' AND aggregate_id=$3 FOR UPDATE")
             .bind(&snapshot.source).bind(&snapshot.property).bind(&snapshot.order).fetch_optional(&mut *tx).await?;
         let hash = snapshot.stable_hash()?;
-        let mut stale = false;
+        let mut retained = None;
         let mut building_changed = false;
         // Admission is local provenance, never part of the PMS wire hash. A
         // later snapshot may keep the event only for the same continuous stay.
@@ -269,21 +269,11 @@ impl Store {
             let candidate = previous.get("arrival_pending_check_in").cloned();
             let old: Snapshot = serde_json::from_value(previous)?;
             building_changed = old.building != snapshot.building;
-            if old.state == StayState::InHouse
+            let same_stay = old.state == StayState::InHouse
                 && snapshot.state == StayState::InHouse
                 && old.stay == snapshot.stay
                 && old.arrival_date == snapshot.arrival_date
-                && !building_changed
-            {
-                // Matching endpoints alone cannot exclude a revoke and
-                // another check-in between them. Re-prove every new version.
-                if old.revision == snapshot.revision {
-                    check_in = prior;
-                    pending = candidate;
-                } else {
-                    pending = prior.or(candidate);
-                }
-            }
+                && !building_changed;
             // A higher order revision may replace an inventory reference; a
             // higher related revision may replace a parent/reference set. Missing
             // obsolete keys alone must not make every later readback stale.
@@ -295,7 +285,7 @@ impl Store {
                         .get(key)
                         .is_some_and(|n| compare_revision(n, v).is_gt())
                 });
-            stale = compare_revision(&snapshot.revision, &old.revision).is_lt()
+            let stale = compare_revision(&snapshot.revision, &old.revision).is_lt()
                 || old.related_revisions.iter().any(|(key, v)| {
                     snapshot
                         .related_revisions
@@ -322,14 +312,44 @@ impl Store {
                 tx.commit().await?;
                 return Ok(vec![]);
             }
-        }
-        if stale {
-            if let Some(claim) = claim {
-                complete_tx(&mut tx, claim, false).await?;
+            if stale {
+                // A faster worker may have installed a newer readback. The
+                // delayed claim can still supply a missing event, never facts.
+                let usable = same_stay
+                    && !row.get::<bool, _>("conflicted")
+                    && (compare_revision(&snapshot.revision, &old.revision).is_lt()
+                        || (snapshot.revision == old.revision
+                            && row.get::<String, _>("projection_hash") == hash))
+                    && e.as_ref().is_some_and(|event| {
+                        event.origin == "live"
+                            && matches!(
+                                event.event_type.as_str(),
+                                "pms.stay.checked_in" | "pms.order.context_changed"
+                            )
+                            && event.refs.get("stay_id") == Some(&old.stay)
+                    });
+                if !usable {
+                    if let Some(claim) = claim {
+                        complete_tx(&mut tx, claim, false).await?;
+                    }
+                    tx.commit().await?;
+                    return Ok(vec![]);
+                }
+                check_in = prior;
+                pending = candidate;
+                retained = Some(old);
+            } else if same_stay {
+                // Matching endpoints alone cannot exclude a revoke and
+                // another check-in between them. Re-prove every new version.
+                if old.revision == snapshot.revision {
+                    check_in = prior;
+                    pending = candidate;
+                } else {
+                    pending = prior.or(candidate);
+                }
             }
-            tx.commit().await?;
-            return Ok(vec![]);
         }
+        let snapshot = retained.as_ref().unwrap_or(snapshot);
         if let Some(event) = e.as_ref().filter(|event| {
             matches!(
                 event.event_type.as_str(),
@@ -367,12 +387,28 @@ impl Store {
                 check_in = pending.take();
             }
         }
-        let mut projection = serde_json::to_value(snapshot)?;
+        let mut projection = if retained.is_some() {
+            json!({})
+        } else {
+            serde_json::to_value(snapshot)?
+        };
         if let Some(proof) = pending {
             projection["arrival_pending_check_in"] = proof;
         }
         if let Some(proof) = check_in {
             projection["arrival_check_in"] = proof;
+        }
+        if let (Some(_), Some(claim)) = (&retained, claim) {
+            // Keep the locked projection, timestamp, hash and invalidation
+            // fences intact. The receipt and the proof commit together.
+            sqlx::query("UPDATE qintopia_agent_os.welcome_source_versions
+                SET projection=(projection-'arrival_check_in'-'arrival_pending_check_in') || $4::jsonb
+                WHERE source_instance=$1 AND property_id=$2 AND aggregate_type='order' AND aggregate_id=$3")
+                .bind(&snapshot.source).bind(&snapshot.property).bind(&snapshot.order)
+                .bind(projection).execute(&mut *tx).await?;
+            complete_tx(&mut tx, claim, false).await?;
+            tx.commit().await?;
+            return Ok(vec![]);
         }
         if building_changed {
             sqlx::query("UPDATE qintopia_agent_os.welcome_cases SET version=version+1 WHERE source_instance=$1 AND property_id=$2 AND order_id=$3")

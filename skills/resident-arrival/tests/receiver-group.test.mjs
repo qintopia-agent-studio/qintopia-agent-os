@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { stopReceiverGroup } from "./receiver-group.mjs";
+import { onlyExitedMembers, stopReceiverGroup } from "./receiver-group.mjs";
 
 test(
   "receiver child with closed pipes cannot survive cleanup",
@@ -44,9 +45,24 @@ test(
     const orphan = Number(pid);
     assert.ok(Number.isSafeInteger(orphan) && orphan > 1);
     assert.equal(process.kill(orphan, 0), true);
+    assert.equal(onlyExitedMembers(leader.pid), false);
     await stopReceiverGroup(leader.pid);
-    assert.throws(() => process.kill(orphan, 0), { code: "ESRCH" });
-    assert.throws(() => process.kill(-leader.pid, 0), { code: "ESRCH" });
+    if (process.platform === "linux") {
+      try {
+        const stat = readFileSync(`/proc/${orphan}/stat`, "utf8");
+        assert.equal(
+          stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3),
+          "Z"
+        );
+      } catch (error) {
+        if (error.code !== "ENOENT" && error.code !== "ESRCH") throw error;
+      }
+    } else {
+      assert.throws(() => process.kill(orphan, 0), { code: "ESRCH" });
+    }
+    if (!onlyExitedMembers(leader.pid)) {
+      assert.throws(() => process.kill(-leader.pid, 0), { code: "ESRCH" });
+    }
     stopped = true;
   }
 );

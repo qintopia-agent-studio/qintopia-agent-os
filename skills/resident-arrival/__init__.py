@@ -81,6 +81,7 @@ class ArrivalGateway:
         self.routes = access.qiwe_targets(config)
         self.hosts = config["media_hosts"]
         self.active = False
+        self.connections = {}
         if (not self.path.is_absolute() or self.path.resolve() != self.path
                 or type(self.uid) is not int or self.uid <= 0 or self.uid == os.geteuid()
                 or not isinstance(self.hosts, list) or not self.hosts
@@ -106,9 +107,21 @@ class ArrivalGateway:
         if not self.active:
             return
         self.active = False
+        import asyncio
         self.server.close()
-        await self.server.wait_closed()
-        access.remove_listener(self.path, self.identity)
+        # A peer can be silent at any handshake step. Closing a stream
+        # after commit cannot prove non-delivery, so never send a refusal here.
+        clients = self.connections.copy()
+        for task, writer in clients.items():
+            writer.close()
+            task.cancel()
+        try:
+            async with asyncio.timeout(1):
+                await self.server.wait_closed()
+                if clients:
+                    await asyncio.wait(clients)
+        finally:
+            access.remove_listener(self.path, self.identity)
 
     def check(self):
         config = access.unique_json(access.private_file(self.config_path))
@@ -123,8 +136,10 @@ class ArrivalGateway:
 
     async def receive(self, reader, writer):
         import asyncio
+        task = asyncio.current_task()
+        self.connections[task] = writer
         try:
-            if access.peer_uid(writer.get_extra_info("socket")) != self.uid:
+            if not self.active or access.peer_uid(writer.get_extra_info("socket")) != self.uid:
                 return
             async with asyncio.timeout(access.OUTLET_FRAME_SECONDS) as deadline:
                 await self.dispatch(reader, writer, deadline)
@@ -133,6 +148,7 @@ class ArrivalGateway:
             # owns durable recovery and cannot switch to a fallback channel.
             return
         finally:
+            self.connections.pop(task, None)
             writer.close()
 
     async def dispatch(self, reader, writer, deadline):

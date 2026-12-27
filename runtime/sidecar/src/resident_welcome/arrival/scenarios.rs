@@ -122,7 +122,7 @@ pub(super) async fn formal_receipts(f: &Fixture) -> Result<()> {
     Ok(())
 }
 
-async fn ahead_of_check_in() -> Result<()> {
+async fn ahead_of_check_in(out_of_order: bool) -> Result<()> {
     for next in [
         "pms.order.context_changed",
         "pms.stay.arrangement_changed",
@@ -143,17 +143,38 @@ async fn ahead_of_check_in() -> Result<()> {
         snap.state = StayState::InHouse;
         snap.arrival_date = Some(snap.business_date);
         snap.observed_at = Utc::now();
-        submit_observed(&f, "pms.stay.checked_in", "live", &snap, Some("10")).await?;
-        assert!(context(&f, 0).await.is_err());
-        // The same readback cannot turn a missing revision into evidence.
-        f.welcome.apply_snapshot(None, &snap).await?;
-        assert!(context(&f, 0).await.is_err());
         let origin = if next == "pms.stay.checked_in" {
             "historical_correction"
         } else {
             "live"
         };
-        submit_observed(&f, next, origin, &snap, Some("11")).await?;
+        if out_of_order {
+            // The worker with revision 11 committed first. Completing the
+            // older claim must not overwrite any of the newer PMS facts.
+            submit_observed(&f, next, origin, &snap, None).await?;
+            assert!(context(&f, 0).await.is_err());
+            let mut earlier = snap.clone();
+            earlier.revision = "10".into();
+            earlier.observed_at -= Duration::seconds(3);
+            submit_observed(&f, "pms.stay.checked_in", "live", &earlier, None).await?;
+            let latest: Value = sqlx::query_scalar(projection)
+                .bind(case(&f, 0))
+                .fetch_one(&f.welcome.pool)
+                .await?;
+            assert_eq!(latest["revision"], "11");
+            assert_eq!(latest["observed_at"], json!(snap.observed_at));
+            assert_eq!(
+                latest.get("arrival_check_in").is_some(),
+                next == "pms.order.context_changed"
+            );
+        } else {
+            submit_observed(&f, "pms.stay.checked_in", "live", &snap, Some("10")).await?;
+            assert!(context(&f, 0).await.is_err());
+            // The same readback cannot turn a missing revision into evidence.
+            f.welcome.apply_snapshot(None, &snap).await?;
+            assert!(context(&f, 0).await.is_err());
+            submit_observed(&f, next, origin, &snap, Some("11")).await?;
+        }
         if next == "pms.order.context_changed" {
             assert_eq!(context(&f, 0).await?["phase"], "formal");
             // A confirmed check-in also loses authority across a gap,
@@ -161,7 +182,11 @@ async fn ahead_of_check_in() -> Result<()> {
             snap.revision = "13".into();
             submit_observed(&f, next, "live", &snap, Some("13")).await?;
             assert!(context(&f, 0).await.is_err());
-            submit_observed(&f, next, "live", &snap, Some("12")).await?;
+            let mut middle = snap.clone();
+            if out_of_order {
+                middle.revision = "12".into();
+            }
+            submit_observed(&f, next, "live", &middle, Some("12")).await?;
             assert_eq!(context(&f, 0).await?["phase"], "formal");
             snap.revision = "16".into();
             submit_observed(&f, next, "live", &snap, Some("16")).await?;
@@ -194,7 +219,8 @@ async fn ahead_of_check_in() -> Result<()> {
 }
 
 pub(super) async fn current_check_in() -> Result<()> {
-    ahead_of_check_in().await?;
+    ahead_of_check_in(true).await?;
+    ahead_of_check_in(false).await?;
     let f = configured(false).await?;
     for n in 0..2 {
         event(

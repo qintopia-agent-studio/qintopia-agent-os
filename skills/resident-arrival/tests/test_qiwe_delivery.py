@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
-from simulated_qiwe import PNG, SimulatedQiWe, plugin, service
+from simulated_qiwe import PNG, SimulatedQiWe, plugin, qiwe, service
 
 
 class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
@@ -627,7 +627,7 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.adapter.qiwe.max_reply_chars, 2)
         self.assertEqual(self.calls, [])
 
-    async def test_gateway_cleanup_failure_does_not_abort_disconnect(self):
+    def prepare_disconnect(self):
         adapter = self.adapter
         adapter._arrival_gateway = self.gateway
         adapter._comfort_tool = adapter._chart_tool = None
@@ -636,6 +636,67 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
         adapter._dispatch_tasks = set()
         runner = adapter._runner = AsyncMock()
         adapter._mark_disconnected = Mock()
+        return runner
+
+    async def test_disconnect_closes_stalled_commit_and_preserves_uncertain_post(self):
+        from test_arrival import CASE, Source, context
+
+        runner = self.prepare_disconnect()
+        reader, writer = await asyncio.open_unix_connection(self.path)
+        self.addCleanup(writer.close)
+        attempt = str(uuid4())
+        request = {"target": self.target, "namespace": "simulated-qiwe", "chat": "building-1",
+                   "part": "image", "size": len(PNG), "digest": service.sha(PNG), "attempt": attempt,
+                   "media_checks": True, "paired_size": 0, "paired_digest": service.sha(b"")}
+        writer.write(json.dumps(request).encode() + b"\n" + PNG)
+        for step in ("stage", "cdn", "commit"):
+            ready = json.loads(await asyncio.wait_for(reader.readline(), 2))
+            self.assertEqual(ready.get("media", "commit"), step)
+            if step != "commit":
+                writer.write(json.dumps({step: attempt}).encode() + b"\n")
+        # Hold the image commit open. The concurrent text post has been
+        # submitted, but its receipt is still unavailable at shutdown.
+        state = dict(context(card=False), target=self.target, conversation="building-1", phase="preview")
+        outcomes = []
+        def ledger(operation, **data):
+            if operation == "context":
+                return state
+            if operation == "begin":
+                state["parts"]["text"] = "sending"
+                return {"status": "started", "attempt": str(uuid4())}
+            self.assertEqual(operation, "finish")
+            outcomes.append(data["outcome"])
+            state["parts"]["text"] = data["outcome"]
+            return {"status": data["outcome"]}
+        grant = Mock(return_value="erhua")
+        grant.operator_route.return_value = None
+        worker = service.ArrivalService(Mock(step=ledger), Source(), self.sender, self.root)
+        submitted, release = asyncio.Event(), asyncio.Event()
+        post = qiwe.media_transport.post
+        async def delayed_reply(*args, **kwargs):
+            result = await post(*args, **kwargs)
+            submitted.set()
+            await release.wait()
+            return result
+        with patch.object(qiwe.media_transport, "post", delayed_reply):
+            active = asyncio.create_task(asyncio.to_thread(worker.process, CASE, grant))
+            try:
+                await asyncio.wait_for(submitted.wait(), 2)
+                await asyncio.wait_for(self.adapter.disconnect(), 2)
+                self.assertEqual(await asyncio.wait_for(reader.read(1), 1), b"")
+                runner.cleanup.assert_awaited_once()
+                self.adapter._mark_disconnected.assert_called_once()
+                self.assertEqual((await asyncio.wait_for(active, 2))["status"], "unknown")
+                self.assertEqual(outcomes, ["unknown"])
+                self.assertEqual([c["method"] for c in self.calls], ["/msg/sendHyperText"])
+            finally:
+                release.set()
+                writer.close()
+                await asyncio.gather(active, return_exceptions=True)
+
+    async def test_gateway_cleanup_failure_does_not_abort_disconnect(self):
+        adapter = self.adapter
+        runner = self.prepare_disconnect()
         with (patch.object(plugin.access, "remove_listener", side_effect=PermissionError("unsafe directory")),
               self.assertLogs("adapter", level="ERROR")):
             await adapter.disconnect()
