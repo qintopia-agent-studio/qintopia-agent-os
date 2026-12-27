@@ -169,7 +169,7 @@ jobs:
       issues: write
     concurrency:
       group: deep-review-${{ github.event.pull_request.number }}
-      cancel-in-progress: false
+      queue: max
     steps:
       - name: Check out trusted review code and fetch branch history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

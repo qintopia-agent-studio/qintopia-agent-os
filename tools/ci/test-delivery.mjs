@@ -851,6 +851,9 @@ try {
     assert.equal(deep.steps.length, 3);
     assert.equal(deep["timeout-minutes"], 8);
     assert.equal(deep.needs, undefined);
+    assert.equal(deep.concurrency.queue, "max");
+    assert.ok(!deep.concurrency["cancel-in-progress"]);
+    assert.match(deep.concurrency.group, /github.event.pull_request.number/);
     assert.match(
       deep.if,
       /github.event_name == 'pull_request' && vars.PR_DEEP_REVIEW_ENABLED == 'true'/
@@ -955,13 +958,32 @@ try {
       const withContext = snapshot();
       fs.writeFileSync("runtime/test/worker.rs", "updated\n");
       fs.writeFileSync("runtime/test/guide.md", assignment);
+      fs.writeFileSync("runtime/test/split.md", assignment.replace("=", "=\n  "));
       fs.writeFileSync(`runtime/test/${assignment}.md`, "mock");
-      const filtered = prepare(withContext, snapshot(), 160000);
+      const beforeGeneric = snapshot();
+      const filtered = prepare(withContext, beforeGeneric, 160000);
       assert.ok(filtered.requests.length > 0);
       assert.ok(filtered.gaps.some((g) => g.includes("guide.md")));
       assert.ok(filtered.gaps.some((g) => g.includes("README.md")));
       assert.ok(!JSON.stringify(filtered.requests).includes(simulated));
       assert.ok(!JSON.stringify(filtered.gaps).includes(simulated));
+      fs.writeFileSync("skills/example/index.ts", "export const value = 1;\n");
+      const generic = snapshot();
+      assert.equal(prepare(beforeGeneric, generic, 160000), undefined);
+      fs.writeFileSync(
+        "skills/example/index.ts",
+        "export const load = () => fetch('/example');\n"
+      );
+      const external = prepare(generic, snapshot(), 160000);
+      assert.equal(external.requests[0].main[0].specialty, "外部数据");
+      fs.writeFileSync(
+        "skills/example/index.ts",
+        "export const can = () => has_access();\n"
+      );
+      assert.equal(
+        prepare(generic, snapshot(), 160000).requests[0].main[0].specialty,
+        "配置与授权"
+      );
     } finally {
       process.chdir(root);
     }
@@ -991,17 +1013,17 @@ try {
         path: main[0].path,
         side: main[0].ranges[1][2] ? "new" : "old",
         line: 1,
-        contract: "rule",
-        trigger: "input",
-        impact: "wrong",
-        control: "`\n@person",
+        contract: "审批须有授权",
+        trigger: "撤权后确认",
+        impact: "误批",
+        control: "正常授权可确认",
       };
       await Promise.resolve();
       assert.equal(calls, 4);
       return response({
         checked: main.map((x) => x.path),
         gaps: [],
-        findings: [f, { ...f, impact: "different" }],
+        findings: [f, { ...f, impact: "重复执行" }],
       });
     });
     assert.equal(calls, 4);
@@ -1026,10 +1048,10 @@ try {
             path: main[0].path,
             side: main[0].ranges[1][2] ? "new" : "old",
             line: 1,
-            contract: "rule",
-            trigger: assignment,
-            impact: "wrong",
-            control: "test",
+            contract: "请求必须得到许可",
+            trigger: simulated,
+            impact: "错误写入",
+            control: "正常拒绝",
           },
         ],
       });
@@ -1038,6 +1060,10 @@ try {
       echoed.lanes.every((l) => l.gaps.includes("发现缺少证据或位置不在材料中"))
     );
     assert.ok(!JSON.stringify(render(echoed, [], head, "run")).includes(simulated));
+    const bare = await review(plan, settings, async () =>
+      response({ checked: [], gaps: [simulated], findings: [] })
+    );
+    assert.ok(!JSON.stringify(render(bare, [], head, "run")).includes(simulated));
     const partial = await review(plan, settings, async () => {
       switch (++calls) {
         case 5:
@@ -1104,6 +1130,25 @@ try {
     const postReport = (data = report, env = settings) =>
       publish({ ...data, number: 7 }, event, env, api, () => {});
     await postReport(report, { ...settings, PR_DEEP_REVIEW_ENABLED: "false" });
+    for (const prefix of ["issues/", "pulls/"]) {
+      let saved = "";
+      await assert.rejects(
+        publish(
+          { ...report, number: 7 },
+          event,
+          settings,
+          async (route, ...args) => {
+            if (route.startsWith(prefix)) throw Error("pagination timeout");
+            return api(route, ...args);
+          },
+          (text) => {
+            saved = text;
+          }
+        ),
+        /pagination timeout/
+      );
+      assert.match(saved, /误批/);
+    }
     assert.equal(writes.length, 0);
     await postReport();
     assert.equal(writes[0].method, "POST");
@@ -1116,7 +1161,19 @@ try {
     await assert.rejects(postReport({ ...report, gaps: ["partial"] }), /Partial/);
     assert.equal(writes[1].route, "issues/comments/42");
     assert.equal(writes[1].method, "PATCH");
-    assert.match(writes[1].body, /wrong/);
+    assert.match(writes[1].body, /误批/);
+    const late = { ...pr, head: { ...pr.head, sha: "1".repeat(40) } };
+    await assert.rejects(
+      publish(
+        { ...report, number: 7, revision: `${base}..${late.head.sha}` },
+        { ...event, pull_request: late },
+        settings,
+        api,
+        () => {}
+      ),
+      /Revision changed/
+    );
+    assert.equal(writes.length, 2);
     for (const field of ["base", "head"]) {
       current = { ...pr, [field]: { ...pr[field], sha: "0".repeat(40) } };
       await assert.rejects(postReport(), /Revision changed/);
