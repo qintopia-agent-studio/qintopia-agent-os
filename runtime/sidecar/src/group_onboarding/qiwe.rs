@@ -38,6 +38,12 @@ pub(super) struct Batch {
     pub incomplete: bool,
 }
 
+#[derive(Clone)]
+pub(super) enum Observation {
+    Verified(Summary),
+    TitleOnly(String),
+}
+
 pub(super) struct Reader<'a> {
     pub ctx: &'a Context<'a>,
     pub transport: &'a mut dyn ReadTransport,
@@ -153,6 +159,20 @@ impl Reader<'_> {
 
     pub fn details(&mut self, requested: &[String]) -> Result<Vec<Option<Summary>>, Failure> {
         self.rooms(requested, |room, ctx, id| summary(room, ctx, ctx.bound(id)))
+    }
+
+    pub fn observations(
+        &mut self,
+        requested: &[String],
+    ) -> Result<Vec<Option<Observation>>, Failure> {
+        self.rooms(requested, |room, ctx, id| {
+            if let Some(group) = summary(room, ctx, ctx.bound(id)) {
+                return Some(Observation::Verified(group));
+            }
+            let title = display_name(&room["roomName"], ctx.name_encoding)?;
+            let key = super::query::name_key(&title);
+            (!key.is_empty()).then_some(Observation::TitleOnly(key))
+        })
     }
 
     /// Only compare the title of previously distinct groups. No member

@@ -10,12 +10,13 @@ use std::{
 
 use crate::person_collaboration::digest;
 pub use qiwe::ReadTransport;
-use qiwe::{valid_id, Failure, Lead, List, Reader};
+use qiwe::{valid_id, Failure, Lead, List, Observation, Reader};
 pub use query::{Choice, Coverage, Kind, Page, Search, Selection, Summary};
 use uuid::Uuid;
 
 const TTL: Duration = Duration::from_secs(600);
 const LOGIN_INTERVAL: Duration = Duration::from_secs(20);
+const VERIFICATION_WINDOW: Duration = Duration::from_secs(20);
 const MAX_GROUPS: usize = 2_000;
 const MAX_PAGES: usize = 32;
 const BATCH_SIZE: usize = 10;
@@ -113,6 +114,7 @@ pub enum Verification {
 struct NameProgress {
     choice: Uuid,
     checked: usize,
+    started: Instant,
 }
 
 struct Candidate {
@@ -166,9 +168,11 @@ impl Cursor {
     }
 }
 
-enum MissingDetail {
-    AwaitingAnotherLead,
-    RetryUsed,
+#[derive(Default)]
+struct MissingDetail {
+    retried: bool,
+    // Only exact detail rows can supply this hint. Never present it as membership.
+    title_digest: Option<String>,
 }
 
 struct Snapshot {
@@ -222,9 +226,8 @@ impl Snapshot {
             } else if let Some(size) = self.seen.get_mut(&id) {
                 // Only a later page can supply a new lead after a missing detail.
                 // Claim the extra read before processing any further duplicate rows.
-                if let Some(state @ MissingDetail::AwaitingAnotherLead) = self.missing.get_mut(&id)
-                {
-                    *state = MissingDetail::RetryUsed;
+                if let Some(state) = self.missing.get_mut(&id).filter(|m| !m.retried) {
+                    state.retried = true;
                     self.pending.push_back(id.clone());
                 }
                 if size.record(listed) {
@@ -291,13 +294,13 @@ impl Snapshot {
                 .pending
                 .drain(..BATCH_SIZE.min(self.pending.len()))
                 .collect();
-            let rooms = match reader.details(&ids) {
+            let rooms = match reader.observations(&ids) {
                 Ok(rooms) => rooms,
                 Err(Failure::Account) => return Err(Error::AccountUnavailable),
                 Err(Failure::Incomplete) => vec![None; ids.len()],
             };
             for (room_id, group) in ids.into_iter().zip(rooms) {
-                if let Some(mut group) = group {
+                if let Some(Observation::Verified(mut group)) = group {
                     self.missing.remove(&room_id);
                     self.seen[&room_id].reconcile(&mut group);
                     // A new namesake changes what the user needs to know, even
@@ -308,10 +311,13 @@ impl Snapshot {
                         room_id,
                         group,
                     });
+                } else if let Some(Observation::TitleOnly(key)) = group {
+                    self.retire_choices(&key);
+                    self.missing.entry(room_id).or_default().title_digest =
+                        Some(digest(key.as_bytes()));
                 } else {
-                    self.missing
-                        .entry(room_id)
-                        .or_insert(MissingDetail::AwaitingAnotherLead);
+                    // An empty retry cannot disprove a previously seen name.
+                    self.missing.entry(room_id).or_default();
                 }
             }
         }
@@ -373,9 +379,15 @@ impl Directory {
 
     fn authorize(&mut self, ctx: &Context<'_>) -> Result<String, Error> {
         let Some(scope) = ctx.scope() else {
-            self.active = None;
+            self.invalidate();
             return Err(Error::Denied);
         };
+        // Source changes matter even on stale selections and invalid searches.
+        for login in self.logins.values_mut() {
+            if login.source != ctx.source_hash {
+                login.online = false;
+            }
+        }
         if self
             .active
             .as_ref()
@@ -390,12 +402,8 @@ impl Directory {
         // The cooldown belongs to a device. An online result only belongs to
         // the exact source and must not survive switching away and back.
         let key = digest(reader.ctx.guid.as_bytes());
-        self.logins.retain(|id, login| {
-            if id != &key {
-                login.online = false;
-            }
-            login.checked.elapsed() < LOGIN_INTERVAL
-        });
+        self.logins
+            .retain(|_, login| login.checked.elapsed() < LOGIN_INTERVAL);
         let login = self.logins.entry(key).or_insert_with(|| Login {
             source: reader.ctx.source_hash.to_owned(),
             checked: Instant::now(),
@@ -452,6 +460,7 @@ impl Directory {
         &mut self,
         reader: &mut Reader<'_>,
         unchanged: Result<bool, Failure>,
+        started: Instant,
     ) -> Result<(), Error> {
         if matches!(unchanged, Err(Failure::Account)) {
             self.invalidate();
@@ -459,6 +468,7 @@ impl Directory {
         }
         self.check_account(reader)?;
         if !matches!(unchanged, Ok(true))
+            || started.elapsed() >= VERIFICATION_WINDOW
             || self
                 .active
                 .as_ref()
@@ -477,12 +487,12 @@ impl Directory {
         transport: &mut dyn ReadTransport,
     ) -> Result<Verification, Error> {
         self.authorize(ctx)?;
-        let checked = self
+        let (checked, started) = self
             .active
             .as_mut()
             .and_then(|s| s.progress.take())
-            .filter(|p| p.choice == selection.choice)
-            .map_or(0, |p| p.checked);
+            .filter(|p| p.choice == selection.choice && p.started.elapsed() < VERIFICATION_WINDOW)
+            .map_or_else(|| (0, Instant::now()), |p| (p.checked, p.started));
         let scan = self
             .active
             .as_ref()
@@ -495,6 +505,14 @@ impl Directory {
             .ok_or(Error::Stale)?;
         if selected.group.bound.is_none() {
             return Err(Error::BindingUnavailable);
+        }
+        let title = digest(selected.group.name_key.as_bytes());
+        if scan
+            .missing
+            .values()
+            .any(|m| m.title_digest.as_ref() == Some(&title))
+        {
+            return Err(Error::VerificationFailed);
         }
         // A namesake hidden by the current filter can change just as the target can.
         // Compare every known namesake against the same evidence the person saw.
@@ -540,7 +558,7 @@ impl Directory {
                     .zip(batch)
                     .all(|(name, (_, key))| name.as_ref() == Some(key))
             });
-            self.accept_batch(&mut reader, unchanged)?;
+            self.accept_batch(&mut reader, unchanged, started)?;
         }
         if checked + names.len() < other_count
             || names.len().div_ceil(BATCH_SIZE) + checks.len().div_ceil(BATCH_SIZE)
@@ -549,6 +567,7 @@ impl Directory {
             self.active.as_mut().ok_or(Error::Stale)?.progress = Some(NameProgress {
                 choice: selection.choice,
                 checked: checked + names.len(),
+                started,
             });
             return Ok(Verification::MoreNames);
         }
@@ -565,7 +584,7 @@ impl Directory {
                         })
                     })
             });
-            self.accept_batch(&mut reader, unchanged)?;
+            self.accept_batch(&mut reader, unchanged, started)?;
         }
         Ok(Verification::Ready(target))
     }

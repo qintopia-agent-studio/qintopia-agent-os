@@ -434,6 +434,40 @@ fn stale_references_and_revoked_or_cross_account_access_are_rejected_before_io()
 }
 
 #[test]
+fn changed_source_expires_login_even_when_rejected_before_io() {
+    let src = source();
+    let bound = HashSet::new();
+    let original = known(&src, &bound);
+    let ctx = context(&original);
+    for device in [GUID, "other-device"] {
+        let second = digest(format!("{device}\nother-receiver").as_bytes());
+        let other = known(&second, &bound);
+        let changed = Context {
+            guid: device,
+            receiver: "other-receiver",
+            ..context(&other)
+        };
+        let mut dir = Directory::default();
+        let page = initial(&mut dir, &ctx);
+        let mut io = Script::default();
+        assert!(matches!(
+            dir.verify(&changed, select(&page, 0), &mut io),
+            Err(Error::Stale)
+        ));
+        assert!(matches!(
+            dir.search(&ctx, Search::default(), &mut io),
+            Err(Error::AccountUnavailable)
+        ));
+        dir.logins
+            .get_mut(&digest(GUID.as_bytes()))
+            .unwrap()
+            .checked -= LOGIN_INTERVAL;
+        let fresh = initial(&mut dir, &ctx);
+        assert_ne!(fresh.snapshot, page.snapshot);
+    }
+}
+
+#[test]
 fn switching_devices_checks_the_new_source_without_reusing_old_login() {
     let src = source();
     let bound = HashSet::new();
@@ -1214,6 +1248,69 @@ fn a_previously_different_group_renaming_to_the_target_invalidates_the_choice() 
 }
 
 #[test]
+fn an_unverified_namesake_is_private_and_blocks_only_its_match() {
+    let src = source();
+    let bound = HashSet::new();
+    let known = known(&src, &bound);
+    let ctx = context(&known);
+    let mut dir = Directory::default();
+    let mut io = Script::default();
+    io.login();
+    io.created(0, &[], None);
+    io.sessions(
+        0,
+        vec![session("a"), session("private-b"), session("c")],
+        Some(1),
+    );
+    io.details(
+        &["a", "private-b", "c"],
+        vec![
+            room("a", "书房"),
+            json!({"roomId":"private-b","roomName":"书\u{200b}房"}),
+            room("c", "远山"),
+        ],
+    );
+    let page = dir.search(&ctx, Search::default(), &mut io).unwrap();
+    assert_eq!(page.groups.len(), 2);
+    assert_eq!(page.coverage.unverified, 1);
+    assert!(!serde_json::to_string(&page).unwrap().contains("private-b"));
+    assert!(matches!(
+        dir.verify(&ctx, select(&page, 0), &mut io),
+        Err(Error::VerificationFailed)
+    ));
+    io.details(&["a"], vec![room("a", "书房")]);
+    io.details(&["c"], vec![room("c", "远山")]);
+    assert_eq!(
+        ready(dir.verify(&ctx, select(&page, 1), &mut io)).room_id,
+        "c"
+    );
+    io.sessions(1, vec![session("private-b")], None);
+    io.details(&["private-b"], vec![room("private-b", "书房")]);
+    let next = dir
+        .search(
+            &ctx,
+            Search {
+                snapshot: Some(page.snapshot),
+                advance: true,
+                ..Search::default()
+            },
+            &mut io,
+        )
+        .unwrap();
+    assert_eq!(next.coverage.unverified, 0);
+    assert!(next.groups[0].same_name);
+    assert!(matches!(
+        dir.verify(&ctx, select(&page, 0), &mut io),
+        Err(Error::Stale)
+    ));
+    assert!(matches!(
+        dir.verify(&ctx, select(&next, 0), &mut io),
+        Err(Error::Indistinguishable)
+    ));
+    io.complete();
+}
+
+#[test]
 fn a_large_selection_never_exposes_a_target_before_names_are_checked() {
     let src = source();
     let bound = HashSet::new();
@@ -1234,7 +1331,7 @@ fn a_large_selection_never_exposes_a_target_before_names_are_checked() {
             );
         }
     };
-    for outcome in ["complete", "rename", "revoke", "replace"] {
+    for outcome in ["complete", "rename", "delayed", "revoke", "replace"] {
         let mut dir = Directory::default();
         let mut io = Script::default();
         io.login();
@@ -1272,6 +1369,25 @@ fn a_large_selection_never_exposes_a_target_before_names_are_checked() {
             }
             "rename" => {
                 io.details(&["42"], vec![json!({"roomId":"42","roomName":"街区1"})]);
+                assert!(matches!(
+                    dir.verify(&ctx, select(&page, 0), &mut io),
+                    Err(Error::VerificationFailed)
+                ));
+            }
+            "delayed" => {
+                dir.active
+                    .as_mut()
+                    .unwrap()
+                    .progress
+                    .as_mut()
+                    .unwrap()
+                    .started -= Duration::from_secs(120);
+                let mut first_batch: Vec<_> = ids[1..11]
+                    .iter()
+                    .map(|id| json!({"roomId":id,"roomName":name(id)}))
+                    .collect();
+                first_batch[0]["roomName"] = json!("街区1");
+                io.details(&ids[1..11], first_batch);
                 assert!(matches!(
                     dir.verify(&ctx, select(&page, 0), &mut io),
                     Err(Error::VerificationFailed)

@@ -497,6 +497,48 @@
           }
         },
         {
+          "id": "group-onboarding/stale-login",
+          "name": "换来源后提前停止仍须废弃旧登录结果",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/group_onboarding/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "group_onboarding::tests::changed_source_expires_login_even_when_rejected_before_io",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": ["跨设备与同设备换绑、旧选项和限频到期后的重新核验"],
+            "simulated": ["私聊权限上下文、模型参数和 QiWe 只读响应"]
+          }
+        },
+        {
+          "id": "group-onboarding/partial-title",
+          "name": "无法核实成员的同名线索阻止误选",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/group_onboarding/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "group_onboarding::tests::an_unverified_namesake_is_private_and_blocks_only_its_match",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": ["未核实群隐私、阻止冲突选择及补查恢复"],
+            "simulated": ["私聊权限上下文、模型参数和 QiWe 只读响应"]
+          }
+        },
+        {
           "id": "group-onboarding/renamed-peer",
           "name": "其他群后来改成同名时停止选定",
           "aliases": [],
@@ -534,7 +576,7 @@
           "timeout_seconds": 900,
           "required": true,
           "boundary": {
-            "real": ["分批读取上限、换目标、改名、权限变化和完整复核"],
+            "real": ["分批读取上限、超时复查、换目标、改名、权限变化和完整复核"],
             "simulated": ["私聊权限上下文、模型参数和 QiWe 只读响应"]
           }
         },
