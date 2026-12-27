@@ -52,6 +52,11 @@ python3 -I -S -B skills/qintopia-weather/scripts/health.py
 
 退出 0 只表示所选检查通过，部分可用或失败退出非零。另用业务入口验证实际授权和降级结果。
 
+核对 `primary_status` 与各分项的
+`reason`。和风[实时空气质量](https://dev.qweather.com/docs/api/air-quality/air-current/)的公开示例没有发布时间。若取得区域指数但无法确认发布时间，报告
+`publication_time_unknown` 与
+`partial`。不得将本机取数时间冒充发布时间，也不能把这种情况误报为缺少签名依赖。
+
 ## Responsibility
 
 - Adapt QWeather current, hourly, minutely, alert, and air-quality data.
