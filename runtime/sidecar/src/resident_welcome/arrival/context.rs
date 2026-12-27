@@ -15,12 +15,30 @@ use uuid::Uuid;
 // The same event must be attributable to this stay in both the bounded scan
 // and the locked send decision. A baseline, a replay from an earlier activation
 // or a later GET on its own is never a delivery trigger.
+// Older inbox work has no epoch. A confirmed, same-epoch text receipt
+// can prove eligibility to complete only that case's preview. Never tag
+// the entire order: another occupant may have no such receipt.
 pub(super) const EVENTS: &str = "JOIN LATERAL (
     SELECT bool_or(i.envelope->>'event_type' IN ('pms.order.created','pms.stay.arrangement_changed')) AS preview,
            bool_or(i.envelope->>'event_type'='pms.stay.checked_in'
                AND i.event_id IS NOT DISTINCT FROM v.projection->'arrival_check_in'->>'event') AS formal
     FROM qintopia_agent_os.welcome_inbox i
-    JOIN qintopia_agent_os.work_items w ON w.id=i.work_item_id AND w.metadata->>'arrival_epoch'=s.execution_epoch::text
+    JOIN qintopia_agent_os.work_items w ON w.id=i.work_item_id
+      AND (w.metadata->>'arrival_epoch'=s.execution_epoch::text OR (
+        NOT (w.metadata ? 'arrival_epoch') AND w.work_item_type='welcome_event'
+        AND w.capability_key='resident_welcome.coordinate'
+        AND i.envelope->>'event_type' IN ('pms.order.created','pms.stay.arrangement_changed')
+        AND i.received_at>=s.admission_after AND i.received_at>=r.activated_at
+        AND EXISTS (
+          SELECT 1 FROM qintopia_agent_os.resident_arrival_runs run
+          JOIN qintopia_agent_os.resident_arrival_parts p USING(case_id)
+          WHERE run.case_id=c.id AND run.route_id=r.id AND p.profile=r.profile
+            AND run.destination_basis->>'epoch'=s.execution_epoch::text
+            AND run.destination_basis->>'target'=t.id::text
+            AND run.destination_basis->>'route_version'=r.version::text
+            AND run.destination_basis->>'target_version'=t.version::text
+            AND p.part='text' AND p.status='sent' AND p.receipt_hash IS NOT NULL
+            AND i.received_at<=p.updated_at)))
     WHERE i.source_instance=c.source_instance AND i.property_id=c.property_id AND i.status='completed'
         AND i.envelope->>'origin'='live' AND i.envelope->>'aggregate_type'='order' AND i.envelope->>'aggregate_id'=c.order_id
         AND i.envelope->'refs'->>'order_id'=c.order_id AND i.envelope->'refs'->>'stay_id'=c.stay_id

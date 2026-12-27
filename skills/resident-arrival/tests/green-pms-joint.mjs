@@ -166,21 +166,23 @@ try {
   );
   const [booking, checkIn] = rows.map((r) => r.event_id);
   assert.notEqual(booking, checkIn);
+  const firstDelivery = (records, id) => records.find((r) => r.eventId === id);
   function verifyDeliveries(records) {
-    const accepted = new Set(
-      records.filter((r) => r.status === 202).map((r) => r.eventId)
-    );
     for (const { event_id, kind } of rows) {
-      assert.ok(accepted.has(event_id), `missing 202 for ${kind}`);
+      assert.equal(
+        firstDelivery(records, event_id)?.status,
+        202,
+        `missing first 202 for ${kind}`
+      );
     }
   }
   async function awaitDeliveries(records) {
+    // The proxy appends a row at request time and fills status in later.
+    // A retry must not substitute for a pending or unsuccessful first try.
     await until(
       () =>
-        rows.every(({ event_id }) =>
-          records.some((r) => r.eventId === event_id && r.status === 202)
-        ),
-      "timed out waiting for this booking and check-in to be accepted",
+        rows.every(({ event_id }) => firstDelivery(records, event_id)?.status != null),
+      "timed out waiting for the first booking and check-in responses",
       10000
     );
     verifyDeliveries(records);
@@ -189,9 +191,7 @@ try {
   // The command replay above exercises the PMS idempotency key. Independently
   // redeliver the published check-in bytes to the still-running local receiver.
   const body = rows[1].body;
-  const delivered = proxy.state.records.find(
-    (r) => r.eventId === checkIn && r.status === 202
-  );
+  const delivered = firstDelivery(proxy.state.records, checkIn);
   assert.equal(hash(body), delivered.hash);
   const sent = String(Math.floor(Date.now() / 1000));
   const delivery = randomUUID();
@@ -229,23 +229,31 @@ try {
   const delayed = proxy.state.records.map((r) =>
     r.eventId === checkIn ? { ...r, status: null } : r
   );
-  delayed.push({ eventId: "unrelated", status: 202 });
+  delayed.push(
+    { eventId: "unrelated", status: 202 },
+    { eventId: checkIn, status: 202 }
+  );
   assert.throws(
     () => verifyDeliveries(delayed),
-    /missing 202 for pms\.stay\.checked_in/
+    /missing first 202 for pms\.stay\.checked_in/
   );
-  const recorded = delay(25).then(() =>
-    delayed.push({ eventId: checkIn, status: 202 })
-  );
+  const recorded = delay(25).then(() => {
+    firstDelivery(delayed, checkIn).status = 202;
+  });
   await awaitDeliveries(delayed);
   await recorded;
   for (const { event_id, kind } of rows) {
+    const rejectsFirst = (status) => (error) =>
+      error.code === "ERR_ASSERTION" &&
+      error.message.startsWith(`missing first 202 for ${kind}`) &&
+      error.actual === status &&
+      error.expected === 202;
+    const failedFirst = [{ eventId: event_id, status: 500 }, ...proxy.state.records];
+    await assert.rejects(() => awaitDeliveries(failedFirst), rejectsFirst(500));
     const substituted = proxy.state.records.map((r) =>
       r.eventId === event_id ? { ...r, eventId: "unrelated" } : r
     );
-    assert.throws(() => verifyDeliveries(substituted), {
-      message: `missing 202 for ${kind}`,
-    });
+    assert.throws(() => verifyDeliveries(substituted), rejectsFirst(undefined));
   }
   console.log(
     "PMS booking and check-in, signed delivery, signed duplicate acknowledged, independent Erhua readback and four unchanged simulated QiWe receipts passed"

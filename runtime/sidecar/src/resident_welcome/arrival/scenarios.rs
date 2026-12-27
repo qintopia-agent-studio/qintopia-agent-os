@@ -1252,7 +1252,59 @@ async fn prepared_before_cutover() -> Result<()> {
     Ok(())
 }
 
+async fn legacy_preview_receipt(switched: bool) -> Result<()> {
+    let f = configured(true).await?;
+    let pool = &f.welcome.pool;
+    let text = start(&f, 0, "text").await?;
+    finish(&f, 0, "text", &text, "sent").await?;
+    // Legacy ingestion lacked arrival_epoch. Only one of the two stays
+    // actually has a confirmed preview in this execution epoch.
+    sqlx::query(
+        "UPDATE qintopia_agent_os.work_items w SET metadata=w.metadata-'arrival_epoch',
+        requester_agent='anan',target_agent='anan' FROM qintopia_agent_os.welcome_inbox i
+        WHERE i.source_instance=$1 AND i.work_item_id=w.id",
+    )
+    .bind(f.seed["source"].as_str())
+    .execute(pool)
+    .await?;
+    let pending = || {
+        fixture_request(
+            pool,
+            &f.tenant,
+            "synthetic",
+            json!({"profile":"erhua","operation":"pending"}),
+        )
+    };
+    card(&f, 0, false).await?;
+    assert!(context(&f, 1).await.is_err());
+    if switched {
+        bump_epoch(&f).await?;
+        assert_eq!(pending().await?["cases"], json!([]));
+        assert!(context(&f, 0).await.is_err());
+        assert!(start(&f, 0, "image").await.is_err());
+        return Ok(());
+    }
+    assert_eq!(pending().await?["cases"], json!([case(&f, 0)]));
+    let current = context(&f, 0).await?;
+    assert_eq!(current["phase"], "preview");
+    assert_eq!(current["parts"]["text"], "sent");
+    let image = start(&f, 0, "image").await?;
+    finish(&f, 0, "image", &image, "sent").await?;
+    assert_eq!(pending().await?["cases"], json!([]));
+    let saved: Uuid = sqlx::query_scalar(
+        "SELECT attempt_id FROM qintopia_agent_os.resident_arrival_parts
+        WHERE case_id=$1 AND part='text' AND status='sent'",
+    )
+    .bind(case(&f, 0))
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(json!(saved), text["attempt"]);
+    Ok(())
+}
+
 pub(super) async fn old_entry_and_epoch() -> Result<()> {
+    legacy_preview_receipt(false).await?;
+    legacy_preview_receipt(true).await?;
     prepared_before_cutover().await?;
     confirmation_after_preview().await?;
     let f = configured(true).await?;
