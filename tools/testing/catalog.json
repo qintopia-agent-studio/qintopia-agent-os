@@ -497,6 +497,90 @@
           }
         },
         {
+          "id": "group-onboarding/fresh-namesakes",
+          "name": "复核筛选条件外的同名群",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/group_onboarding/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "group_onboarding::tests::recheck_refreshes_namesakes_outside_the_current_filter",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": ["同名差异复查、变化与缺失时作废"],
+            "simulated": ["私聊权限上下文、模型参数和 QiWe 只读响应"]
+          }
+        },
+        {
+          "id": "group-onboarding/namesake-budget",
+          "name": "同名群复核达到上限不部分放行",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/group_onboarding/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "group_onboarding::tests::verification_budget_must_cover_every_known_namesake",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": ["多批详情复核与超限停止"],
+            "simulated": ["私聊权限上下文、模型参数和 QiWe 只读响应"]
+          }
+        },
+        {
+          "id": "group-onboarding/canonical-names",
+          "name": "群名规范等价时标记同名且保留原文",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/group_onboarding/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "group_onboarding::tests::canonical_names_match_without_rewriting_display_text",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": ["等价名称的检索、排除、显示与复核"],
+            "simulated": ["私聊权限上下文、模型参数和 QiWe 只读响应"]
+          }
+        },
+        {
+          "id": "group-onboarding/later-lead",
+          "name": "详情暂缺后仅在新线索出现时补查一次",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/group_onboarding/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "group_onboarding::tests::missing_details_get_one_more_read_only_on_a_later_lead",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": ["有界补查、同页去重和待核实数量"],
+            "simulated": ["私聊权限上下文、模型参数和 QiWe 只读响应"]
+          }
+        },
+        {
           "id": "group-onboarding/stable-page",
           "name": "补查改正人数后翻页不漏原末项",
           "aliases": [],

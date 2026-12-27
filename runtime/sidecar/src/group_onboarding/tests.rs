@@ -281,7 +281,13 @@ fn compound_filters_followup_and_ambiguous_names_never_select_by_name() {
         .unwrap();
     assert_eq!(more.groups.len(), 1);
     assert_eq!(more.groups[0].choice, page.groups[1].choice);
-    io.details(&["two"], vec![rows[1].clone()]);
+    io.details(
+        &["one", "two", "unknown", "internal", "early", "already"],
+        [0, 1, 2, 3, 5, 6]
+            .iter()
+            .map(|&i| rows[i].clone())
+            .collect(),
+    );
     let target = dir.verify(&ctx, select(&more, 0), &mut io).unwrap();
     assert_eq!(target.room_id, "two");
     assert_eq!(target.group.bound, Some(false));
@@ -557,6 +563,7 @@ fn malformed_parameters_and_unpresented_choices_never_trigger_reads() {
         json!({"room_id":ROOM}),
         json!({"owner":true}),
         json!({"kind":"friend"}),
+        json!({"name_encoding":"Base64Utf8"}),
         json!({"name":"ignored"}),
         json!({"offset":-1}),
         json!({"snapshot":"1"}),
@@ -637,6 +644,7 @@ fn cursor_cycles_and_partial_failures_do_not_claim_absence() {
     assert_eq!(page.coverage.unverified, 1);
     assert_eq!(page.groups.len(), 1);
     io.created(8, &["created"], Some(0));
+    io.details(&["created"], vec![]);
     let end = dir
         .search(
             &ctx,
@@ -869,6 +877,216 @@ fn missing_evidence_does_not_distinguish_namesakes() {
             ));
         }
     }
+    io.complete();
+}
+
+#[test]
+fn recheck_refreshes_namesakes_outside_the_current_filter() {
+    let src = source();
+    let bound = HashSet::new();
+    let known = known(&src, &bound);
+    let ctx = context(&known);
+    let selected = room("a", "小花园");
+    let mut other = room("b", "小花园");
+    other["memberList"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"userId":"third"}));
+    for competitor in [Some(room("b", "小花园")), None, Some(other.clone())] {
+        let mut dir = Directory::default();
+        let mut io = Script::default();
+        io.login();
+        io.created(0, &["a", "b", "unrelated"], None);
+        io.sessions(0, vec![], None);
+        io.details(
+            &["a", "b", "unrelated"],
+            vec![selected.clone(), other.clone(), room("unrelated", "远山")],
+        );
+        let page = dir
+            .search(
+                &ctx,
+                Search {
+                    name_contains: Some("花园".into()),
+                    max_members: Some(2),
+                    ..Search::default()
+                },
+                &mut io,
+            )
+            .unwrap();
+        assert_eq!(page.groups.len(), 1);
+        assert!(page.groups[0].same_name);
+        let unchanged = competitor.as_ref() == Some(&other);
+        io.details(
+            &["a", "b"],
+            competitor.into_iter().chain([selected.clone()]).collect(),
+        );
+        let result = dir.verify(&ctx, select(&page, 0), &mut io);
+        if unchanged {
+            assert_eq!(result.unwrap().room_id, "a");
+        } else {
+            assert!(matches!(result, Err(Error::VerificationFailed)));
+            assert!(matches!(
+                dir.verify(&ctx, select(&page, 0), &mut io),
+                Err(Error::Stale)
+            ));
+        }
+        io.complete();
+    }
+}
+
+#[test]
+fn verification_budget_must_cover_every_known_namesake() {
+    let src = source();
+    let bound = HashSet::new();
+    let known = known(&src, &bound);
+    let ctx = context(&known);
+    let mut dir = Directory::default();
+    let mut io = Script::default();
+    io.login();
+    let owned: Vec<_> = (1..=41).map(|i| i.to_string()).collect();
+    let ids: Vec<_> = owned.iter().map(String::as_str).collect();
+    let groups: Vec<_> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let mut row = room(id, "茶座");
+            row["roomCreateTime"] = json!(1735689600 + 86400 * i);
+            row
+        })
+        .collect();
+    io.created(0, &ids[..40], Some(40));
+    io.sessions(0, vec![], None);
+    for _ in 0..2 {
+        for (keys, rows) in ids[..40].chunks(10).zip(groups[..40].chunks(10)) {
+            io.details(keys, rows.to_vec());
+        }
+    }
+    let first = dir.search(&ctx, Search::default(), &mut io).unwrap();
+    assert_eq!(
+        dir.verify(&ctx, select(&first, 9), &mut io)
+            .unwrap()
+            .room_id,
+        "10"
+    );
+    io.complete();
+    io.created(40, &ids[40..], None);
+    io.details(&ids[40..], groups[40..].to_vec());
+    let page = dir
+        .search(
+            &ctx,
+            Search {
+                snapshot: Some(first.snapshot),
+                advance: true,
+                ..Search::default()
+            },
+            &mut io,
+        )
+        .unwrap();
+    assert!(matches!(
+        dir.verify(&ctx, select(&page, 9), &mut io),
+        Err(Error::Indistinguishable)
+    ));
+    io.complete();
+}
+
+#[test]
+fn canonical_names_match_without_rewriting_display_text() {
+    let src = source();
+    let bound = HashSet::new();
+    let known = known(&src, &bound);
+    let ctx = context(&known);
+    let mut dir = Directory::default();
+    let mut io = Script::default();
+    io.login();
+    io.created(0, &["a", "b"], None);
+    io.sessions(0, vec![], None);
+    io.details(
+        &["a", "b"],
+        vec![room("a", "Café"), room("b", "Cafe\u{301}")],
+    );
+    let page = dir.search(&ctx, Search::default(), &mut io).unwrap();
+    assert_eq!(page.groups.len(), 2);
+    assert_eq!(page.groups[0].group.name, "Café");
+    assert_eq!(page.groups[1].group.name, "Cafe\u{301}");
+    assert!(page.groups.iter().all(|g| g.same_name));
+    for i in 0..2 {
+        assert!(matches!(
+            dir.verify(&ctx, select(&page, i), &mut io),
+            Err(Error::Indistinguishable)
+        ));
+    }
+    let matching = dir
+        .search(
+            &ctx,
+            Search {
+                snapshot: Some(page.snapshot),
+                name_contains: Some("FÉ".into()),
+                ..Search::default()
+            },
+            &mut io,
+        )
+        .unwrap();
+    assert_eq!(matching.groups.len(), 2);
+    let excluding = dir
+        .search(
+            &ctx,
+            Search {
+                snapshot: Some(page.snapshot),
+                name_excludes: Some("fe\u{301}".into()),
+                ..Search::default()
+            },
+            &mut io,
+        )
+        .unwrap();
+    assert!(excluding.groups.is_empty());
+    io.complete();
+}
+
+#[test]
+fn missing_details_get_one_more_read_only_on_a_later_lead() {
+    let src = source();
+    let bound = HashSet::new();
+    let known = known(&src, &bound);
+    let ctx = context(&known);
+    let mut dir = Directory::default();
+    let mut io = Script::default();
+    io.login();
+    io.created(0, &["good", "again", "missing"], Some(2));
+    io.sessions(0, vec![session("again")], Some(3));
+    io.details(&["good", "again", "missing"], vec![room("good", "已核实")]);
+    let page = dir.search(&ctx, Search::default(), &mut io).unwrap();
+    assert_eq!(page.groups.len(), 1);
+    assert_eq!(page.coverage.unverified, 2);
+    let advance = || Search {
+        snapshot: Some(page.snapshot),
+        advance: true,
+        ..Search::default()
+    };
+    let cached = dir
+        .search(
+            &ctx,
+            Search {
+                advance: false,
+                ..advance()
+            },
+            &mut io,
+        )
+        .unwrap();
+    assert_eq!(cached.coverage.unverified, 2);
+    io.created(2, &["again", "missing", "again", "good"], Some(4));
+    io.sessions(3, vec![session("again"), session("missing")], None);
+    io.details(&["again", "missing"], vec![room("again", "后来核实")]);
+    let next = dir.search(&ctx, advance(), &mut io).unwrap();
+    assert_eq!(next.groups.len(), 2);
+    assert_eq!(next.groups[0].choice, page.groups[0].choice);
+    assert_eq!(next.groups[1].group.name, "后来核实");
+    assert_eq!(next.coverage.unverified, 1);
+    io.created(4, &["again", "missing", "good"], None);
+    let last = dir.search(&ctx, advance(), &mut io).unwrap();
+    assert!(!last.can_advance);
+    assert_eq!(last.coverage.unverified, 1);
+    assert_eq!(last.groups.len(), 2);
+    assert_eq!(last.groups[1].choice, next.groups[1].choice);
     io.complete();
 }
 

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 use super::{Error, Snapshot};
@@ -45,13 +46,16 @@ pub struct Summary {
 }
 
 impl Summary {
-    pub(super) fn distinguishable_from(&self, other: &Self) -> bool {
+    pub(super) fn same_name(&self, other: &Self) -> bool {
+        self.name.nfc().eq(other.name.nfc())
+    }
+
+    pub(super) fn has_distinct_detail(&self, other: &Self) -> bool {
         fn differs<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
             a.zip(b).is_some_and(|(x, y)| x != y)
         }
 
-        self.name != other.name
-            || differs(self.kind, other.kind)
+        differs(self.kind, other.kind)
             || differs(self.members, other.members)
             || differs(self.created_at, other.created_at)
             || differs(self.bound, other.bound)
@@ -109,15 +113,16 @@ impl Search {
 
     // A definite mismatch takes precedence over a missing field on another axis.
     fn matches(&self, group: &Summary) -> Option<bool> {
-        let name = group.name.to_lowercase();
+        let term = |s: &str| s.trim().nfc().collect::<String>().to_lowercase();
+        let name = term(&group.name);
         if self
             .name_contains
             .as_ref()
-            .is_some_and(|s| !name.contains(&s.trim().to_lowercase()))
+            .is_some_and(|s| !name.contains(&term(s)))
             || self
                 .name_excludes
                 .as_ref()
-                .is_some_and(|s| name.contains(&s.trim().to_lowercase()))
+                .is_some_and(|s| name.contains(&term(s)))
         {
             return Some(false);
         }
@@ -160,7 +165,7 @@ impl Snapshot {
                             choice: room.choice,
                             group: room.group.clone(),
                             same_name: self.verified.iter().any(|other| {
-                                other.choice != room.choice && other.group.name == room.group.name
+                                other.choice != room.choice && other.group.same_name(&room.group)
                             }),
                         });
                     } else {
@@ -176,7 +181,10 @@ impl Snapshot {
             groups,
             next_offset,
             can_advance: self.has_more(),
-            coverage: self.coverage.clone(),
+            coverage: Coverage {
+                unverified: self.coverage.unverified + self.missing.len(),
+                ..self.coverage.clone()
+            },
             filter_unknown,
         }
     }

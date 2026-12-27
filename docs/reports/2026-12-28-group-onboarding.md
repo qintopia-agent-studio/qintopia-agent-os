@@ -10,19 +10,20 @@
 | [Skill](../../skills/group-onboarding/manifest.yaml)、[Workflow](../../workflows/group-onboarding/workflow.yaml) 和 [Registry](../../registry/README.md)        | 新增两份草案及登记                                                            | 说明二花首用的独立共享能力。每日新闻、群运营只应消费已授权结果                   | `pnpm registry:check` 核对登记。对照工作流看澄清、接入和按业务审批三项区别                                               |
 | [QiWe 读取](../../runtime/sidecar/src/group_onboarding/qiwe.rs)                                                                                                 | 新增协议适配，复用 [严格 JSON 解析](../../runtime/sidecar/src/strict_json.rs) | 核心按需读取登录状态、自建群、群会话及详情。传输仅由模拟测试注入                 | 模拟账号有一个自建群、一个只作为成员参加的群和其他来源线索。两种分页游标独立，好友和系统会话不进详情，返回不含成员或群号 |
 | [目录](../../runtime/sidecar/src/group_onboarding/mod.rs) 和 [条件筛选](../../runtime/sidecar/src/group_onboarding/query.rs)                                    | 新增，可随 [Sidecar](../../runtime/sidecar/src/main.rs) 编译                  | 每次重验服务端范围。先看候选，复核后只交回内部目标。没有数据库、调度或发送依赖   | 按成员数、时间、群类型、接入状态和排除词组合查找。同名信息不足不能选，退出、替换、旧版本、跨人引用被拒绝                 |
+| [Sidecar 依赖](../../runtime/sidecar/Cargo.toml) 和 [版本锁](../../runtime/sidecar/Cargo.lock)                                                                  | 复用已锁定的 `unicode-normalization` 0.1.25                                   | 群名检索和同名复核使用 NFC，保留展示文字                                         | 离线核对锁文件，仅新增直接引用。包、版本、校验和均未变化                                                                 |
 | [人员服务](../../runtime/sidecar/src/person_collaboration/store/agent_management/access.rs)、[二花插件](../../skills/qintopia-tools/variants/erhua/plugin.yaml) | 沿用既有入口边界，未接线                                                      | 其他管理员继续只查自己获授权的群。本次没有新增授权、命令或工具挂载               | 现有 `management_query(view=groups)` 保持原范围。新增工具的同 Profile 集成待验                                           |
-| [专项测试](../../runtime/sidecar/src/group_onboarding/tests.rs) 和 [业务目录](../../tools/testing/catalog.json)                                                 | 新增 13 个场景，沿用 Cargo 精确选择器                                         | 开发者运行实际发现逻辑，模拟私聊身份、模型参数和 QiWe 数据。未声明的请求立即失败 | 下列命令可重现。只验证结构化参数处理，不代表真实模型已理解对话                                                           |
+| [专项测试](../../runtime/sidecar/src/group_onboarding/tests.rs) 和 [业务目录](../../tools/testing/catalog.json)                                                 | 新增 17 个场景，沿用 Cargo 精确选择器                                         | 开发者运行实际发现逻辑，模拟私聊身份、模型参数和 QiWe 数据。未声明的请求立即失败 | 下列命令可重现。只验证结构化参数处理，不代表真实模型已理解对话                                                           |
 | [部署归属](../../deploy/restart-target-rules.yaml)                                                                                                              | 仅登记两条清单路径                                                            | 仅清单改动无需重启。可执行文件仍受原规则约束                                     | 见下方正反例。没有重启服务或变更发布门禁                                                                                 |
 
 ## 隔离验证
 
 - `pnpm test:sidecar group_onboarding`
-  通过 13 项。初次同名群测试漏列一个仍需核验的既有绑定，模拟传输拒绝未声明读取。补全该请求并断言回读状态，保留原拒绝机制。
-- `pnpm test:list` 命中 13 项，`pnpm test:harness`
+  通过 17 项。初次同名群测试漏列一个仍需核验的既有绑定，模拟传输拒绝未声明读取。补全该请求并断言回读状态，保留原拒绝机制。
+- `pnpm test:list` 命中 17 项，`pnpm test:harness`
   通过 15 项。首轮业务运行使用系统 Java 入口，9 项执行成功但报告生成失败。按测试指南选择已有 Java
   17、Python 3.12，重新检查本机 Docker 可用性，`pnpm test:doctor` 通过。
-- `pnpm test:business -- --feature group-onboarding` 通过 13 项，零跳过。用
-  `pnpm test:report -- --run 20261227205848-0aaeca6338` 查看本地报告，原始输出不入库。
+- `pnpm test:business -- --feature group-onboarding` 通过 17 项，零跳过。用
+  `pnpm test:report -- --run 20261227211735-f967849f10` 查看本地报告，原始输出不入库。
 - 专项反例中第一次详情显示 2 人，下一页自建群目录却给出 112 人。筛选十人以内时归入未能确定，原选项失效。仍可按名称找到该群，人数显示为未知。
 - [私聊指引](../../skills/group-onboarding/SKILL.md)允许按上下文选择查询、补查、澄清或停止。已检查包边界和格式，未挂载或调用真实模型。
 
@@ -43,14 +44,33 @@
 进一步在既有分页场景中模拟群分页明确报告字符串 `"112"`
 或负数，详情只列两人。修正前误入十人以内的结果，修正后两项均标记为无法判定，并标明来源不完整。
 
+### 第二次评审与修正
+
+在 `27bf0918`
+的代码上，原有 13 项通过。新增 3 个反例均复现了问题，修正后通过。另补一项复核数量上限的正反例。
+
+| 模拟情况                                           | 可验证的结果                                                                     |
+| -------------------------------------------------- | -------------------------------------------------------------------------------- |
+| 同名群原为 2 人和 3 人，查询仅显示 2 人群          | 同时核验两个群。若另一群变成 2 人或缺失，旧选择失效。两群均未变时只返回选定群    |
+| 同一个名称用预组重音字符和分开的字母、组合重音书写 | 原样展示，两项都标为同名。查找和排除处理一致，仅凭字符编码差异不能通过复核       |
+| 详情第一次缺失，后续两个来源反复给出同一个候选     | 仅新增一次只读核对。恢复的候选只出现一次，原有已核实选项保留。持续缺失的只计一次 |
+| 40 个同名群可按创建日期区分，再发现第 41 个        | 首次按 4 批全部核实。超过预算后停止选定，不按部分详情放行                        |
+
 ### 全仓回归与本机隔离
 
-**评审修正后**　`pnpm check:pr:auto`
-三层通过。默认 Rust 测试 873 项通过、3 项忽略，全特性 888 项通过、233 项忽略。两种构建都实际运行了全部 13 项群发现测试。26 项数据库专项、人员协作 179 项、欢迎与排房 30 项和控制面写入冒烟均通过。本轮临时数据库已停用并清理。
+`pnpm check:pr:auto`
+三层回归结果如下。Rust 两种构建均实际运行所有群发现用例，Clippy 均拒绝警告。不同构建有重叠，不合计用例数。
 
-**首轮验证**　提交 `ff0e93ff` 的 `pnpm check:pr:auto`
-复跑通过常规、Rust 和 PostgreSQL 三层。核对 5432 端口空闲后新建仅监听回环的 PostgreSQL
-18，断言数据库返回的实际数据目录与本次目录一致。26 项数据库专项、人员协作 179 项、欢迎与排房 30 项和控制面写入冒烟均通过，包含下文首次失败的用例。测试完成已关闭并清理该实例。
+| 版本                  | 群发现 | 默认 Rust 通过 / 忽略 | 全特性通过 / 忽略 | 常规、Rust 与 PostgreSQL |
+| --------------------- | -----: | --------------------: | ----------------: | ------------------------ |
+| 初版 `ff0e93ff`       |      9 |               869 / 3 |         884 / 233 | 通过                     |
+| 第一轮修正 `27bf0918` |     13 |               873 / 3 |         888 / 233 | 通过                     |
+| 第二轮修正            |     17 |               877 / 3 |         892 / 233 | 通过                     |
+
+核对 5432 端口空闲后新建仅监听回环的 PostgreSQL
+18，断言数据库返回的实际数据目录与本次目录一致。26 项数据库专项、人员协作 179 项、欢迎与排房 30 项和控制面写入冒烟均通过。测试完成已关闭并清理本次实例。
+
+本轮首次文档检查提示能力卡一行说明过长。拆分同名判断和复核规则后，沿用原检查通过。
 
 首次 `pnpm check:pr:auto` 在排房用例 `resident_arrival_postgres_profile_journey`
 失败。预期撤权返回 `not_authorized`，实际为
@@ -59,8 +79,7 @@
 原实例已关闭，固定端口被其他任务占用期间未连接该实例。在独立回环端口核对自建库归属，直接运行原排房用例时首次缺少一次性库测试开关，被运行前置校验拒绝。沿用仓库脚本的两项本地测试开关后，原用例和
 `test-fetch-staging-sidecar-artifact.mjs` 均通过。每次复核后只清理自建库。
 
-首轮默认 Rust 测试 869 项通过、3 项忽略，全特性 884 项通过、233 项忽略。两种 Clippy 均按拒绝警告运行。不同构建有重叠用例，数量不相加。首次 QiWe 测试 434 项中 2 项跳过，其中图像用例已用本机 Python
-3.12 和 Pillow
+首次 QiWe 测试 434 项中 2 项跳过，其中图像用例已用本机 Python 3.12 和 Pillow
 13 单独补验通过。Linux 对端凭证和欢迎卡片的两项 Linux 专用系统检查留给对应运行环境。
 
 ## 重启归属复核
@@ -68,7 +87,7 @@
 首次预览因两个清单没有归属而拒绝。负责人明确同意仅将
 `skills/group-onboarding/manifest.yaml` 与 `workflows/group-onboarding/workflow.yaml`
 加入
-`no_restart_paths`。它们仅描述包，无进程加载。未引入通配符、任务、检查器、共享测试框架或依赖变更。
+`no_restart_paths`。它们仅描述包，无进程加载。未引入通配符、CI 任务、检查器、共享测试框架或 CI 依赖变更。
 
 向 `node tools/deploy/resolve-restart-targets.mjs --base-ref base --head-ref head` 的
 `RESTART_TARGET_CHANGED_FILES`

@@ -154,6 +154,11 @@ impl Cursor {
     }
 }
 
+enum MissingDetail {
+    AwaitingAnotherLead,
+    RetryUsed,
+}
+
 struct Snapshot {
     id: Uuid,
     scope: String,
@@ -161,6 +166,7 @@ struct Snapshot {
     created: Cursor,
     sessions: Cursor,
     seen: HashMap<String, ListedSize>,
+    missing: HashMap<String, MissingDetail>,
     pending: VecDeque<String>,
     verified: Vec<Candidate>,
     presented: HashSet<Uuid>,
@@ -176,6 +182,7 @@ impl Snapshot {
             created: Cursor::start(),
             sessions: Cursor::start(),
             seen: HashMap::new(),
+            missing: HashMap::new(),
             pending: VecDeque::new(),
             verified: Vec::new(),
             presented: HashSet::new(),
@@ -188,6 +195,13 @@ impl Snapshot {
             if !valid_id(&id) {
                 self.coverage.unverified += 1;
             } else if let Some(size) = self.seen.get_mut(&id) {
+                // Only a later page can supply a new lead after a missing detail.
+                // Claim the extra read before processing any further duplicate rows.
+                if let Some(state @ MissingDetail::AwaitingAnotherLead) = self.missing.get_mut(&id)
+                {
+                    *state = MissingDetail::RetryUsed;
+                    self.pending.push_back(id.clone());
+                }
                 if size.record(listed) {
                     // A later page can contradict a group already shown to the owner.
                     if let Some(room) = self.verified.iter_mut().find(|r| r.room_id == id) {
@@ -252,23 +266,25 @@ impl Snapshot {
                 .pending
                 .drain(..BATCH_SIZE.min(self.pending.len()))
                 .collect();
-            match reader.details(&ids) {
-                Ok(rooms) => {
-                    for (room_id, group) in ids.into_iter().zip(rooms) {
-                        if let Some(mut group) = group {
-                            self.seen[&room_id].reconcile(&mut group);
-                            self.verified.push(Candidate {
-                                choice: Uuid::new_v4(),
-                                room_id,
-                                group,
-                            });
-                        } else {
-                            self.coverage.unverified += 1;
-                        }
-                    }
-                }
+            let rooms = match reader.details(&ids) {
+                Ok(rooms) => rooms,
                 Err(Failure::Account) => return Err(Error::AccountUnavailable),
-                Err(Failure::Incomplete) => self.coverage.unverified += ids.len(),
+                Err(Failure::Incomplete) => vec![None; ids.len()],
+            };
+            for (room_id, group) in ids.into_iter().zip(rooms) {
+                if let Some(mut group) = group {
+                    self.missing.remove(&room_id);
+                    self.seen[&room_id].reconcile(&mut group);
+                    self.verified.push(Candidate {
+                        choice: Uuid::new_v4(),
+                        room_id,
+                        group,
+                    });
+                } else {
+                    self.missing
+                        .entry(room_id)
+                        .or_insert(MissingDetail::AwaitingAnotherLead);
+                }
             }
         }
         Ok(())
@@ -424,38 +440,61 @@ impl Directory {
         if selected.group.bound.is_none() {
             return Err(Error::BindingUnavailable);
         }
-        if scan
-            .verified
-            .iter()
-            .any(|r| r.choice != selected.choice && !r.group.distinguishable_from(&selected.group))
-        {
-            return Err(Error::Indistinguishable);
+        // A namesake hidden by the current filter can change just as the target can.
+        // Compare every known namesake against the same evidence the person saw.
+        let mut checks = Vec::new();
+        for room in &scan.verified {
+            if !room.group.same_name(&selected.group) {
+                continue;
+            }
+            if checks.len() == BATCH_SIZE * BATCHES_PER_TURN
+                || (room.choice != selected.choice
+                    && !room.group.has_distinct_detail(&selected.group))
+            {
+                return Err(Error::Indistinguishable);
+            }
+            checks.push((
+                room.room_id.clone(),
+                room.group.clone(),
+                scan.seen[&room.room_id],
+            ));
         }
-        let room_id = selected.room_id.clone();
-        let group = selected.group.clone();
-        let listed = scan.seen[&room_id];
+        let target = VerifiedTarget {
+            room_id: selected.room_id.clone(),
+            group: selected.group.clone(),
+        };
         let mut reader = Reader { ctx, transport };
         self.check_account(&mut reader)?;
-        let result = reader.details(std::slice::from_ref(&room_id));
-        if matches!(result, Err(Failure::Account)) {
-            self.invalidate();
-            return Err(Error::AccountUnavailable);
+        for batch in checks.chunks(BATCH_SIZE) {
+            let ids: Vec<_> = batch.iter().map(|(id, ..)| id.clone()).collect();
+            let unchanged = match reader.details(&ids) {
+                Err(Failure::Account) => {
+                    self.invalidate();
+                    return Err(Error::AccountUnavailable);
+                }
+                Err(Failure::Incomplete) => false,
+                Ok(rooms) => rooms
+                    .into_iter()
+                    .zip(batch)
+                    .all(|(fresh, (_, old, listed))| {
+                        fresh.is_some_and(|mut current| {
+                            listed.reconcile(&mut current);
+                            current == *old
+                        })
+                    }),
+            };
+            self.check_account(&mut reader)?;
+            if !unchanged
+                || self
+                    .active
+                    .as_ref()
+                    .is_none_or(|s| s.started.elapsed() >= TTL)
+            {
+                self.active = None;
+                return Err(Error::VerificationFailed);
+            }
         }
-        self.check_account(&mut reader)?;
-        let mut fresh = result.ok().and_then(|mut r| r.pop().flatten());
-        if let Some(current) = &mut fresh {
-            listed.reconcile(current);
-        }
-        if fresh.as_ref() != Some(&group)
-            || self
-                .active
-                .as_ref()
-                .is_none_or(|s| s.started.elapsed() >= TTL)
-        {
-            self.active = None;
-            return Err(Error::VerificationFailed);
-        }
-        Ok(VerifiedTarget { room_id, group })
+        Ok(target)
     }
 }
 
