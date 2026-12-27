@@ -71,19 +71,21 @@ function safeText(text) {
   );
 }
 
+const networkModule =
+  /["'`](?:node:)?(?:https?|http2|net|tls|dgram|dns|undici|axios|node-fetch)(?:\/[^"'`\s]*)?["'`]|\b(?:from|import|use)\s+(?:requests|httpx|urllib|aiohttp|reqwest|http)\b/i;
+
 // Keep the diff and its line ranges together; never validate a finding against an unseen file.
 function change(fork, head, path) {
   // A hunk may contain a value whose assignment is outside the context window.
+  let network = false;
   for (const revision of [fork, head]) {
     const entry = git("--literal-pathspecs", "ls-tree", "-z", revision, "--", path);
     if (!entry) continue;
     const blob = /^100(?:644|755) blob ([0-9a-f]{40})\t/.exec(entry);
-    if (
-      !blob ||
-      +git("cat-file", "-s", blob[1]) > 2_000_000 ||
-      !safeText(git("cat-file", "blob", blob[1]))
-    )
-      return;
+    if (!blob || +git("cat-file", "-s", blob[1]) > 2_000_000) return;
+    const text = git("cat-file", "blob", blob[1]);
+    if (!safeText(text)) return;
+    network ||= networkModule.test(text);
   }
   const diff = git(
     "--literal-pathspecs",
@@ -114,10 +116,10 @@ function change(fork, head, path) {
       .join("\n");
     if (!safeText(text)) return;
   }
-  return { path, diff, ranges };
+  return { path, diff, ranges, network };
 }
 
-function specialtiesFor({ path, diff }) {
+function specialtiesFor({ path, diff, network }) {
   const matches = new Set(
     lanes.flatMap(([, re], index) => (re.test(path) ? [index] : []))
   );
@@ -134,7 +136,8 @@ function specialtiesFor({ path, diff }) {
   )
     matches.add(1);
   if (
-    /https?:\/\/|["'`](?:node:)?(?:https?|http2|net|tls|dgram|dns|undici)(?:\/[^"'`\s]*)?["'`]|\b(?:fetch|request|urlopen|axios|requests|httpx|reqwest|aiohttp|urllib|http|https|client|session)\s*(?:\(|\.|::)/i.test(
+    network ||
+    /https?:\/\/|\b(?:fetch|request|urlopen|axios|requests|httpx|reqwest|aiohttp|urllib|http|https|client|session)\s*(?:\(|\.|::)/i.test(
       edits
     )
   )
@@ -233,21 +236,16 @@ function screenMoves(fork, head, changes, gaps) {
     else if (/^R\d+$/.test(status)) {
       const to = fields[i++];
       if (!to) throw Error("Missing move destination");
-      if (!allowed.has(from) || !allowed.has(to)) {
-        allowed.delete(from);
-        allowed.delete(to);
-      }
+      // Similarity does not prove that the destination received all the content.
+      unknownSource ||= !allowed.has(from) || !allowed.has(to);
     } else throw Error("Invalid move status");
   }
   if (unknownSource) {
-    gaps.push("无法确认被删除材料的去向，全部文件需人工核对");
+    gaps.push("无法确认删除或重命名材料的去向，全部文件需人工核对");
+    for (const path of allowed) gaps.push(`未发送：${path}`);
     return [];
   }
-  return changes.filter((item) => {
-    if (allowed.has(item.path)) return true;
-    gaps.push(`重命名未能安全核对：${item.path}`);
-    return false;
-  });
+  return changes;
 }
 
 export function prepare(base, head, limit) {
@@ -465,8 +463,7 @@ async function reviewLane(request, env, send) {
       }
       completed.set(item.path, receipt.specialties);
     }
-    for (const gap of gaps)
-      result.gaps.push(validText(gap) ? gap : "缺口描述未通过发布检查");
+    if (gaps.length) result.gaps.push(`模型报告 ${gaps.length} 项证据缺口，请人工核对`);
     for (const { path, specialties } of main)
       for (const specialty of specialties)
         if (!completed.get(path)?.includes(specialty))
@@ -513,14 +510,12 @@ export async function review(plan, env, send = fetch) {
   const lanes = await Promise.all(plan.requests.map((r) => reviewLane(r, env, send)));
   const findings = new Map();
   for (const lane of lanes) {
+    // Group on the full evidence in memory, never persist model-authored prose.
     for (const f of lane.findings) {
       const key = JSON.stringify([f.kind, f.contract, f.trigger, f.impact]);
       if (!findings.has(key))
         findings.set(key, {
           kind: f.kind,
-          contract: f.contract,
-          trigger: f.trigger,
-          impact: f.impact,
           evidence: [],
         });
       findings.get(key).evidence.push({
@@ -528,7 +523,6 @@ export async function review(plan, env, send = fetch) {
         path: f.path,
         line: f.line,
         side: f.side,
-        control: f.control,
       });
     }
     delete lane.findings;
@@ -563,10 +557,8 @@ export function render(report, inline, head, run) {
     );
     lines.push(...lane.gaps.map((g) => `  - 缺口：${quote(g)}`));
   }
-  for (const f of findings) {
-    lines.push(
-      `\n**${f.kind}** ${quote(f.contract)}\n\n复现：${quote(f.trigger)}。后果：${quote(f.impact)}`
-    );
+  for (const [index, f] of findings.entries()) {
+    lines.push(`\n**${f.kind} · ${index + 1}** 请按下列位置人工复核触发条件与后果。`);
     for (const e of f.evidence) {
       const same = inline.filter(
         (c) =>
@@ -579,9 +571,7 @@ export function render(report, inline, head, run) {
       const links = same
         .map((c) => `[同位置讨论，待核对](#discussion_r${c.id})`)
         .join(" ");
-      lines.push(
-        `- ${e.name} ${quote(e.path)} ${e.side}:${e.line} 对照：${quote(e.control)} ${links}`
-      );
+      lines.push(`- ${e.name} ${quote(e.path)} ${e.side}:${e.line} ${links}`);
     }
   }
   lines.push(...gaps.map((g) => `- 缺口：${quote(g)}`));

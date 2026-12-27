@@ -889,6 +889,8 @@ try {
       merged,
       indexed,
       network,
+      aliasOnly,
+      splitMove,
       networkWithRemoval;
     try {
       process.chdir(scratch);
@@ -1025,6 +1027,20 @@ try {
       );
       fs.writeFileSync("runtime/test/provider.rs", "updated provider\n");
       moved = prepare(next, snapshot(), 160000);
+      fs.writeFileSync(renamed, "// retained\n" + "padding\n".repeat(15));
+      fs.writeFileSync(
+        "runtime/test/provider.rs",
+        `const VALUE: &str = "${simulated}";\n`
+      );
+      const splitHead = snapshot();
+      assert.match(
+        execFileSync("git", ["diff", "--name-status", "-M", next, splitHead], {
+          encoding: "utf8",
+        }),
+        /^R\d+\t.*settings.ts/m
+      );
+      splitMove = prepare(next, splitHead, 160000);
+      fs.writeFileSync("runtime/test/provider.rs", "updated provider\n");
       fs.writeFileSync(renamed, `export const example = '${simulated}';\n`);
       fs.renameSync("runtime/test/access.rs", "runtime/test/access-new.rs");
       const rewriteHead = snapshot();
@@ -1051,6 +1067,16 @@ try {
         );
       fs.writeFileSync("skills/example/worker.ts", "export const retained = true;\n");
       indexed = prepare(netHead, snapshot(), 160000);
+      const aliasSource =
+        "import {request as send} from 'node:https';\nexport function run(options) {\n" +
+        "  // padding\n".repeat(20);
+      fs.writeFileSync("skills/example/index.ts", aliasSource + "}\n");
+      const imported = snapshot();
+      fs.writeFileSync(
+        "skills/example/index.ts",
+        aliasSource + "  send(options);\n}\n"
+      );
+      aliasOnly = prepare(imported, snapshot(), 160000);
     } finally {
       process.chdir(root);
     }
@@ -1072,11 +1098,13 @@ try {
       });
     const bodies = [];
     for (const change of [
+      splitMove,
       moved,
       rewritten,
       merged,
       indexed,
       network,
+      aliasOnly,
       networkWithRemoval,
     ]) {
       const requests = [];
@@ -1085,11 +1113,12 @@ try {
         requests.push(options.body);
         return response({ checked: [], gaps: [], findings: [] });
       });
-      if (change === network || change === networkWithRemoval) {
+      if (change === network || change === networkWithRemoval || change === aliasOnly) {
         const main = JSON.parse(JSON.parse(requests[0]).messages[1].content).main;
+        if (change === aliasOnly) assert.doesNotMatch(main[0].diff, /node:https/);
         assert.deepEqual(
           main[0].specialties,
-          change === network ? ["外部数据"] : ["配置与授权", "外部数据"]
+          change === networkWithRemoval ? ["配置与授权", "外部数据"] : ["外部数据"]
         );
         continue;
       }
@@ -1100,9 +1129,6 @@ try {
       if (change === indexed) {
         assert.ok(requests.some((body) => body.includes("retained")));
         assert.equal(change.gaps.filter((g) => g.includes("/config")).length, 3);
-      } else if (change === moved) {
-        assert.ok(change.gaps.some((g) => g.includes("new-settings.ts")));
-        assert.ok(requests.some((body) => body.includes("updated provider")));
       } else {
         assert.equal(requests.length, 0);
         assert.ok(change.gaps.some((g) => g.includes("人工核对")));
@@ -1153,6 +1179,31 @@ try {
     assert.equal(calls, 4);
     assert.equal(report.findings.length, 2);
     assert.equal(report.findings[0].evidence.length, 4);
+    const phrase = "模拟私聊原话不得发布";
+    const privacy = await review(plan, settings, async (_, options) => {
+      const { main } = JSON.parse(JSON.parse(options.body).messages[1].content);
+      return response({
+        checked: main.map(({ path, specialties }) => ({ path, specialties })),
+        gaps: [phrase],
+        findings: [
+          {
+            kind: "待核",
+            path: main[0].path,
+            side: main[0].ranges[1][2] ? "new" : "old",
+            line: 1,
+            contract: phrase,
+            trigger: phrase,
+            impact: phrase,
+            control: phrase,
+          },
+        ],
+      });
+    });
+    const sanitized = render(privacy, [], head, "run");
+    assert.ok(sanitized.incomplete);
+    assert.equal(privacy.findings[0].evidence.length, 4);
+    assert.ok(!JSON.stringify([privacy, sanitized]).includes(phrase));
+    assert.match(sanitized.summary, /待核/);
     const suspicious = await review(plan, settings, async () =>
       response({ checked: [], gaps: [assignment], findings: [] })
     );
@@ -1394,7 +1445,8 @@ try {
         ),
         /pagination timeout/
       );
-      assert.match(saved, /误批/);
+      assert.match(saved, /runtime\/test\/confirm\.py.*new:1/);
+      assert.doesNotMatch(saved, /误批/);
     }
     assert.equal(writes.length, 0);
     await postReport();
@@ -1408,7 +1460,8 @@ try {
     await assert.rejects(postReport({ ...report, gaps: ["partial"] }), /Partial/);
     assert.equal(writes[1].route, "issues/comments/42");
     assert.equal(writes[1].method, "PATCH");
-    assert.match(writes[1].body, /误批/);
+    assert.match(writes[1].body, /runtime\/test\/confirm\.py.*new:1/);
+    assert.doesNotMatch(writes[1].body, /误批/);
     const late = { ...pr, head: { ...pr.head, sha: "1".repeat(40) } };
     await assert.rejects(
       publish(
