@@ -4,7 +4,7 @@ mod qiwe;
 mod query;
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -96,6 +96,7 @@ pub enum Error {
     Stale,
     Indistinguishable,
     BindingUnavailable,
+    DiscoveryIncomplete,
     VerificationFailed,
 }
 
@@ -182,7 +183,7 @@ struct Snapshot {
     created: Cursor,
     sessions: Cursor,
     seen: HashMap<String, ListedSize>,
-    missing: HashMap<String, MissingDetail>,
+    missing: BTreeMap<String, MissingDetail>,
     pending: VecDeque<String>,
     verified: Vec<Candidate>,
     presented: HashSet<Uuid>,
@@ -199,7 +200,7 @@ impl Snapshot {
             created: Cursor::start(),
             sessions: Cursor::start(),
             seen: HashMap::new(),
-            missing: HashMap::new(),
+            missing: BTreeMap::new(),
             pending: VecDeque::new(),
             verified: Vec::new(),
             presented: HashSet::new(),
@@ -506,6 +507,11 @@ impl Directory {
         if selected.group.bound.is_none() {
             return Err(Error::BindingUnavailable);
         }
+        // Finish the current channel page via search(advance) before selection.
+        // Never bypass the discovery budget to drain work here.
+        if !scan.pending.is_empty() {
+            return Err(Error::DiscoveryIncomplete);
+        }
         let title = digest(selected.group.name_key.as_bytes());
         if scan
             .missing
@@ -539,24 +545,31 @@ impl Directory {
         };
         // Check for new collisions without copying the whole directory. A
         // new search or a different choice discards the server-only offset.
-        let other_count = scan.verified.len() - checks.len();
+        let other_count = scan.verified.len() - checks.len() + scan.missing.len();
         let names: Vec<_> = scan
             .verified
             .iter()
             .filter(|r| !r.group.same_name(&selected.group))
+            .map(|r| (&r.room_id, Some(&r.group.name_key)))
+            // Even when membership was unknown, the title may have changed.
+            // A fresh nonmatching name excludes a collision, never proves access.
+            .chain(scan.missing.keys().map(|id| (id, None)))
             .skip(checked)
             .take(BATCH_SIZE * BATCHES_PER_TURN)
-            .map(|r| (r.room_id.clone(), r.group.name_key.clone()))
+            .map(|(id, key)| (id.clone(), key.cloned()))
             .collect();
         let mut reader = Reader { ctx, transport };
         self.check_account(&mut reader)?;
         for batch in names.chunks(BATCH_SIZE) {
             let ids: Vec<_> = batch.iter().map(|(id, _)| id.clone()).collect();
             let unchanged = reader.names(&ids).map(|current| {
-                current
-                    .iter()
-                    .zip(batch)
-                    .all(|(name, (_, key))| name.as_ref() == Some(key))
+                current.iter().zip(batch).all(|(name, (_, key))| {
+                    name.as_ref().is_some_and(|value| {
+                        !value.is_empty()
+                            && value != &target.group.name_key
+                            && key.as_ref().is_none_or(|before| before == value)
+                    })
+                })
             });
             self.accept_batch(&mut reader, unchanged, started)?;
         }

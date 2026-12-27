@@ -1278,7 +1278,13 @@ fn an_unverified_namesake_is_private_and_blocks_only_its_match() {
         dir.verify(&ctx, select(&page, 0), &mut io),
         Err(Error::VerificationFailed)
     ));
-    io.details(&["a"], vec![room("a", "书房")]);
+    io.details(
+        &["a", "private-b"],
+        vec![
+            room("a", "书房"),
+            json!({"roomId":"private-b","roomName":"书房"}),
+        ],
+    );
     io.details(&["c"], vec![room("c", "远山")]);
     assert_eq!(
         ready(dir.verify(&ctx, select(&page, 1), &mut io)).room_id,
@@ -1308,6 +1314,37 @@ fn an_unverified_namesake_is_private_and_blocks_only_its_match() {
         Err(Error::Indistinguishable)
     ));
     io.complete();
+}
+
+#[test]
+fn unknown_membership_cannot_hide_a_new_collision_during_selection() {
+    let src = source();
+    let bound = HashSet::new();
+    let known = known(&src, &bound);
+    let ctx = context(&known);
+    for reply in [vec![room("private-b", "书房")], vec![]] {
+        let mut io = Script::default();
+        let mut dir = Directory::default();
+        io.login();
+        io.created(0, &[], None);
+        io.sessions(0, vec![session("a"), session("private-b")], None);
+        io.details(
+            &["a", "private-b"],
+            vec![
+                room("a", "书房"),
+                json!({"roomId":"private-b","roomName":"茶室"}),
+            ],
+        );
+        let page = dir.search(&ctx, Search::default(), &mut io).unwrap();
+        assert_eq!(page.groups.len(), 1);
+        assert!(!serde_json::to_string(&page).unwrap().contains("茶室"));
+        io.details(&["private-b"], reply);
+        assert!(matches!(
+            dir.verify(&ctx, select(&page, 0), &mut io),
+            Err(Error::VerificationFailed)
+        ));
+        io.complete();
+    }
 }
 
 #[test]
@@ -1341,6 +1378,10 @@ fn a_large_selection_never_exposes_a_target_before_names_are_checked() {
             io.details(chunk, chunk.iter().map(|id| room(id, &name(id))).collect());
         }
         let first = dir.search(&ctx, Search::default(), &mut io).unwrap();
+        assert!(matches!(
+            dir.verify(&ctx, select(&first, 0), &mut io),
+            Err(Error::DiscoveryIncomplete)
+        ));
         let page = dir
             .search(
                 &ctx,
@@ -1779,9 +1820,13 @@ fn room_titles_follow_the_trusted_encoding_not_a_content_guess() {
     assert_eq!(page.groups[0].group.name, "abc");
     assert_eq!(page.groups[1].group.name, "读书群");
     assert_eq!(page.coverage.unverified, 3);
+    let others = ["plain", "controls", "invalid-utf8", "malformed"];
     io.details(
-        &["plain"],
-        vec![json!({"roomId":"plain","roomName":"YWJj"})],
+        &others,
+        others
+            .iter()
+            .map(|id| json!({"roomId":id,"roomName":"YWJj"}))
+            .collect(),
     );
     io.details(&["chinese"], vec![room("chinese", "6K+75Lmm576k")]);
     assert_eq!(

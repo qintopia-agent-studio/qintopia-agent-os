@@ -12,18 +12,18 @@
 | [目录](../../runtime/sidecar/src/group_onboarding/mod.rs) 和 [条件筛选](../../runtime/sidecar/src/group_onboarding/query.rs)                                    | 新增，可随 [Sidecar](../../runtime/sidecar/src/main.rs) 编译                  | 每次重验服务端范围。先看候选，复核后只交回内部目标。没有数据库、调度或发送依赖   | 按成员数、时间、群类型、接入状态和排除词组合查找。同名信息不足不能选，退出、替换、旧版本、跨人引用被拒绝                 |
 | [Sidecar 依赖](../../runtime/sidecar/Cargo.toml) 和 [版本锁](../../runtime/sidecar/Cargo.lock)                                                                  | 复用已锁定的 `unicode-normalization` 0.1.25                                   | 群名检索和同名复核使用 NFC，保留展示文字                                         | 离线核对锁文件，仅新增直接引用。包、版本、校验和均未变化                                                                 |
 | [人员服务](../../runtime/sidecar/src/person_collaboration/store/agent_management/access.rs)、[二花插件](../../skills/qintopia-tools/variants/erhua/plugin.yaml) | 沿用既有入口边界，未接线                                                      | 其他管理员继续只查自己获授权的群。本次没有新增授权、命令或工具挂载               | 现有 `management_query(view=groups)` 保持原范围。新增工具的同 Profile 集成待验                                           |
-| [专项测试](../../runtime/sidecar/src/group_onboarding/tests.rs) 和 [业务目录](../../tools/testing/catalog.json)                                                 | 新增 25 个场景，沿用 Cargo 精确选择器                                         | 开发者运行实际发现逻辑，模拟私聊身份、模型参数和 QiWe 数据。未声明的请求立即失败 | 下列命令可重现。只验证结构化参数处理，不代表真实模型已理解对话                                                           |
+| [专项测试](../../runtime/sidecar/src/group_onboarding/tests.rs) 和 [业务目录](../../tools/testing/catalog.json)                                                 | 新增 26 个场景，沿用 Cargo 精确选择器                                         | 开发者运行实际发现逻辑，模拟私聊身份、模型参数和 QiWe 数据。未声明的请求立即失败 | 下列命令可重现。只验证结构化参数处理，不代表真实模型已理解对话                                                           |
 | [部署归属](../../deploy/restart-target-rules.yaml)                                                                                                              | 仅登记两条清单路径                                                            | 仅清单改动无需重启。可执行文件仍受原规则约束                                     | 见下方正反例。没有重启服务或变更发布门禁                                                                                 |
 
 ## 隔离验证
 
 - `pnpm test:sidecar group_onboarding`
-  通过 25 项。初次同名群测试漏列一个仍需核验的既有绑定，模拟传输拒绝未声明读取。补全该请求并断言回读状态，保留原拒绝机制。
-- `pnpm test:list` 命中 25 项，`pnpm test:harness`
+  通过 26 项。初次同名群测试漏列一个仍需核验的既有绑定，模拟传输拒绝未声明读取。补全该请求并断言回读状态，保留原拒绝机制。
+- `pnpm test:list` 命中 26 项，`pnpm test:harness`
   通过 15 项。首轮业务运行使用系统 Java 入口，9 项执行成功但报告生成失败。按测试指南选择已有 Java
   17、Python 3.12，重新检查本机 Docker 可用性，`pnpm test:doctor` 通过。
-- `pnpm test:business -- --feature group-onboarding` 通过 25 项，零跳过。用
-  `pnpm test:report -- --run 20261227223519-490855aaea` 查看本地报告，原始输出不入库。
+- `pnpm test:business -- --feature group-onboarding` 通过 26 项，零跳过。用
+  `pnpm test:report -- --run 20261227224016-bdbf3c3010` 查看本地报告，原始输出不入库。
 - 专项反例中第一次详情显示 2 人，下一页自建群目录却给出 112 人。筛选十人以内时归入未能确定，原选项失效。仍可按名称找到该群，人数显示为未知。
 - [私聊指引](../../skills/group-onboarding/SKILL.md)允许按上下文选择查询、补查、澄清或停止。已检查包边界和格式，未挂载或调用真实模型。
 
@@ -89,10 +89,17 @@
 
 20 秒为本模块的保守上限。真实渠道速度和调用额度待验，较大目录可能无法在期限内完成复核。不能据此降低写入前的核验要求。
 
+### 第六次评审与修正
+
+基于 `2e1731d9`
+模拟先看到“茶室”但缺失成员名单，选中“书房”时“茶室”也已改为“书房”。另一种情况是同一渠道页还有两个已收录的群号在排队。原本 24 项通过，这两项失败。修正后 26 项均通过。
+
+未处理完本页线索时先补查，复核入口不代为扫描。明确选择后，复核还覆盖未核实群的当前名称。若名称读不到或与目标同名，不能交回目标。核对名称不能证明在群，也不能把未核实群加入展示结果。沿用同一批次和时限，可能因其他群的资料仍缺失而暂时无法选定。
+
 ### 全仓回归与本机隔离
 
 `pnpm check:pr:auto`
-已完成的三层回归按提交列出。第五轮另行运行全仓检查，以该提交对应的检查记录和交付回报为准。Rust 两种构建均实际运行所有群发现用例，Clippy 均拒绝警告。不同构建有重叠，不合计用例数。
+已完成的三层回归按提交列出。后两轮的专项结果见上文。全仓检查以最终提交的检查记录和交付回报为准。Rust 两种构建均实际运行所有群发现用例，Clippy 均拒绝警告。不同构建有重叠，不合计用例数。
 
 | 版本                  | 群发现 | 默认 Rust 通过 / 忽略 | 全特性通过 / 忽略 | 常规、Rust 与 PostgreSQL |
 | --------------------- | -----: | --------------------: | ----------------: | ------------------------ |

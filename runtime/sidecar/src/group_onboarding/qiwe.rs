@@ -175,7 +175,7 @@ impl Reader<'_> {
         })
     }
 
-    /// Only compare the title of previously distinct groups. No member
+    /// Only compare titles for other groups, including unverified leads. No member
     /// fields are projected into the verification state.
     pub fn names(&mut self, requested: &[String]) -> Result<Vec<Option<String>>, Failure> {
         self.rooms(requested, |room, ctx, _| {

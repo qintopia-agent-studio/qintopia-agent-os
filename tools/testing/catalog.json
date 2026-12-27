@@ -539,6 +539,27 @@
           }
         },
         {
+          "id": "group-onboarding/unverified-rename",
+          "name": "未核实群改成同名或名称缺失时停止选定",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/group_onboarding/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "group_onboarding::tests::unknown_membership_cannot_hide_a_new_collision_during_selection",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": ["未核实线索的名称变化、详情缺失及停止选定"],
+            "simulated": ["私聊权限上下文、模型参数和 QiWe 只读响应"]
+          }
+        },
+        {
           "id": "group-onboarding/renamed-peer",
           "name": "其他群后来改成同名时停止选定",
           "aliases": [],
@@ -576,7 +597,9 @@
           "timeout_seconds": 900,
           "required": true,
           "boundary": {
-            "real": ["分批读取上限、超时复查、换目标、改名、权限变化和完整复核"],
+            "real": [
+              "待查队列、分批读取上限、超时复查、换目标、改名、权限变化和完整复核"
+            ],
             "simulated": ["私聊权限上下文、模型参数和 QiWe 只读响应"]
           }
         },
