@@ -878,7 +878,18 @@ try {
     const root = process.cwd();
     const simulated = "sampleValueForReviewOnly";
     const assignment = ["API", "KEY"].join("_") + "=" + simulated;
-    let plan, base, head, mixed, screened, moved, rewritten, docsHead;
+    let plan,
+      base,
+      head,
+      mixed,
+      screened,
+      moved,
+      rewritten,
+      docsHead,
+      merged,
+      indexed,
+      network,
+      networkWithRemoval;
     try {
       process.chdir(scratch);
       git("init", "-q", "--initial-branch=main", "deep");
@@ -1016,7 +1027,30 @@ try {
       moved = prepare(next, snapshot(), 160000);
       fs.writeFileSync(renamed, `export const example = '${simulated}';\n`);
       fs.renameSync("runtime/test/access.rs", "runtime/test/access-new.rs");
-      rewritten = prepare(next, snapshot(), 160000);
+      const rewriteHead = snapshot();
+      rewritten = prepare(next, rewriteHead, 160000);
+      fs.writeFileSync(
+        "runtime/test/provider.rs",
+        `const VALUE: &str = "${simulated}";\n`
+      );
+      const mergeHead = snapshot();
+      merged = prepare(next, mergeHead, 160000);
+      fs.writeFileSync("skills/example/index.ts", "export const value = 1;\n");
+      const neutral = snapshot();
+      fs.writeFileSync(
+        "skills/example/index.ts",
+        `import {request as send} from 'node:https'; send(options);\n`
+      );
+      const netHead = snapshot();
+      network = prepare(neutral, netHead, 160000);
+      networkWithRemoval = prepare(mergeHead, netHead, 160000);
+      for (const [i, key] of ['"API_KEY"', "'ACCESS_TOKEN'", "`PASSWORD`"].entries())
+        fs.writeFileSync(
+          `skills/example/config${i}.ts`,
+          `process.env[ ${key} ] = "${simulated}";\n`
+        );
+      fs.writeFileSync("skills/example/worker.ts", "export const retained = true;\n");
+      indexed = prepare(netHead, snapshot(), 160000);
     } finally {
       process.chdir(root);
     }
@@ -1037,20 +1071,42 @@ try {
         ...overrides,
       });
     const bodies = [];
-    for (const change of [moved, rewritten]) {
+    for (const change of [
+      moved,
+      rewritten,
+      merged,
+      indexed,
+      network,
+      networkWithRemoval,
+    ]) {
       const requests = [];
+      assert.ok(change, "missing network review");
       await review(change, settings, async (_, options) => {
         requests.push(options.body);
         return response({ checked: [], gaps: [], findings: [] });
       });
-      assert.ok(requests.some((body) => body.includes("updated provider")));
+      if (change === network || change === networkWithRemoval) {
+        const main = JSON.parse(JSON.parse(requests[0]).messages[1].content).main;
+        assert.deepEqual(
+          main[0].specialties,
+          change === network ? ["外部数据"] : ["配置与授权", "外部数据"]
+        );
+        continue;
+      }
       assert.ok(
         requests.every((body) => !body.includes(simulated)),
         "renamed material was sent"
       );
-      assert.ok(change.gaps.some((g) => g.includes("new-settings.ts")));
-      if (change === rewritten)
-        assert.ok(requests.some((body) => body.includes("access-new.rs")));
+      if (change === indexed) {
+        assert.ok(requests.some((body) => body.includes("retained")));
+        assert.equal(change.gaps.filter((g) => g.includes("/config")).length, 3);
+      } else if (change === moved) {
+        assert.ok(change.gaps.some((g) => g.includes("new-settings.ts")));
+        assert.ok(requests.some((body) => body.includes("updated provider")));
+      } else {
+        assert.equal(requests.length, 0);
+        assert.ok(change.gaps.some((g) => g.includes("人工核对")));
+      }
     }
     const missing = await review(screened, settings, async (_, options) => {
       bodies.push(options.body);

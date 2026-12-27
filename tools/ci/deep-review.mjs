@@ -65,7 +65,7 @@ function safeText(text) {
     !/\0|-----BEGIN [\w ]*PRIVATE KEY-----|(?:gh[pousr]_|github_pat_|sk-)[\w-]{20,}|\bBearer\s+[^\s"'`]{8,}|:\/\/[^\s/:]+:[^\s/]+@/i.test(
       normalized
     ) &&
-    !/(?:passw(?:or)?d|api[ _-]?key|token|secret|authorization|access[ _-]?key)["'`]?\s*[:=](?![:=>])/i.test(
+    !/(?:passw(?:or)?d|api[ _-]?key|token|secret|authorization|access[ _-]?key)["'`]?\s*(?:\]\s*)?(?:[:=]|\?\?=|\|\|=|&&=)(?![:=>])/i.test(
       normalized
     )
   );
@@ -134,7 +134,7 @@ function specialtiesFor({ path, diff }) {
   )
     matches.add(1);
   if (
-    /https?:\/\/|\b(?:fetch|urlopen|axios|requests|httpx|reqwest|aiohttp|urllib|http|https|client|session)\s*(?:\(|\.|::)/i.test(
+    /https?:\/\/|["'`](?:node:)?(?:https?|http2|net|tls|dgram|dns|undici)(?:\/[^"'`\s]*)?["'`]|\b(?:fetch|request|urlopen|axios|requests|httpx|reqwest|aiohttp|urllib|http|https|client|session)\s*(?:\(|\.|::)/i.test(
       edits
     )
   )
@@ -223,14 +223,13 @@ function screenMoves(fork, head, changes, gaps) {
   ).split("\0");
   if (fields.pop() !== "") throw Error("Incomplete move inventory");
   const allowed = new Set(changes.map((item) => item.path));
-  const additions = [];
   let unknownSource = false;
   for (let i = 0; i < fields.length;) {
     const status = fields[i++],
       from = fields[i++];
     if (!from) throw Error("Invalid move inventory");
     if (status === "D") unknownSource ||= !allowed.has(from);
-    else if (status === "A") additions.push(from);
+    else if (status === "A") continue;
     else if (/^R\d+$/.test(status)) {
       const to = fields[i++];
       if (!to) throw Error("Missing move destination");
@@ -240,7 +239,10 @@ function screenMoves(fork, head, changes, gaps) {
       }
     } else throw Error("Invalid move status");
   }
-  if (unknownSource) for (const path of additions) allowed.delete(path);
+  if (unknownSource) {
+    gaps.push("无法确认被删除材料的去向，全部文件需人工核对");
+    return [];
+  }
   return changes.filter((item) => {
     if (allowed.has(item.path)) return true;
     gaps.push(`重命名未能安全核对：${item.path}`);
