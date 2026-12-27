@@ -287,8 +287,8 @@ pub(super) async fn prepare<'s>(
         let draft = resolve(store, &mut tx, &access, &action, turn.message).await?;
         let after: crate::daily_news::plans::Plan =
             serde_json::from_value(draft.change["after"].clone())?;
-        let text;
-        (tx, access, turn, text) = news::sample(
+        let output;
+        (tx, access, turn, output) = news::sample(
             store,
             tx,
             &access,
@@ -305,7 +305,7 @@ pub(super) async fn prepare<'s>(
         // the proposal in the meantime. Only the winner can present its sample.
         prior = prior_proposal(store, &mut tx, &turn).await?;
         if prior.is_none() {
-            sampled = Some((draft.change, text));
+            sampled = Some((draft.change, output));
         }
     }
     let original = prior.as_ref().map(|r| r.get::<Value, _>("change"));
@@ -320,16 +320,13 @@ pub(super) async fn prepare<'s>(
         }
     }
     let mut p = resolve(store, &mut tx, &access, &action, turn.message).await?;
-    let sample = if let Some((expected, text)) = sampled {
-        ensure!(p.change == expected, "management_preview_conflict");
-        Some(json!({"text":text, "preview_only":true, "external_send_executed":false}))
-    } else {
-        None
-    };
+    if let Some((expected, _)) = &sampled {
+        ensure!(&p.change == expected, "management_preview_conflict");
+    }
     let display = news::attach_display(
         &mut p,
         &access,
-        sample.as_ref().and_then(|v| v["text"].as_str()),
+        sampled.as_ref().map(|(_, output)| output.text.as_str()),
         original.as_ref(),
     )?;
     let hash = binding(&turn, turn.message, &p.change)?;
@@ -372,10 +369,16 @@ pub(super) async fn prepare<'s>(
     };
     let mut result = json!({"status":"awaiting_confirmation","receipt":turn.message,"preview":p.preview,"expires_at":expires,
         "reply":reply,"simulated":access.simulated});
-    if let Some(sample) = sample {
-        result["sample"] = sample;
+    // Reauthorization and the proposal insert can both wait on other rows.
+    if let Some((_, output)) = &sampled {
+        output.check_fresh()?;
     }
     tx.commit().await.context("outcome_unknown")?;
+    if let Some((_, output)) = sampled {
+        output.check_fresh()?;
+        result["sample"] =
+            json!({"text":output.text, "preview_only":true, "external_send_executed":false});
+    }
     Ok(result)
 }
 

@@ -226,6 +226,81 @@ impl News {
         .await?)
     }
 
+    async fn reschedule(self: Arc<Self>) -> Result<()> {
+        let s = &self.s;
+        let selected = self.save(create("在地群", "07:30")).await?;
+        let mut second = create("在地群", "07:30");
+        second["patch"]["settings"] = json!({"limit": 8});
+        let other = self.save(second).await?;
+        let read = |key: Value| {
+            s.ask(
+                OWNER,
+                QUERY,
+                json!({"view":"news","group":"在地群","plan":key}),
+            )
+        };
+        let change = |time: &str| {
+            json!({"action":"news","group":"在地群","operation":"update",
+            "plan":selected["key"],"patch":{"time":time}})
+        };
+        let direct = |text: &'static str| async move {
+            // A whole-second platform timestamp must strictly follow acceptance.
+            let db_now = || {
+                sqlx::query_scalar::<_, DateTime<Utc>>("SELECT clock_timestamp()")
+                    .fetch_one(&s.store.pool)
+            };
+            let next = db_now().await?.timestamp() + 1;
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while db_now().await?.timestamp() < next || Utc::now().timestamp() < next {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+            let event = s.message(OWNER, text).await?;
+            s.call(OWNER, &event, PREPARE, json!({"action":"check_reply"}))
+                .await
+        };
+        let mut current = selected.clone();
+        for (time, text) in [
+            ("08:15", "确认修改在地群08:15的每日新闻"),
+            ("07:30", "确认修改在地群07:30的每日新闻"),
+        ] {
+            let preview = self.presented(OWNER, change(time)).await?;
+            assert_eq!(
+                direct(text).await.unwrap_err().to_string(),
+                "explicit_reply_required"
+            );
+            assert!(!preview["reply"].as_str().unwrap().contains("也可直接回复"));
+            let previous = self.last_preview.lock().unwrap()[OWNER].clone();
+            assert_eq!(read(selected["key"].clone()).await?["plan"], current);
+            assert_eq!(read(other["key"].clone()).await?["plan"], other);
+            self.presented(OWNER, change(time)).await?;
+            let wrong = s
+                .message_with_reference(OWNER, "可以", Some(&previous))
+                .await?;
+            assert_eq!(
+                s.call(OWNER, &wrong, PREPARE, json!({"action":"check_reply"}))
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                "news_preview_reference_required"
+            );
+            assert_eq!(read(selected["key"].clone()).await?["plan"], current);
+            assert_eq!(read(other["key"].clone()).await?["plan"], other);
+            current = self.save(change(time)).await?;
+            assert_eq!(current["key"], selected["key"]);
+            assert_eq!(current["schedule"]["time"], time);
+            assert_eq!(read(other["key"].clone()).await?["plan"], other);
+        }
+        self.save(change("08:15")).await?;
+        let preview = self.presented(OWNER, change("09:15")).await?;
+        let saved = direct("确认修改在地群09:15的每日新闻").await?;
+        assert_eq!(saved["plan"], preview["preview"]["after"]);
+        assert_eq!(read(other["key"].clone()).await?["plan"], other);
+        Ok(())
+    }
+
     async fn conversation(self: Arc<Self>) -> Result<()> {
         let s = &self.s;
         let sample=s.ask(OWNER,QUERY,json!({"view":"news_preview","group":"在地群","settings":{"template":{"title":"在地简讯"}}})).await?;
@@ -1189,6 +1264,7 @@ async fn daily_news_private_schedule_and_delivery() -> Result<()> {
 #[tokio::test]
 #[ignore = "explicit disposable PostgreSQL required"]
 async fn daily_news_conversational_changes_and_ambiguity() -> Result<()> {
+    isolated(News::reschedule).await?;
     isolated(News::conversation).await
 }
 

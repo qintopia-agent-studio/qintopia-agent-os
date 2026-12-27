@@ -184,10 +184,11 @@ pub(super) async fn resolve(
     if let Some(previous) = before {
         p.change["before"] = json!(previous.clone().configuration());
     }
-    if plans
-        .iter()
-        .any(|other| other.key != after.key && other.schedule.time == after.schedule.time)
-    {
+    if plans.iter().any(|other| {
+        other.key != after.key
+            && (other.schedule.time == after.schedule.time
+                || before.is_some_and(|old| other.schedule.time == old.schedule.time))
+    }) {
         p.change["requires_quote"] = json!(true);
     }
     p.change["authority"] = json!(authority(access, g));
@@ -345,6 +346,26 @@ pub(super) struct Sample<'a> {
     pub max_chars: usize,
 }
 
+pub(super) struct SampleOutput {
+    pub text: String,
+    valid_until: chrono::DateTime<chrono::Utc>,
+}
+
+#[cfg(all(test, feature = "postgres-integration-tests"))]
+tokio::task_local! {
+    pub(super) static SAMPLE_TIME: std::cell::Cell<chrono::DateTime<chrono::Utc>>;
+}
+
+impl SampleOutput {
+    pub(super) fn check_fresh(&self) -> Result<()> {
+        let now = chrono::Utc::now();
+        #[cfg(all(test, feature = "postgres-integration-tests"))]
+        let now = SAMPLE_TIME.try_with(std::cell::Cell::get).unwrap_or(now);
+        ensure!(now <= self.valid_until, "news_expired_content");
+        Ok(())
+    }
+}
+
 /// Release the tenant lock during provider/model I/O. Reacquire it before
 /// revealing the sample or preparing a change to the selected plan.
 pub(super) async fn sample<'s>(
@@ -354,7 +375,7 @@ pub(super) async fn sample<'s>(
     mut turn: Turn,
     g: &Group,
     request: Sample<'_>,
-) -> Result<(Tx<'s>, Access, Turn, String)> {
+) -> Result<(Tx<'s>, Access, Turn, SampleOutput)> {
     let Sample {
         settings: s,
         zone,
@@ -385,13 +406,15 @@ pub(super) async fn sample<'s>(
         },
     )
     .await?;
-    ensure!(
-        !edition.keys.is_empty()
-            && edition.oldest >= daily_news::cutoff(s, chrono::Utc::now(), day),
-        "news_expired_content"
-    );
     let (tx, current) = sample_access(store, access, &mut turn, g).await?;
-    Ok((tx, current, turn, edition.text))
+    ensure!(!edition.keys.is_empty(), "news_expired_content");
+    // Keep the original edition day even when a lock wait crosses midnight.
+    let output = SampleOutput {
+        text: edition.text,
+        valid_until: edition.oldest + daily_news::lookback(s, day),
+    };
+    output.check_fresh()?;
+    Ok((tx, current, turn, output))
 }
 
 struct SampleGate<'a> {
@@ -539,7 +562,7 @@ pub(super) async fn query(
             if let Some(patch) = &q.settings {
                 s = s.changed(patch)?;
             }
-            let (mut tx, _, _, text) = sample(
+            let (mut tx, _, _, output) = sample(
                 store,
                 tx,
                 access,
@@ -557,8 +580,9 @@ pub(super) async fn query(
                 target(&current).is_ok_and(|now| now == selected),
                 "management_preview_conflict"
             );
+            output.check_fresh()?;
             Ok(
-                json!({"preview_only":true,"draft":draft,"settings":s,"text":text,"external_send_executed":false,"simulated":access.simulated}),
+                json!({"preview_only":true,"draft":draft,"settings":s,"text":output.text,"external_send_executed":false,"simulated":access.simulated}),
             )
         }
         _ => bail!("invalid_arguments"),

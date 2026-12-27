@@ -44,6 +44,86 @@ async fn while_editing(
 }
 
 impl News {
+    async fn sample_lock_wait(self: Arc<Self>) -> Result<()> {
+        use crate::person_collaboration::store::agent_management::news::SAMPLE_TIME;
+        let s = &self.s;
+        for (tool, lock_capability, expire) in [
+            (QUERY, false, false),
+            (QUERY, false, true),
+            (PREPARE, false, true),
+            (PREPARE, true, true),
+        ] {
+            let args = if tool == QUERY {
+                json!({"view":"news_preview","group":"在地群"})
+            } else {
+                let mut action = create("在地群", "07:30");
+                action["with_sample"] = json!(true);
+                action
+            };
+            let event = s.message(OWNER, "预览每日新闻").await?;
+            let mut source = article("edge");
+            let deadline = Utc::now().with_nanosecond(0).unwrap() + Duration::minutes(10);
+            source["result"]["list"][0]["publish_date"] = json!((deadline - Duration::hours(24))
+                .with_timezone(&Shanghai)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string());
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let preview = AFTER_EDIT.scope(
+                barrier.clone(),
+                fixtures(source, pick("edge"), s.call(OWNER, &event, tool, args)),
+            );
+            let block = async {
+                barrier.wait().await;
+                let mut tx = if lock_capability {
+                    let mut tx = s.store.pool.begin().await?;
+                    sqlx::query("SELECT 1 FROM qintopia_agent_os.capabilities WHERE capability_key='erhua.daily_news' FOR UPDATE")
+                        .fetch_one(&mut *tx).await?;
+                    tx
+                } else {
+                    s.store.begin().await?.0
+                };
+                barrier.wait().await;
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+                         AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                    )
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if waiting {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                // Advance only article freshness, never grants, leases or message time.
+                SAMPLE_TIME.with(|at| at.set(deadline + Duration::microseconds(i64::from(expire))));
+                // Dropping the transaction queues rollback without yielding to the preview.
+                drop(tx);
+                Ok::<_, anyhow::Error>(())
+            };
+            let result = SAMPLE_TIME.scope(std::cell::Cell::new(deadline - Duration::seconds(1)),
+                tokio::time::timeout(std::time::Duration::from_secs(12), async {
+                    tokio::pin!(preview);
+                    tokio::select! {
+                        biased;
+                        blocked = block => blocked?,
+                        early = &mut preview => bail!("preview ended before lock release: {early:?}"),
+                    }
+                    Ok::<_, anyhow::Error>(preview.await)
+                })).await??;
+            if expire {
+                assert_eq!(result.unwrap_err().to_string(), "news_expired_content");
+            } else {
+                assert_eq!(result?["preview_only"], true);
+            }
+            let saved: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM qintopia_agent_os.agent_management_proposals p
+                JOIN qintopia_messages.messages m ON m.id=p.operation_id WHERE m.tenant_id=$1 AND m.event_id=$2)")
+                .bind(&s.store.tenant).bind(&event).fetch_one(&s.store.pool).await?;
+            assert!(!saved);
+        }
+        Ok(())
+    }
+
     async fn preview_across_dispatch(&self, plan: &Value) -> Result<Value> {
         let pool = &self.s.store.pool;
         let cursor = || {
@@ -604,6 +684,7 @@ impl News {
 #[tokio::test]
 #[ignore = "explicit disposable PostgreSQL required"]
 async fn daily_news_sample_and_conversational_confirmation() -> Result<()> {
+    isolated(News::sample_lock_wait).await?;
     isolated(News::sample_and_confirm).await
 }
 

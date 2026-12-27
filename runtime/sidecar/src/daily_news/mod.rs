@@ -257,13 +257,17 @@ pub(crate) struct Edition {
     pub oldest: DateTime<Utc>,
 }
 
-pub(crate) fn cutoff(s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> DateTime<Utc> {
+pub(crate) fn lookback(s: &Settings, day: NaiveDate) -> Duration {
     let hrs = if day.weekday().number_from_monday() == 1 && s.monday_hours > 0 {
         s.monday_hours
     } else {
         s.lookback_hours
     };
-    now - Duration::hours(hrs)
+    Duration::hours(hrs)
+}
+
+pub(crate) fn cutoff(s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> DateTime<Utc> {
+    now - lookback(s, day)
 }
 
 #[cfg(all(test, feature = "postgres-integration-tests"))]
