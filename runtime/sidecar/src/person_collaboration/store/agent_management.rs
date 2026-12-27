@@ -115,39 +115,49 @@ fn field(value: &Value, key: &str) -> String {
     }
 }
 
+fn qiwe_data(payload: &Value) -> Result<std::borrow::Cow<'_, Value>> {
+    use std::borrow::Cow;
+
+    use crate::strict_json::{parse_strict_bounded_str, QIWE_STRING_DATA_LIMITS};
+    // QiWe splits batched callbacks before capture. A string-encoded envelope
+    // must also contain one unambiguous object, with no duplicate keys.
+    match &payload["data"] {
+        Value::String(s) => parse_strict_bounded_str(s, QIWE_STRING_DATA_LIMITS)
+            .map(Cow::Owned)
+            .context("trusted_message_evidence_required"),
+        value => Ok(Cow::Borrowed(value)),
+    }
+}
+
+fn qiwe_origin(raw: &Value) -> Result<(String, String)> {
+    let guid = field(raw, "guid");
+    let receiver = field(raw, "userId");
+    ensure!(
+        [&guid, &receiver]
+            .iter()
+            .all(|s| !s.is_empty() && s.as_str() != "0" && !s.contains('\n'))
+            && (raw["receiverId"].is_null() || field(raw, "receiverId") == receiver),
+        "trusted_message_evidence_required"
+    );
+    Ok((guid, receiver))
+}
+
 fn original_message(
     payload: &Value,
     t: &TrustedContext,
     source: &str,
     sent: DateTime<Utc>,
 ) -> Result<(String, news::Reference)> {
-    use crate::strict_json::{parse_strict_bounded_str, QIWE_STRING_DATA_LIMITS};
-    // QiWe splits batched callbacks before capture. A string-encoded envelope
-    // must also contain one unambiguous object, with no duplicate keys.
-    let decoded;
-    let raw = match &payload["data"] {
-        Value::String(s) => {
-            decoded = parse_strict_bounded_str(s, QIWE_STRING_DATA_LIMITS)
-                .context("trusted_message_evidence_required")?;
-            &decoded
-        }
-        value => value,
-    };
-    let guid = field(raw, "guid");
-    let receiver = field(raw, "userId");
+    let data = qiwe_data(payload)?;
+    let raw = data.as_ref();
+    let (guid, receiver) = qiwe_origin(raw)?;
     let provider_id = ["msgUniqueIdentifier", "msgServerId", "requestId"]
         .into_iter()
         .map(|k| field(raw, k))
         .find(|s| !s.is_empty() && s != "0");
     ensure!(
-        !guid.is_empty()
-            && guid != "0"
-            && !receiver.is_empty()
-            && receiver != "0"
-            && t.sender_id != "0"
+        t.sender_id != "0"
             && receiver != t.sender_id
-            && !guid.contains('\n')
-            && !receiver.contains('\n')
             && digest(format!("{guid}\n{receiver}").as_bytes()) == source
             && [&raw["fromRoomId"], &payload["fromGroup"]]
                 .iter()
@@ -158,7 +168,6 @@ fn original_message(
             && matches!(field(raw, "msgType").as_str(), "0" | "2")
             && field(raw, "timestamp").parse::<i64>().ok() == Some(sent.timestamp())
             && field(raw, "senderId") == t.sender_id
-            && (raw["receiverId"].is_null() || field(raw, "receiverId") == receiver)
             && provider_id.as_deref() == Some(&t.message_id)
             && t.message_id != guid,
         "trusted_message_evidence_required"

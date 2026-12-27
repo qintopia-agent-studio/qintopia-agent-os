@@ -127,6 +127,17 @@ fn sentences(summary: &str) -> Vec<String> {
 
 fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> Option<Candidate> {
     let mut a: Article = serde_json::from_value(raw.clone()).ok()?;
+    // Match literal phrases before layout changes whitespace or joins fields.
+    if !s.exclude.is_empty() {
+        let title = a.title.to_lowercase();
+        let summary = a.summary.to_lowercase();
+        if s.exclude.iter().any(|x| {
+            let phrase = x.trim().to_lowercase();
+            title.contains(&phrase) || summary.contains(&phrase)
+        }) {
+            return None;
+        }
+    }
     a.summary = a.summary.split_whitespace().collect::<Vec<_>>().join(" ");
     // Juhe reports wall-clock times, not the recipient's local time.
     let date = NaiveDateTime::parse_from_str(&a.publish_date, "%Y-%m-%d %H:%M:%S").ok()?;
@@ -165,15 +176,6 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
     }
     url.set_fragment(None);
     let source = format!("{} {}", a.author_name.trim(), url.as_str());
-    let text = format!("{} {}", a.title, a.summary).to_lowercase();
-    // Literal exclusions are explicit plan constraints. Topic relevance is
-    // evaluated by the editor over eligible source material in a single call.
-    if s.exclude
-        .iter()
-        .any(|x| text.contains(&x.trim().to_lowercase()))
-    {
-        return None;
-    }
     let title = a.title.trim().to_owned();
     let norm = title_key(&title)?;
     // Ignore tracking parameters for article identity, keep the source link in the edition.

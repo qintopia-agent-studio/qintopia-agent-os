@@ -154,6 +154,31 @@ impl News {
         );
         assert!(self.news_policy().await?.is_null());
 
+        // A string envelope must identify a distinct origin unambiguously.
+        for data in [
+            r#"{"guid":"sim-device","userId":"sim-receiver"}"#,
+            r#"{"guid":"another-device"}"#,
+            r#"{"guid":"sim-device","guid":"other","userId":"sim-receiver"}"#,
+            r#"{"guid":"sim-device","userId":"other","receiverId":"sim-receiver"}"#,
+        ] {
+            self.presented(OWNER, approve.clone()).await?;
+            let noise = s.message(OWNER, "先等一下").await?;
+            let changed = sqlx::query(
+                "UPDATE qintopia_messages.raw_events SET payload=jsonb_set(payload,'{data}',to_jsonb($2::text))
+                 WHERE source='qiwe' AND event_id=$1 AND ingress_auth_verified",
+            )
+            .bind(noise)
+            .bind(data)
+            .execute(&s.store.pool)
+            .await?;
+            assert_eq!(changed.rows_affected(), 1);
+            assert_eq!(
+                self.reply(OWNER, "可以").await.unwrap_err().to_string(),
+                "management_reply_invalid"
+            );
+            assert!(self.news_policy().await?.is_null());
+        }
+
         // A batched arrival cannot prove the reply followed the accepted
         // preview, or that a competing turn did not interrupt consent. Never
         // break an inbound tie using insertion order or a random message ID.

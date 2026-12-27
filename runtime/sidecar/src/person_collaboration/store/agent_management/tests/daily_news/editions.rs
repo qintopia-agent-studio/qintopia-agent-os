@@ -423,6 +423,31 @@ impl News {
             .await?;
             assert_eq!(changed.rows_affected(), 1);
         }
+        // A different receiving account or device has its own direct conversation.
+        for (key, value, encoded) in [
+            ("userId", "another-receiver", false),
+            ("guid", "another-device", true),
+        ] {
+            let event = s.message(OWNER, "等等").await?;
+            let mut payload: Value = sqlx::query_scalar(
+                "SELECT payload FROM qintopia_messages.raw_events WHERE source='qiwe' AND event_id=$1",
+            )
+            .bind(&event)
+            .fetch_one(pool)
+            .await?;
+            payload["data"][key] = json!(value);
+            if encoded {
+                payload["data"] = json!(payload["data"].to_string());
+            }
+            let changed = sqlx::query(
+                "UPDATE qintopia_messages.raw_events SET payload=$2 WHERE source='qiwe' AND event_id=$1 AND ingress_auth_verified",
+            )
+            .bind(event)
+            .bind(payload)
+            .execute(pool)
+            .await?;
+            assert_eq!(changed.rows_affected(), 1);
+        }
         let saved = fixtures(
             Value::Null,
             Value::Null,

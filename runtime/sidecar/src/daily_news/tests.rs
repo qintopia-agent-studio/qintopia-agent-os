@@ -158,6 +158,20 @@ fn candidate_checks_time_origin_ai_and_exclusions() -> Result<()> {
     assert!(valid(&row, &ai));
     row["summary"] = json!("娱乐游戏专用。");
     assert!(!valid(&row, &ai));
+    let phrase = base.changed(&json!({"exclude":["Open Source"]}))?;
+    let spaced = base.changed(&json!({"exclude":["Open  Source"]}))?;
+    row["title"] = json!("模拟项目 Open");
+    row["summary"] = json!("source materials available.");
+    assert!(valid(&row, &phrase), "phrase crossed a field boundary");
+    row["summary"] = json!("An open  source release.");
+    assert!(!valid(&row, &spaced));
+    assert!(valid(&row, &phrase));
+    row["summary"] = json!("An OPEN SOURCE release.");
+    assert!(!valid(&row, &phrase));
+    assert!(valid(&row, &spaced));
+    row["title"] = json!("模拟 Open Source 项目");
+    row["summary"] = json!("正常发布。");
+    assert!(!valid(&row, &phrase));
     Ok(())
 }
 

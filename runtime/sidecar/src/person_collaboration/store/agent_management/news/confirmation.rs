@@ -1,6 +1,7 @@
 //! Bind consent to the accepted news preview without trusting the model's
 //! description of what was said or assuming private replies arrive in order.
 use super::*;
+use futures::TryStreamExt;
 
 fn affirmative(answer: &str, operation: &str) -> bool {
     let operations: &[&str] = match answer {
@@ -54,6 +55,7 @@ pub(in super::super) async fn reply_proof(
     // A previously confirmed message can only read its original receipt.
     let row = sqlx::query(
         "SELECT p.proof_hash,p.change,p.news_delivery_hash,p.news_delivery_alias_hash,
+              m.id AS request_id,r.received_at AS requested,p.confirmed_by_message IS NOT NULL AS replay,
               p.news_preview_accepted_at IS NOT NULL AND p.news_preview_accepted_at < $5 AS delivered,
               p.confirmed_by_message IS NOT NULL OR
                 (p.news_preview_accepted_at < date_trunc('second',$6::timestamptz)
@@ -74,15 +76,8 @@ pub(in super::super) async fn reply_proof(
           AND r.source='qiwe' AND r.subject='qintopia.qiwe.raw.authenticated' AND r.ingress_auth_verified
           AND r.event_id=m.message_id AND m.event_id=m.message_id AND
           (p.confirmed_by_message=$4 OR (p.confirmed_by_message IS NULL
-           AND r.received_at<$5 AND p.created_at<$5 AND p.expires_at>clock_timestamp()
-           AND NOT EXISTS (SELECT 1 FROM qintopia_messages.messages n
-              JOIN qintopia_messages.raw_events nr ON n.raw_event_id=nr.id
-              WHERE n.tenant_id=$1 AND n.platform='qiwe' AND n.chat_type='direct'
-               AND nr.source='qiwe' AND nr.subject='qintopia.qiwe.raw.authenticated' AND nr.ingress_auth_verified
-               AND nr.event_id=n.message_id AND n.event_id=n.message_id
-               AND n.sender_id=$3 AND n.chat_id=$3 AND n.id NOT IN (m.id,$4)
-               AND nr.received_at>=r.received_at AND nr.received_at<=$5)))
-         ORDER BY p.confirmed_by_message IS NOT NULL DESC LIMIT 1 FOR UPDATE OF p",
+           AND r.received_at<$5 AND p.created_at<$5 AND p.expires_at>clock_timestamp()))
+         ORDER BY p.confirmed_by_message IS NOT NULL DESC,r.received_at DESC LIMIT 1 FOR UPDATE OF p",
     )
     .bind(tenant)
     .bind(&turn.actor_hash)
@@ -93,6 +88,35 @@ pub(in super::super) async fn reply_proof(
     .fetch_optional(&mut **tx)
     .await?
     .context("management_reply_invalid")?;
+    if !row.get::<bool, _>("replay") {
+        let mut messages = sqlx::query_scalar::<_, Value>(
+            "SELECT nr.payload FROM qintopia_messages.messages n
+             JOIN qintopia_messages.raw_events nr ON n.raw_event_id=nr.id
+             WHERE n.tenant_id=$1 AND n.platform='qiwe' AND n.chat_type='direct'
+              AND nr.source='qiwe' AND nr.subject='qintopia.qiwe.raw.authenticated' AND nr.ingress_auth_verified
+              AND nr.event_id=n.message_id AND n.event_id=n.message_id
+              AND n.sender_id=$2 AND n.chat_id=$2 AND n.id NOT IN ($3,$4)
+              AND nr.received_at BETWEEN $5 AND $6",
+        )
+        .bind(tenant)
+        .bind(&turn.sender)
+        .bind(row.get::<Uuid, _>("request_id"))
+        .bind(turn.message)
+        .bind(row.get::<chrono::DateTime<chrono::Utc>, _>("requested"))
+        .bind(turn.received)
+        .fetch(&mut **tx);
+        // Ignore only a provably different QiWe account/device. Unknown origins
+        // and same-source messages (including non-text messages) block consent.
+        while let Some(payload) = messages.try_next().await? {
+            let origin = qiwe_data(&payload).and_then(|data| qiwe_origin(&data));
+            ensure!(
+                origin.is_ok_and(|(guid, receiver)| {
+                    digest(format!("{guid}\n{receiver}").as_bytes()) != turn.gateway.source
+                }),
+                "management_reply_invalid"
+            );
+        }
+    }
     let change: Value = row.get("change");
     let operation = change["intent"]["operation"]
         .as_str()
