@@ -846,6 +846,225 @@ try {
   const env = agent.jobs["pr-agent"].steps.find((s) => s.name === "Run PR-Agent").env;
   assert.equal(env["config.max_model_tokens"], env["config.custom_model_max_tokens"]);
   assert.match(env["config.max_model_tokens"], /PR_AGENT_CUSTOM_MODEL_MAX_TOKENS/);
+  await checkDeepReview(agent.jobs["deep-review"]);
+  async function checkDeepReview(deep) {
+    assert.equal(deep.steps.length, 3);
+    assert.equal(deep["timeout-minutes"], 8);
+    assert.equal(deep.needs, undefined);
+    assert.match(
+      deep.if,
+      /github.event_name == 'pull_request' && vars.PR_DEEP_REVIEW_ENABLED == 'true'/
+    );
+    assert.deepEqual(deep.permissions, {
+      contents: "read",
+      "pull-requests": "read",
+      issues: "write",
+    });
+    const [checkout, runDeep, post] = deep.steps;
+    assert.match(checkout.uses, /^actions\/checkout@[a-f0-9]{40}$/);
+    assert.deepEqual(checkout.with, {
+      ref: "${{ github.event.pull_request.base.sha }}",
+      "fetch-depth": 0,
+      "persist-credentials": false,
+    });
+    assert.equal(runDeep.env.GH_TOKEN, undefined);
+    assert.equal(post.env.API_KEY, undefined);
+    assert.equal(post.env.GH_TOKEN, "${{ github.token }}");
+    const { eligible, prepare, review, publish, render } =
+      await import("./deep-review.mjs");
+    const root = process.cwd();
+    let plan, base, head;
+    try {
+      process.chdir(scratch);
+      git("init", "-q", "--initial-branch=main", "deep");
+      process.chdir("deep");
+      const snapshot = () => {
+        execFileSync("git", ["add", "-A"]);
+        execFileSync("git", [
+          "-c",
+          "user.name=CI",
+          "-c",
+          "user.email=ci@example.invalid",
+          "-c",
+          "commit.gpgsign=false",
+          "commit",
+          "-qm",
+          "fixture",
+        ]);
+        return execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+      };
+      fs.mkdirSync("runtime/test", { recursive: true });
+      fs.writeFileSync("runtime/test/README.md", "Scope");
+      fs.writeFileSync("runtime/test/old.rs", "before\n");
+      fs.mkdirSync("skills/example", { recursive: true });
+      fs.writeFileSync("skills/example/a.py", "def call(): return check_boundary()\n");
+      fs.writeFileSync("skills/example/b.py", "def read_status(): return True\n");
+      const initial = snapshot();
+      fs.writeFileSync("runtime/test/README.md", "Rules");
+      base = snapshot();
+      assert.equal(prepare(initial, base, 160000), undefined);
+      fs.renameSync("runtime/test/old.rs", "runtime/test/worker.rs");
+      fs.writeFileSync(
+        "runtime/test/confirm.py",
+        "def check_boundary(): return read_status()\n"
+      );
+      for (const file of ["access", "provider"])
+        fs.writeFileSync(`runtime/test/${file}.rs`, "after\n");
+      head = snapshot();
+      plan = prepare(base, head, 160000);
+      assert.equal(plan.requests.length, 4);
+      assert.deepEqual(plan.gaps, []);
+      assert.deepEqual(
+        plan.requests[0].related
+          .filter((x) => x.path.startsWith("skills/"))
+          .map((x) => x.path),
+        ["skills/example/a.py", "skills/example/b.py"]
+      );
+      assert.equal(plan.requests.flatMap((r) => r.main).length, 5);
+      assert.ok(plan.requests.every((r) => r.related.some((f) => f.text === "Rules")));
+      assert.ok(prepare(base, head, 12100).gaps.length >= 5);
+      fs.symlinkSync("worker.rs", "runtime/test/link.rs");
+      fs.writeFileSync("runtime/test/secret.py", "excluded material");
+      const excluded = prepare(base, snapshot(), 160000);
+      assert.equal(excluded.gaps.length, 2);
+      assert.ok(!JSON.stringify(excluded.requests).includes("excluded material"));
+    } finally {
+      process.chdir(root);
+    }
+    const settings = {
+      API_BASE: "https://example.invalid/v1",
+      API_KEY: "mock",
+      PR_DEEP_REVIEW_MODEL: "openai/gpt-6.3-astra",
+      PR_DEEP_REVIEW_ENABLED: "true",
+      GITHUB_REPOSITORY: repo,
+    };
+    let calls = 0;
+    const response = (body, overrides = {}) =>
+      Response.json({
+        model: "gpt-6.3-astra",
+        choices: [
+          { finish_reason: "stop", message: { content: JSON.stringify(body) } },
+        ],
+        ...overrides,
+      });
+    const report = await review(plan, settings, async (url, options) => {
+      calls++;
+      assert.equal(url.href, "https://example.invalid/v1/chat/completions");
+      assert.equal(options.redirect, "error");
+      const { main } = JSON.parse(JSON.parse(options.body).messages[1].content);
+      const f = {
+        kind: "缺陷",
+        path: main[0].path,
+        side: main[0].ranges[1][2] ? "new" : "old",
+        line: 1,
+        contract: "rule",
+        trigger: "input",
+        impact: "wrong",
+        control: "`\n@person",
+      };
+      await Promise.resolve();
+      assert.equal(calls, 4);
+      return response({
+        checked: main.map((x) => x.path),
+        gaps: [],
+        findings: [f, { ...f, impact: "different" }],
+      });
+    });
+    assert.equal(calls, 4);
+    assert.equal(report.findings.length, 2);
+    assert.equal(report.findings[0].evidence.length, 4);
+    const partial = await review(plan, settings, async () => {
+      switch (++calls) {
+        case 5:
+          return new Response(null, { status: 429 });
+        case 6:
+          return response({}, { model: "fallback" });
+        case 7:
+          throw Error("gateway error");
+        default:
+          return response({
+            checked: [],
+            gaps: [],
+            findings: [
+              {
+                ...report.findings[0],
+                path: "outside",
+                side: "new",
+                line: 1,
+                control: "test",
+              },
+            ],
+          });
+      }
+    });
+    assert.ok(partial.lanes.every((l) => l.gaps.length));
+    assert.equal(partial.findings.length, 0);
+    const local = { full_name: repo };
+    const pr = {
+      number: 7,
+      state: "open",
+      author_association: "MEMBER",
+      user: { type: "User" },
+      base: { ref: "master", sha: base, repo: local },
+      head: { ref: "feat/a", sha: head, repo: local },
+    };
+    const event = { action: "opened", pull_request: pr };
+    for (const patch of [
+      { state: "closed" },
+      { author_association: "NONE" },
+      { head: { ...pr.head, repo: { full_name: "another/repo" } } },
+      { head: { ...pr.head, ref: release } },
+      { user: { type: "Bot" } },
+    ])
+      assert.ok(!eligible({ ...event, pull_request: { ...pr, ...patch } }, repo));
+    const writes = [];
+    let current = pr,
+      existing = [];
+    const api = async (route, method, body) => {
+      if (method) return writes.push({ route, method, body });
+      if (route === "pulls/7") return current;
+      if (route.startsWith("pulls/7/comments?"))
+        return [
+          {
+            id: 18,
+            commit_id: head,
+            path: "runtime/test/confirm.py",
+            side: "RIGHT",
+            line: 1,
+          },
+        ];
+      if (route.endsWith("page=1")) return Array(100).fill({});
+      return existing;
+    };
+    const postReport = (data = report, env = settings) =>
+      publish({ ...data, number: 7 }, event, env, api, () => {});
+    await postReport(report, { ...settings, PR_DEEP_REVIEW_ENABLED: "false" });
+    assert.equal(writes.length, 0);
+    await postReport();
+    assert.equal(writes[0].method, "POST");
+    assert.match(writes[0].body, /#discussion_r18/);
+    assert.doesNotMatch(writes[0].body, /@person/);
+    existing = [
+      { id: 42, user: { login: bot }, body: writes[0].body },
+      { id: 43, user: { login: "user" }, body: writes[0].body },
+    ];
+    await assert.rejects(postReport({ ...report, gaps: ["partial"] }), /Partial/);
+    assert.equal(writes[1].route, "issues/comments/42");
+    assert.equal(writes[1].method, "PATCH");
+    assert.match(writes[1].body, /wrong/);
+    for (const field of ["base", "head"]) {
+      current = { ...pr, [field]: { ...pr[field], sha: "0".repeat(40) } };
+      await assert.rejects(postReport(), /Revision changed/);
+    }
+    assert.equal(writes.length, 2);
+    const largeReport = render(
+      { ...report, gaps: ["x".repeat(65000)] },
+      [],
+      head,
+      "run"
+    );
+    assert.ok(largeReport.body.length < 60000 && largeReport.summary.length > 65000);
+  }
 } finally {
   fs.rmSync(scratch, { recursive: true, force: true });
 }

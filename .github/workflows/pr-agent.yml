@@ -150,3 +150,43 @@ jobs:
           github_action_config.auto_improve: "false"
           pr_description.add_original_user_description: "false"
           github_action_config.pr_actions: '["opened", "synchronize"]'
+
+  deep-review:
+    name: Advisory deep review
+    if: >-
+      github.event_name == 'pull_request' && vars.PR_DEEP_REVIEW_ENABLED == 'true' &&
+      github.event.pull_request.base.ref == 'master' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.type == 'User' &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'),
+      github.event.pull_request.author_association) &&
+      !startsWith(github.event.pull_request.head.ref, 'release-please--branches--')
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+    concurrency:
+      group: deep-review-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    steps:
+      - name: Check out trusted review code and fetch branch history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Review changed paths concurrently
+        run: node tools/ci/deep-review.mjs review
+        env:
+          PR_DEEP_REVIEW_ENABLED: ${{ vars.PR_DEEP_REVIEW_ENABLED }}
+          PR_DEEP_REVIEW_MODEL: ${{ vars.PR_DEEP_REVIEW_MODEL }}
+          MAX_CONTEXT: ${{ vars.PR_AGENT_CUSTOM_MODEL_MAX_TOKENS || '160000' }}
+          API_BASE: ${{ secrets.PR_AGENT_OPENAI_API_BASE }}
+          API_KEY: ${{ secrets.PR_AGENT_OPENAI_KEY }}
+      - name: Publish revision-bound advisory summary
+        run: node tools/ci/deep-review.mjs publish
+        env:
+          PR_DEEP_REVIEW_ENABLED: ${{ vars.PR_DEEP_REVIEW_ENABLED }}
+          GH_TOKEN: ${{ github.token }}
