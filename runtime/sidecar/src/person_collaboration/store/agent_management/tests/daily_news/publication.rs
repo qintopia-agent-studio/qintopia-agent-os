@@ -292,7 +292,28 @@ impl News {
             .bind(enabled).execute(pool)
         };
         assert_eq!(set_machine(false).await?.rows_affected(), 1);
-        self.preview_publication("在地群", true).await?;
+        let event = s.message(OWNER, "确认开通在地群的发布许可").await?;
+        let prepare = || s.call(OWNER, &event, PREPARE, approve.clone());
+        let original = prepare().await?;
+        let text = original["reply"].as_str().unwrap();
+        assert!(text.contains("引用") && text.contains("尚未变更"));
+        self.accept_preview(OWNER, &event, text, "first-approval")
+            .await?;
+        let duplicate = prepare().await?;
+        assert_eq!(duplicate["receipt"], original["receipt"]);
+        assert_eq!(duplicate["expires_at"], original["expires_at"]);
+        let note = duplicate["reply"].as_str().unwrap();
+        assert!(!note.contains("引用") && !note.contains("直接回复"));
+        assert_eq!(duplicate["status"], "receipt_only");
+        assert!(duplicate.get("preview").is_none());
+        // Sending the receipt or repeating the original display under another
+        // platform ID cannot displace the accepted private preview.
+        for other in [note, text] {
+            assert!(self
+                .accept_preview(OWNER, &event, other, "later-approval")
+                .await
+                .is_err());
+        }
         let message = self.quoted_message(OWNER, "同意发布。").await?;
         // A subsequent message already persisted by the time the tool runs
         // does not interrupt the original confirmation.
@@ -454,6 +475,15 @@ impl News {
             display(&access).unwrap_err().to_string(),
             "management_verified_applicant_required"
         );
+        // A different internal ID and an invisible suffix are not a
+        // distinction the owner can make in a messaging client.
+        for hidden in ['\u{200b}', '\u{feff}', '\u{2060}', '\u{034f}', '\u{e0100}'] {
+            access.applications[1].name = format!("{name}{hidden}");
+            assert_eq!(
+                display(&access).unwrap_err().to_string(),
+                "management_verified_applicant_required"
+            );
+        }
         Ok(())
     }
 

@@ -70,12 +70,16 @@ pub(in super::super) async fn reply_proof(
          JOIN qintopia_messages.messages m ON m.id=p.operation_id AND m.tenant_id=p.tenant_key
          JOIN qintopia_messages.raw_events r ON r.id=m.raw_event_id
          WHERE p.tenant_key=$1 AND p.actor_hash=$2 AND m.sender_id=$3 AND m.chat_id=$3
-          AND m.platform='qiwe' AND m.chat_type='direct' AND
+          AND m.platform='qiwe' AND m.chat_type='direct'
+          AND r.source='qiwe' AND r.subject='qintopia.qiwe.raw.authenticated' AND r.ingress_auth_verified
+          AND r.event_id=m.message_id AND m.event_id=m.message_id AND
           (p.confirmed_by_message=$4 OR (p.confirmed_by_message IS NULL
            AND r.received_at<$5 AND p.created_at<$5 AND p.expires_at>clock_timestamp()
            AND NOT EXISTS (SELECT 1 FROM qintopia_messages.messages n
               JOIN qintopia_messages.raw_events nr ON n.raw_event_id=nr.id
               WHERE n.tenant_id=$1 AND n.platform='qiwe' AND n.chat_type='direct'
+               AND nr.source='qiwe' AND nr.subject='qintopia.qiwe.raw.authenticated' AND nr.ingress_auth_verified
+               AND nr.event_id=n.message_id AND n.event_id=n.message_id
                AND n.sender_id=$3 AND n.chat_id=$3 AND n.id NOT IN (m.id,$4)
                AND nr.received_at>=r.received_at AND nr.received_at<=$5)))
          ORDER BY p.confirmed_by_message IS NOT NULL DESC LIMIT 1 FOR UPDATE OF p",

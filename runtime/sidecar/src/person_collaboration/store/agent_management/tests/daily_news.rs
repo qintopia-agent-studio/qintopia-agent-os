@@ -516,6 +516,42 @@ impl News {
             s.ask(OWNER, PREPARE, revoke).await.unwrap_err().to_string(),
             "management_group_ambiguous"
         );
+        // Try both the plain and the visually identical name as the target.
+        let hidden = "在地\u{200b}群";
+        sqlx::query("UPDATE qintopia_messages.conversations SET display_name=$2 WHERE id=$1")
+            .bind(self.ai)
+            .bind(hidden)
+            .execute(&s.store.pool)
+            .await?;
+        for name in ["在地群", hidden] {
+            let intent = json!({"action":"news","operation":"revoke_publish","group":name});
+            assert_eq!(
+                s.ask(OWNER, PREPARE, intent).await.unwrap_err().to_string(),
+                "management_group_ambiguous"
+            );
+        }
+        // Restore exactly equal names. The only difference is now in the scope.
+        sqlx::query("UPDATE qintopia_messages.conversations SET display_name='在地群' WHERE id=$1")
+            .bind(self.ai)
+            .execute(&s.store.pool)
+            .await?;
+        let renamed = sqlx::query(
+            "UPDATE qintopia_agent_os.collaboration_scopes s SET label=$2
+             FROM qintopia_agent_os.collaboration_scope_bindings b
+             WHERE b.conversation_id=$1 AND s.id=b.scope_id AND b.revoked_at IS NULL",
+        )
+        .bind(self.ai)
+        .bind("二\u{2060}栋")
+        .execute(&s.store.pool)
+        .await?;
+        assert_eq!(renamed.rows_affected(), 1);
+        for g in choices {
+            let intent = json!({"action":"news","operation":"revoke_publish","group":g["choice"]});
+            assert_eq!(
+                s.ask(OWNER, PREPARE, intent).await.unwrap_err().to_string(),
+                "management_group_ambiguous"
+            );
+        }
         assert_eq!(
             s.ask(OWNER, QUERY, json!({"view":"news","group":target}))
                 .await?["publication_allowed"],
@@ -620,14 +656,16 @@ impl News {
         .await?;
         let delegated = self.reply(PEER, "好的").await?["plan"].clone();
         let work = self.due(&delegated, due).await?;
-        assert!(s
-            .ask(
-                PEER,
-                PREPARE,
-                update(json!({"settings":{"window_minutes":1}}))
-            )
-            .await
-            .is_err());
+        let window = update(json!({"settings":{"window_minutes":240}}));
+        for denied in [
+            window.clone(),
+            update(json!({"settings":{"window_minutes":1}})),
+        ] {
+            assert_eq!(
+                s.ask(PEER, PREPARE, denied).await.unwrap_err().to_string(),
+                "management_scope_denied"
+            );
+        }
         let revoke = json!({"action":"revoke","grant":grant["grant"]["id"]});
         s.ask(OWNER, PREPARE, revoke.clone()).await?;
         assert_eq!(
@@ -653,6 +691,47 @@ impl News {
             json!([1, 2, 3, 4, 5, 6, 7])
         );
         assert_eq!(self.count().await?, 0);
+
+        let delegate = |permissions: Value| {
+            json!({"action":"grant","application":peer,"group":"在地群",
+            "capability":"daily_news","permissions":permissions})
+        };
+        self.presented(OWNER, delegate(json!(["view", "edit_content"])))
+            .await?;
+        self.reply(OWNER, "确认委派").await?;
+        let content = update(json!({"settings":{"limit":11}}));
+        let draft = s.ask(PEER, PREPARE, content).await?;
+        assert_eq!(draft["preview"]["after"]["settings"]["limit"], 11);
+        for denied in [
+            window.clone(),
+            update(json!({"settings":{"window_minutes":1,"limit":11}})),
+        ] {
+            assert_eq!(
+                s.ask(PEER, PREPARE, denied).await.unwrap_err().to_string(),
+                "management_scope_denied"
+            );
+        }
+        let renewed = self
+            .presented(
+                OWNER,
+                delegate(json!(["view", "edit_content", "change_time"])),
+            )
+            .await?;
+        let impact = renewed["reply"].as_str().unwrap();
+        assert!(impact.contains("发送窗口") && impact.contains("依赖原委派的计划将停止播报"));
+        self.reply(OWNER, "确认委派").await?;
+        let change = self.presented(PEER, window).await?;
+        assert_eq!(
+            change["preview"]["before"]["settings"]["window_minutes"],
+            60
+        );
+        let applied = self.reply(PEER, "确认修改").await?;
+        assert_eq!(applied["plan"]["settings"]["window_minutes"], 240);
+        assert_eq!(applied["plan"]["schedule"], delegated["schedule"]);
+        let current = s
+            .ask(OWNER, QUERY, json!({"view":"news","group":"在地群"}))
+            .await?;
+        assert_eq!(current["plans"][0], applied["plan"]);
         Ok(())
     }
 

@@ -354,10 +354,19 @@ pub(super) async fn prepare<'s>(
         .bind(&p.change).bind(&hash).bind(digest(code.as_bytes())).fetch_optional(&mut *tx)
         .await?.context("management_preview_conflict")?
     };
-    let reply = if let Some(text) = display {
-        text
-    } else if news::natural(&p.change) {
-        "已生成过带样稿的预览，本次仅返回原回执。若未收到完整预览，请重新提出修改。".to_owned()
+    // Even before the first delivery is acknowledged, only its producer may
+    // issue the display. A second platform message would be impossible to
+    // quote reliably against the single receipt stored for this decision.
+    if original.is_some() && news::natural(&p.change) {
+        tx.commit().await.context("outcome_unknown")?;
+        return Ok(
+            json!({"status":"receipt_only","receipt":turn.message,"expires_at":expires,
+            "reply":"已生成过这份预览，本次仅返回原提案回执。若未收到完整预览，请重新提出请求。",
+            "simulated":access.simulated}),
+        );
+    }
+    let reply = if news::natural(&p.change) {
+        display.context("management_preview_conflict")?
     } else {
         format!("确认管理 {code}")
     };

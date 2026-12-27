@@ -2,11 +2,25 @@
 //! Names, extracted articles and other presentation text stay out of proposal storage.
 use super::*;
 
+// Compare visible labels only for ambiguity. Raw names, exact bindings and
+// the accepted body still identify and authorize the actual decision.
+fn visible_key(name: &str) -> String {
+    static INVISIBLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[\p{Default_Ignorable_Code_Point}\p{Cf}\x{2800}]")
+            .expect("valid Unicode label classes")
+    });
+    INVISIBLE
+        .replace_all(name, "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn label(value: &Value) -> Result<&str> {
     value
         .as_str()
         .filter(|name| {
-            !name.trim().is_empty()
+            !visible_key(name).is_empty()
                 && !name
                     .chars()
                     .any(|c| daily_news::display_control(c) || matches!(c, '「' | '」'))
@@ -15,15 +29,16 @@ fn label(value: &Value) -> Result<&str> {
 }
 
 fn grant_details(grant: &Value) -> Result<String> {
-    let actions = grant["permissions"]
+    let permissions = grant["permissions"]
         .as_array()
-        .context("invalid_arguments")?
+        .context("invalid_arguments")?;
+    let mut actions = permissions
         .iter()
         .map(|v| {
             Ok(match v.as_str() {
                 Some("view") => "查看计划",
-                Some("create") => "新建计划",
-                Some("change_time") => "调整时间和周期",
+                Some("create") => "新建计划（含时间、发送窗口和内容）",
+                Some("change_time") => "调整时间、周期和单次跳过",
                 Some("edit_content") => "修改内容和模板",
                 Some("pause") => "暂停",
                 Some("resume") => "恢复",
@@ -46,6 +61,11 @@ fn grant_details(grant: &Value) -> Result<String> {
     } else {
         "未单设到期日，受任职和撤权限制".to_owned()
     };
+    if permissions.iter().any(|v| v == "change_time")
+        && permissions.iter().any(|v| v == "edit_content")
+    {
+        actions.push("调整发送窗口");
+    }
     Ok(format!("{}。{term}", actions.join("、")))
 }
 
@@ -61,7 +81,10 @@ fn delegation(p: &Value) -> Result<String> {
     let old = if before.is_null() {
         String::new()
     } else {
-        format!("本次会替换原委派。原权限为{}。\n", grant_details(before)?)
+        format!(
+            "本次会替换原委派。原权限为{}。依赖原委派的计划将停止播报，保留计划和历史。\n",
+            grant_details(before)?
+        )
     };
     Ok(format!(
         "向「{person}」委派每日新闻管理。\n{old}拟授予{}。\n仅限此群，不能转授或审批发布。",
@@ -239,31 +262,38 @@ fn direct_reply(p: &Proposal, access: &Access) -> Result<Option<String>> {
     // A quote can identify a specific message but cannot explain which
     // identically labelled room or person that message would affect.
     let scope = label(&v["scope"])?;
+    let group_key = visible_key(group);
+    let scope_key = visible_key(scope);
     let mut same_name = access
         .groups
         .iter()
-        .filter(|g| g.name.trim() == group.trim());
+        .filter(|g| visible_key(&g.name) == group_key);
     ensure!(
         same_name
             .clone()
-            .filter(|g| g.scope.trim() == scope.trim())
+            .filter(|g| visible_key(&g.scope) == scope_key)
             .count()
             == 1,
         "management_group_ambiguous"
     );
     if matches!(v["action"].as_str(), Some("grant" | "revoke")) {
         let person = label(&v["applicant_name"])?;
+        let person_key = visible_key(person);
         ensure!(
             access
                 .applications
                 .iter()
-                .filter(|m| m.name.trim() == person.trim())
+                .filter(|m| visible_key(&m.name) == person_key)
                 .count()
                 == 1,
             "management_verified_applicant_required"
         );
+        if person_key != person {
+            return Ok(None);
+        }
     }
     if p.change["requires_quote"] == true
+        || group_key != group
         || same_name.nth(1).is_some()
         || !access
             .group(group)

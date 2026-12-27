@@ -325,6 +325,24 @@ impl News {
         assert_eq!(repeat["receipt"], proposed["receipt"]);
         assert_eq!(repeat["expires_at"], proposed["expires_at"]);
         assert!(repeat.get("sample").is_none());
+        // Same sender and conversation, but neither row can prove that
+        // the owner interrupted the decision after accepting this preview.
+        for (verified, subject) in [
+            (false, "qintopia.qiwe.raw.authenticated"),
+            (true, "qintopia.qiwe.raw"),
+        ] {
+            let noise = s.message(OWNER, "等等").await?;
+            let changed = sqlx::query(
+                "UPDATE qintopia_messages.raw_events SET ingress_auth_verified=$2,subject=$3
+                 WHERE event_id=$1 AND source='qiwe'",
+            )
+            .bind(&noise)
+            .bind(verified)
+            .bind(subject)
+            .execute(pool)
+            .await?;
+            assert_eq!(changed.rows_affected(), 1);
+        }
         let saved = fixtures(
             Value::Null,
             Value::Null,
@@ -332,6 +350,8 @@ impl News {
         )
         .await?;
         assert_eq!(saved["plan"], proposed["preview"]["after"]);
+        assert_eq!(repeat["status"], "receipt_only");
+        assert!(repeat.get("preview").is_none());
         assert_eq!(saved["receipt"], proposed["receipt"]);
         assert_eq!(self.count().await?, 0);
 

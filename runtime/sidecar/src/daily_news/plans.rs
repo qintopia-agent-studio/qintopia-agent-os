@@ -52,6 +52,9 @@ impl Patch {
             || self.timezone.is_some()
             || self.skip_date.is_some()
             || self.clear_skip_date.is_some()
+            // The delivery window is a setting but also extends or shortens
+            // the time authorized for an external send. Require both rights.
+            || self.settings.as_ref().is_some_and(|s| s.get("window_minutes").is_some())
     }
     pub fn content(&self) -> bool {
         self.settings.is_some() || self.restore_template.is_some()
