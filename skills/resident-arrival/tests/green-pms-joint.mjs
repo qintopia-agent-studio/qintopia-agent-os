@@ -259,5 +259,13 @@ try {
     "PMS booking and check-in, signed delivery, signed duplicate acknowledged, independent Erhua readback and four unchanged simulated QiWe receipts passed"
   );
 } finally {
-  await Promise.all([stopReceiver(), pms?.close(), proxy?.close()]);
+  const cleanup = await Promise.allSettled(
+    [stopReceiver, () => pms?.close(), () => proxy?.close()].map((close) =>
+      Promise.resolve().then(close)
+    )
+  );
+  const errors = cleanup
+    .filter((step) => step.status === "rejected")
+    .map((step) => step.reason);
+  if (errors.length) throw new AggregateError(errors, "joint test cleanup failed");
 }

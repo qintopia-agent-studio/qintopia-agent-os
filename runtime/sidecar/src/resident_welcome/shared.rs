@@ -321,6 +321,31 @@ async fn known_attachments(
             .fetch_all(&mut **tx).await.map_err(Into::into)
 }
 
+// A receipt-only settlement permanently retires its work key. Derive
+// the successor from that immutable work ID, keeping ordinary reopens
+// idempotent even when the resident restores the exact previous photo.
+async fn current_card_key(tx: &mut Transaction<'_, Postgres>, base: String) -> Result<String> {
+    let mut key = base.clone();
+    while let Some(previous) = sqlx::query_scalar::<_,Uuid>(
+        "SELECT id FROM qintopia_agent_os.work_items
+         WHERE idempotency_key=$1 AND work_item_type='welcome_card'
+           AND capability_key='resident_welcome.coordinate' AND status='completed'
+           AND (metadata->'internal_card' @> jsonb_build_object('receipt_only',true,'status','registered')
+             OR metadata ? 'shared_upload_receipt') FOR SHARE",
+    ).bind(&key).fetch_optional(&mut **tx).await? {
+        key=format!("{base}~{previous}");
+    }
+    Ok(key)
+}
+
+fn matches_card_key(key: &str, base: &str) -> bool {
+    key == base
+        || key
+            .strip_prefix(base)
+            .and_then(|rest| rest.strip_prefix('~'))
+            .is_some_and(|id| Uuid::parse_str(id).is_ok())
+}
+
 async fn register_attachment(
     tx: &mut Transaction<'_, Postgres>,
     work: Uuid,
@@ -414,11 +439,13 @@ async fn shared_receipt(
     ensure!(
         sha(material)
             && sha(hash)
-            && old
-                == format!(
+            && matches_card_key(
+                old,
+                &format!(
                     "shared-welcome-card/{case}/{version}/{revision}/{template}/{material}/{}",
                     req.resource
-                ),
+                )
+            ),
         "artifact_conflict"
     );
     if open {
@@ -588,6 +615,7 @@ async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
         "shared-welcome-card/{case}/{version}/{revision}/{}/{}/{}",
         req.template, req.material, req.resource
     );
+    let key = current_card_key(&mut tx, key).await?;
     if let Some(result) = shared_receipt(&mut tx, scope, req, basis, &key).await? {
         tx.commit().await?;
         return Ok(result);

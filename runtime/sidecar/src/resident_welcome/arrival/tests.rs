@@ -61,6 +61,16 @@ async fn observed_event(
     if let Some(building) = building {
         snapshot.building = building.into();
     }
+    submit_observed(f, kind, origin, &snapshot, event_revision).await
+}
+
+async fn submit_observed(
+    f: &Fixture,
+    kind: &str,
+    origin: &str,
+    snapshot: &Snapshot,
+    event_revision: Option<&str>,
+) -> Result<()> {
     let envelope = json!({"schema_version":"pms.events.v1","event_id":format!("arrival-{}",Uuid::new_v4()),
         "source_instance":snapshot.source,"property_id":snapshot.property,"event_type":kind,"aggregate_type":"order",
         "aggregate_id":snapshot.order,"aggregate_revision":event_revision.unwrap_or(&snapshot.revision),"recorded_at":Utc::now(),"effective_at":null,
@@ -76,7 +86,7 @@ async fn observed_event(
         .claim(&snapshot.source, &snapshot.property, Uuid::new_v4())
         .await?
         .unwrap();
-    f.welcome.consume_snapshot(&claim, &snapshot).await?;
+    f.welcome.consume_snapshot(&claim, snapshot).await?;
     assert_eq!(
         f.welcome.accept(&verified).await?.receipt_id,
         ack.receipt_id

@@ -122,7 +122,43 @@ pub(super) async fn formal_receipts(f: &Fixture) -> Result<()> {
     Ok(())
 }
 
+async fn ahead_of_check_in() -> Result<()> {
+    for next in [
+        "pms.order.context_changed",
+        "pms.stay.arrangement_changed",
+        "pms.stay.check_in_revoked",
+        "pms.stay.checked_in",
+    ] {
+        let f = configured(false).await?;
+        let raw:Value=sqlx::query_scalar("SELECT v.projection FROM qintopia_agent_os.welcome_cases c JOIN qintopia_agent_os.welcome_source_versions v ON v.source_instance=c.source_instance AND v.property_id=c.property_id AND v.aggregate_type='order' AND v.aggregate_id=c.order_id WHERE c.id=$1")
+            .bind(case(&f,0)).fetch_one(&f.welcome.pool).await?;
+        let mut snap: Snapshot = serde_json::from_value(raw)?;
+        snap.revision = "11".into();
+        snap.state = StayState::InHouse;
+        snap.arrival_date = Some(snap.business_date);
+        snap.observed_at = Utc::now();
+        submit_observed(&f, "pms.stay.checked_in", "live", &snap, Some("10")).await?;
+        assert!(context(&f, 0).await.is_err());
+        // The same readback cannot turn a missing revision into evidence.
+        f.welcome.apply_snapshot(None, &snap).await?;
+        assert!(context(&f, 0).await.is_err());
+        let origin = if next == "pms.stay.checked_in" {
+            "historical_correction"
+        } else {
+            "live"
+        };
+        submit_observed(&f, next, origin, &snap, Some("11")).await?;
+        if next == "pms.order.context_changed" {
+            assert_eq!(context(&f, 0).await?["phase"], "formal");
+        } else {
+            assert!(context(&f, 0).await.is_err(), "{next}");
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn current_check_in() -> Result<()> {
+    ahead_of_check_in().await?;
     let f = configured(false).await?;
     for n in 0..2 {
         event(

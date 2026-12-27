@@ -51,6 +51,7 @@ async fn current_archive(
         "{base}/{}/{}",
         source["revision"], source["consent_version"]
     );
+    let current = current_card_key(tx, current).await?;
     // A restart can observe a different photo or template. Recover only the
     // original uploader's in-flight work in this cell, never a new upload.
     // receipt_basis checks the complete old key against the submitted journal.
@@ -122,11 +123,12 @@ async fn current_archive(
                 (1..=now.0).contains(&revision)
                     && (1..=now.1).contains(&consent)
                     && (revision, consent) != now
-                    && (existing == base || existing == format!("{base}/{revision}/{consent}"))
+                    && (existing == base
+                        || matches_card_key(&existing, &format!("{base}/{revision}/{consent}")))
             }
             _ => false,
         };
-        if completed && (older || (legacy && (now != (1, 1) || saved["receipt_only"] == true))) {
+        if completed && (older || saved["receipt_only"] == true || (legacy && now != (1, 1))) {
             continue;
         }
         ensure!(saved["receipt_only"] != true, "source_changed");
@@ -230,9 +232,9 @@ async fn receipt_basis(
         row.get::<i64, _>("revision"),
         row.get::<i64, _>("consent_version"),
     );
-    let key = format!("{base}/{revision}/{consent}");
+    let key: String = row.get("idempotency_key");
     ensure!(
-        row.get::<&str, _>("idempotency_key") == key
+        matches_card_key(&key, &format!("{base}/{revision}/{consent}"))
             && matches!(card["status"].as_str(), Some("uploading" | "registered"))
             && source["field_hash"] == r.field_hash
             && source["material"] == r.material

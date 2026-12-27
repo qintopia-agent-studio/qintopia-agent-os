@@ -1170,6 +1170,16 @@ async fn shared_profile_ledger_reuses_card_and_fences_parts_after_unknown() -> R
     let inactive:bool=sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM qintopia_agent_os.welcome_artifact_bindings WHERE artifact_id=$1")
         .bind(id(&original)).fetch_one(pool).await?;
     assert!(inactive);
+    let mut restored = workflow_request.clone();
+    restored["resource"] = old["resource"].clone();
+    let successor = call(restored.clone()).await?;
+    assert_ne!(successor["work"], old["work"]);
+    assert!(successor["upload_status"].is_null());
+    restored["work"] = successor["work"].clone();
+    restored["digest"] = old["digest"].clone();
+    restored["operation"] = json!("register");
+    assert_eq!(call(restored).await?["upload_status"], "prepared");
+    assert_eq!(call(old.clone()).await?, done);
     old["operation"] = json!("begin_send");
     old["artifact"] = original;
     old["receipt_only"] = json!(false);

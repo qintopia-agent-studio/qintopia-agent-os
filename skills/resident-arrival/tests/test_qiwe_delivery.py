@@ -601,6 +601,14 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.deliver(exact), "simulated-message")
         self.assertEqual(self.calls[0]["params"]["content"], [{"subtype": 0, "text": exact}])
 
+    async def test_text_limit_shrinks_during_commit_authorization(self):
+        def reduce_limit():
+            self.adapter.qiwe.max_reply_chars = 2
+        with self.assertRaises((ValueError, service.ArrivalError)):
+            await self.deliver("欢迎小禾入住", reduce_limit)
+        self.assertEqual(self.adapter.qiwe.max_reply_chars, 2)
+        self.assertEqual(self.calls, [])
+
     async def test_wrong_profile_or_peer_blocks_even_before_upload(self):
         with patch.dict(os.environ, {"HERMES_HOME": str(self.root / "other")}):
             with self.assertRaises(service.BeforeCommit):

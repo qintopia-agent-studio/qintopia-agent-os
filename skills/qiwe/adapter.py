@@ -2637,6 +2637,9 @@ class QiWeAdapter(BasePlatformAdapter):
             else:
                 raise ValueError("arrival_part_required")
             await authorize()
+            if part == "text":
+                # Authorization can outlast an account configuration change.
+                body = self.arrival_text_body(chat, data)
             delivered = await media_transport.post(http, q.api_url, q.token, json=body, single_result=part == "text")
             if (type(delivered.get("isSendSuccess")) is not int or delivered["isSendSuccess"] != 1
                     or delivered.get("toId", chat) != chat or delivered.get("guid", q.guid) != q.guid):

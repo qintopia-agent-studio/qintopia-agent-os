@@ -519,6 +519,24 @@ Worker、回环 HTTPS 代理、Sidecar、二花宿主、QiWe 出口和回执账�
   快速检查、两种 Rust 配置和 Clippy 通过。5432 已占用，本机未重跑全量 PostgreSQL 验收。
 - 欢迎测试漏配独立库开关，4 项被拒。指定新建的回环库并开启欢迎测试后，31 项均通过，测试库已停止。
 
+### 回读提前、恢复照片与出口复核
+
+- 复核 `f91b5ce2` 的七条意见。Green PMS 订单投影 `checked_in_at`
+  当前为空。对照上游事件映射，改房、撤销、重新入住均有独立事件类型。二花不能只根据在住状态推断哪次入住可用。
+- 独立库模拟实时入住版本 10，首次回读已到 11。单独回读仍停止。补齐同代次同住宿的第 11 版实时
+  `pms.order.context_changed`
+  后才进入正式欢迎。改排、撤销、历史重新入住均不恢复旧资格。既有换栋再换回、退回预订、乱序旧事件与新实时入住分别回归。
+- 原照片经已提交但未结案、换照片、仅登记历史回执、恢复原照片后，内部和住宿两条制卡路径均可重新登记。旧凭据只用于核对结案，保留原工作及尝试。新工作使用独立编号，重复打开仍指向同一工作。
+- 模拟等待文字提交授权时收紧账号字数上限。出口重验原文后停止，零次群提交。已交出提交许可却未取得可信回执时仍按结果不明处理。能力卡明确区分单步等待和整次时限，区分初接列名与稳定字段 ID。共同契约补齐预告补图三项限制。
+- 模拟代理关闭立即失败，接收进程忽略
+  `SIGTERM`，另一路清理延迟完成。约两秒后接收进程组确认退出，联测才报告代理清理失败。正常双库联测仍有四条模拟回执，签名重投未增加回执。
+
+- 本轮隔离业务验收 `20261227214118-f21aca5fb8` 和 `20261227214245-b852c8172d`
+  分别通过 53 项和 87 项，共 21 个场景、140 项检查，无跳过。每日新闻临时合并副本通过排房 49 项和 QiWe
+  433 项。断网 Linux 三个版本各通过排房 49 项和对端身份检查。
+- 端口空闲后另建 PostgreSQL 18 实例，核对数据目录后运行
+  `pnpm check:pr:postgres`。人员协作 179 项、欢迎模块 31 项、其余数据库分组及控制面写入验证均通过。实例已停机。
+
 ### 逐条核验
 
 | 原讨论                                                                                                                           | 结论及验收依据                                                                                                                                                    |
@@ -594,6 +612,13 @@ Worker、回环 HTTPS 代理、Sidecar、二花宿主、QiWe 出口和回执账�
 | [共享归档无法续结](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068550428)                   | 共享入口回验原上传及本机已提交附件，历史结案撤销旧卡绑定并保留回执，新卡可另行登记。                                                                              |
 | [长资料联测截断](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068550431)                     | 双栋行程通过实际请求解析器，正式准备、领取和在途复核均验证了超过 8 KiB 的中文资料。                                                                               |
 | [联测清理阻塞](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068550435)                       | 只清理联测创建的接收进程组，退出等待有上限。注入失败后验证进程组和四个监听端口均已释放。                                                                          |
+| [实时入住漏办](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068595185)                       | 首次回读领先时仅凭连续的同住宿、同代次实时普通更新补证。只有在住快照、缺版、改排、撤销或历史入住不能放行。                                                        |
+| [素材还原卡死](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068595191)                       | 内部与住宿两种归档均保留只结案的原尝试。恢复相同照片后创建独立工作，重复打开不重复登记。                                                                          |
+| [文字限额过期](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068595196)                       | 授权后以当前账号配置重验完整文字。模拟临时调低限额后未调用群发送接口。                                                                                            |
+| [补图门禁遗漏](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068595199)                       | 共同契约第 6.4 节已列明同一代次、当前仍有预告直发权、正式投递尚未开始三个前提。                                                                                   |
+| [清理提前返回](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068595203)                       | 独立子进程忽略终止信号且模拟代理关停报错。等三项清理结束后才汇报异常，并确认进程组退出。                                                                          |
+| [等待时限不一致](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068595207)                     | 分开说明 115 秒单次等待、280 秒出口处理和手动工具整次等待。复验慢速媒体行程。                                                                                     |
+| [改名处置不一致](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068595212)                     | 区分初接列名与运行时稳定字段 ID。仅改名且类型和原行附件一致时可以继续回验。                                                                                       |
 
 ## 本期范围及仍待接入的事项
 
