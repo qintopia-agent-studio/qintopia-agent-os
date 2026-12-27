@@ -399,10 +399,9 @@ async fn shared_receipt(
         "invalid_request"
     );
     let app: Uuid = basis.get("application_id");
-    let case: Uuid = basis.get("case_id");
     let owner = json!({"tenant":scope.tenant,"binding":scope.binding,"profile":req.profile});
     let row = sqlx::query(
-        "SELECT w.id,w.idempotency_key, ar.id AS artifact,ar.content_hash,
+        "SELECT w.id,w.idempotency_key,b.case_id,ar.id AS artifact,ar.content_hash,
               b.template_version, b.case_version,b.application_revision,
               split_part(w.idempotency_key,'/',-2) AS material,
               coalesce(w.metadata->'shared_upload_claim',w.metadata->'shared_upload_receipt') AS claim,
@@ -412,19 +411,23 @@ async fn shared_receipt(
          JOIN qintopia_agent_os.welcome_upload_intents u ON u.artifact_id=ar.id AND u.content_hash=ar.content_hash
          JOIN qintopia_agent_os.work_items w ON w.id=ar.work_item_id AND w.work_item_type='welcome_card'
               AND w.capability_key='resident_welcome.coordinate'
-         WHERE b.case_id=$1 AND b.application_id=$2 AND ar.metadata->>'shared_archive_resource'=$3
+         JOIN qintopia_agent_os.welcome_cases original ON original.id=b.case_id
+         WHERE original.source_instance=$1 AND original.property_id=$8
+           AND b.application_id=$2 AND ar.metadata->>'shared_archive_resource'=$3
            AND (($4 AND w.idempotency_key<>$5) OR (NOT $4 AND w.id=$6))
            AND ((u.status='uploading' AND w.metadata->'shared_upload_claim' @> $7)
              OR (NOT $4 AND u.status='registered' AND b.revoked_at IS NOT NULL
                  AND w.metadata->'shared_upload_receipt' @> $7))
          LIMIT 1 FOR UPDATE OF b,ar,u,w")
-        .bind(case).bind(app).bind(&req.resource).bind(open).bind(current).bind(req.work).bind(owner)
+        .bind(basis.get::<&str,_>("source_instance")).bind(app).bind(&req.resource).bind(open).bind(current).bind(req.work).bind(owner)
+        .bind(basis.get::<&str,_>("property_id"))
         .fetch_optional(&mut **tx).await?;
     let Some(row) = row else {
         ensure!(open, "artifact_conflict");
         return Ok(None);
     };
     let work: Uuid = row.get("id");
+    let case: Uuid = row.get("case_id");
     let old: &str = row.get("idempotency_key");
     let template: &str = row.get("template_version");
     let material: &str = row.get("material");

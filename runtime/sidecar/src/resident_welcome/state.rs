@@ -275,8 +275,14 @@ impl Store {
                 && old.arrival_date == snapshot.arrival_date
                 && !building_changed
             {
-                check_in = prior;
-                pending = candidate;
+                // Matching endpoints alone cannot exclude a revoke and
+                // another check-in between them. Re-prove every new version.
+                if old.revision == snapshot.revision {
+                    check_in = prior;
+                    pending = candidate;
+                } else {
+                    pending = prior.or(candidate);
+                }
             }
             // A higher order revision may replace an inventory reference; a
             // higher related revision may replace a parent/reference set. Missing

@@ -2604,6 +2604,9 @@ class QiWeAdapter(BasePlatformAdapter):
                    and type(member.get("userId")) in (str, int) and _text(member["userId"])
                    and hashlib.sha256(_text(member["userId"]).encode()).hexdigest() == member_hash) == 1
 
+    # A provider response can never equal this local identity marker.
+    ARRIVAL_TEXT_NOT_SUBMITTED = object()
+
     def arrival_text_body(self, chat, data):
         """Build the exact group text for both local checks and submission."""
         content = data.decode("utf-8")
@@ -2639,7 +2642,11 @@ class QiWeAdapter(BasePlatformAdapter):
             await authorize()
             if part == "text":
                 # Authorization can outlast an account configuration change.
-                body = self.arrival_text_body(chat, data)
+                # The send has not been invoked. Never infer this after post().
+                try:
+                    body = self.arrival_text_body(chat, data)
+                except ValueError:
+                    return self.ARRIVAL_TEXT_NOT_SUBMITTED
             delivered = await media_transport.post(http, q.api_url, q.token, json=body, single_result=part == "text")
             if (type(delivered.get("isSendSuccess")) is not int or delivered["isSendSuccess"] != 1
                     or delivered.get("toId", chat) != chat or delivered.get("guid", q.guid) != q.guid):

@@ -47,7 +47,7 @@ async function verifyCluster(port, user, directory, db) {
 }
 await verifyCluster(55442, "qintopia", "pms", "qintopia_joint_test");
 await verifyCluster(55443, "postgres", "agent");
-let pms, proxy, receiver, finished, spawnError;
+let pms, proxy, receiver, finished, spawnError, primaryFailure;
 let closed = false;
 const waitForReceiver = (ms) =>
   Promise.race([finished, delay(ms, "timeout", { ref: false })]);
@@ -258,6 +258,9 @@ try {
   console.log(
     "PMS booking and check-in, signed delivery, signed duplicate acknowledged, independent Erhua readback and four unchanged simulated QiWe receipts passed"
   );
+} catch (error) {
+  primaryFailure = error;
+  throw error;
 } finally {
   const cleanup = await Promise.allSettled(
     [stopReceiver, () => pms?.close(), () => proxy?.close()].map((close) =>
@@ -267,5 +270,10 @@ try {
   const errors = cleanup
     .filter((step) => step.status === "rejected")
     .map((step) => step.reason);
-  if (errors.length) throw new AggregateError(errors, "joint test cleanup failed");
+  if (errors.length) {
+    if (primaryFailure) errors.unshift(primaryFailure);
+    throw new AggregateError(errors, "joint test cleanup failed", {
+      cause: primaryFailure,
+    });
+  }
 }

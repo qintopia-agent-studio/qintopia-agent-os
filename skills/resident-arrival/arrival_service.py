@@ -153,6 +153,8 @@ class QiWeSender:
                         committing = step == "commit"
                         client.sendall(json.dumps({step: attempt}).encode() + b"\n")
                     reply = unique_json(stream.readline(1024))
+                    if part == "text" and reply == {"not_sent": attempt, "digest": content_hash}:
+                        raise BeforeCommit
                     if reply["attempt"] != attempt:
                         raise ValueError("mismatched_receipt")
                     return confirmed_receipt(reply["receipt"])

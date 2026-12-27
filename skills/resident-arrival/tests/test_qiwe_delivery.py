@@ -604,10 +604,66 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
     async def test_text_limit_shrinks_during_commit_authorization(self):
         def reduce_limit():
             self.adapter.qiwe.max_reply_chars = 2
-        with self.assertRaises((ValueError, service.ArrivalError)):
+        with self.assertRaises(service.BeforeCommit):
             await self.deliver("欢迎小禾入住", reduce_limit)
         self.assertEqual(self.adapter.qiwe.max_reply_chars, 2)
         self.assertEqual(self.calls, [])
+
+    async def test_text_rejected_before_post_is_retryable_but_an_unknown_post_is_not(self):
+        from test_arrival import CASE, Source, TOKEN, context
+        source = Source()
+        source.attachments = [service.sha(TOKEN.encode())]
+        state = dict(context(card=True), target=self.target, conversation="building-1",
+                     phase="formal", member={"hash": service.sha(b"synthetic-resident")})
+        claims, outcomes = [], []
+        def step(operation, **data):
+            if operation == "context":
+                return state
+            if operation == "prepare_formal":
+                return {"status": "ready", "proof_hash": "1"*64, "text": "欢迎 小禾"}
+            if operation == "verify_formal":
+                return {"verified": True}
+            if operation == "begin":
+                attempt = str(uuid4())
+                claims.append((data["part"], attempt))
+                state["parts"][data["part"]] = "sending"
+                return {"status": "started", "attempt": attempt}
+            self.assertEqual(operation, "finish")
+            self.assertEqual(claims[-1], (data["part"], data["attempt"]))
+            outcomes.append(data["outcome"])
+            state["parts"][data["part"]] = data["outcome"]
+            return {"status": data["outcome"]}
+        deliver = self.sender.deliver
+        def send(target, part, content, attempt, digest, validate):
+            def verify():
+                validate()
+                if part == "text" and outcomes == ["sent"]:
+                    self.adapter.qiwe.max_reply_chars = 2
+            return deliver(target, part, content, attempt, digest, verify)
+        self.sender.deliver = send
+        grant = Mock(return_value="erhua")
+        grant.operator_route.return_value = None
+        worker = service.ArrivalService(Mock(step=step), source, self.sender, self.root)
+        async def run():
+            return await asyncio.to_thread(worker.process, CASE, grant)
+        with self.assertRaisesRegex(service.ArrivalError, "channel_not_committed"):
+            await run()
+        self.assertEqual(outcomes, ["sent", "not_sent"])
+        self.assertEqual((len(self.uploads), len(self.calls)), (1, 1))
+        self.adapter.qiwe.max_reply_chars = 100
+        self.receipt["msgUniqueIdentifier"] = "second-message"
+        self.assertEqual((await run())["status"], "complete")
+        self.assertEqual([part for part, _ in claims], ["image", "text", "text"])
+        self.assertEqual(outcomes, ["sent", "not_sent", "sent"])
+        self.assertEqual((len(self.uploads), len(self.calls)), (1, 2))
+        # A malformed response after post, even one resembling the local
+        # negative reply, does not prove rejection before submission.
+        state["parts"] = {"image":"sent"}
+        self.receipt["msgUniqueIdentifier"] = {"not_sent": "provider-data"}
+        self.assertEqual((await run())["status"], "unknown")
+        self.assertEqual((await run())["status"], "unknown")
+        self.assertEqual(outcomes[-1], "unknown")
+        self.assertEqual((len(self.uploads), len(self.calls)), (1, 3))
 
     async def test_wrong_profile_or_peer_blocks_even_before_upload(self):
         with patch.dict(os.environ, {"HERMES_HOME": str(self.root / "other")}):

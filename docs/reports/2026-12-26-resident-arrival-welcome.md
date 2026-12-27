@@ -537,6 +537,23 @@ Worker、回环 HTTPS 代理、Sidecar、二花宿主、QiWe 出口和回执账�
 - 端口空闲后另建 PostgreSQL 18 实例，核对数据目录后运行
   `pnpm check:pr:postgres`。人员协作 179 项、欢迎模块 31 项、其余数据库分组及控制面写入验证均通过。实例已停机。
 
+### 跨版本入住、明确未发与改绑住宿
+
+- 复核 `fbc3e3e8`
+  的五条意见。版本 10 的入住经版本 11 证实后，先收到 13、缺少 12 即暂停。补齐同住宿、同代次的普通更新才允许正式欢迎。
+- 从 13 跳至 16 仍然暂停。补收 14 撤销、15 重新入住后，投影只记录版本 15 的凭据，撤销留下的人工暂停继续阻止发送。旧预告补图的两处流程分支均明确同代次条件。
+- 模拟宿主和本机 QiWe 出口走完整套接字协议。正式原图已送达，在最后一次文字授权期间下调限额。出口确认尚未调用发送接口，返回本次尝试及内容摘要，模拟账本记为
+  `not_sent`。恢复限额后只补文字。合计一次图片上传、两次群提交。另验调用后返回的异常值，即使形似未提交也保持
+  `unknown`，再次办理没有追加调用。
+- 模拟飞书已追加原卡，但登记前同一申请改绑新住宿，旧住宿解除申请且暂停。原办理方通过新入口找回旧工作，凭原尝试及附件只结清历史记录。旧绑定保持撤销，新卡登记到新住宿。
+- 对临时联测副本同时注入重复回执断言失败和代理关闭失败。输出同时保留实际值
+  `duplicate`、预期值及关闭错误。确认接收进程组退出、四个监听端口释放。正常双库联测重放事件仍只得到原四条模拟回执。
+- 隔离业务验收 `20261227215540-73fabbf2b3` 和 `20261227215636-b4765349bb`
+  分别通过 54 项和 87 项，共 21 个场景、141 项检查，无跳过。独立 PostgreSQL
+  18 欢迎模块 31 项通过。每日新闻临时合并副本通过排房 50 项和 QiWe
+  433 项。macOS 跳过的一项对端身份检查及排房 50 项均在断网 Linux Python
+  3.11、3.12、3.13 下通过。
+
 ### 逐条核验
 
 | 原讨论                                                                                                                           | 结论及验收依据                                                                                                                                                    |
@@ -619,6 +636,11 @@ Worker、回环 HTTPS 代理、Sidecar、二花宿主、QiWe 出口和回执账�
 | [清理提前返回](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068595203)                       | 独立子进程忽略终止信号且模拟代理关停报错。等三项清理结束后才汇报异常，并确认进程组退出。                                                                          |
 | [等待时限不一致](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068595207)                     | 分开说明 115 秒单次等待、280 秒出口处理和手动工具整次等待。复验慢速媒体行程。                                                                                     |
 | [改名处置不一致](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068595212)                     | 区分初接列名与运行时稳定字段 ID。仅改名且类型和原行附件一致时可以继续回验。                                                                                       |
+| [入住凭据跨段](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068648497)                       | 已确认的入住跨版本也要逐版核实。缺第 12 版时不发，补齐普通更新才放行。撤销后仅记录新入住依据，保留人工暂停。                                                      |
+| [未发误锁](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068648501)                           | 末次授权期间缩短限额，出口明确拒绝并返回尝试和摘要。恢复后只补文字。发送接口返回异常仍记为未知。                                                                  |
+| [换住宿卡死](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068648505)                         | 同申请改绑住宿后，由原办理方按原工作、尝试和附件结清旧账。旧卡绑定已撤销，新卡登记在新住宿。                                                                      |
+| [清理掩盖原错误](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068648508)                     | 模拟重复回执断言与代理关闭同时失败。保留断言实际值和关闭错误，等待三项清理结束。                                                                                  |
+| [流程图漏判代次](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068648511)                     | 补图的两条入口都要求同一执行代次、直发权仍有效且未开始正式投递。跨代次不重放预告。                                                                                |
 
 ## 本期范围及仍待接入的事项
 

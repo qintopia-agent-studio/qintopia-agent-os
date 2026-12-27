@@ -1137,6 +1137,24 @@ async fn shared_profile_ledger_reuses_card_and_fences_parts_after_unknown() -> R
     let original = call(old.clone()).await?["artifact"].clone();
     old["operation"] = json!("begin_upload");
     let issued = call(old.clone()).await?;
+    // Rebind the same application before the original host can settle.
+    // The previous case is no longer eligible to make any new claim.
+    let successor_case:Uuid=sqlx::query_scalar(
+        "INSERT INTO qintopia_agent_os.welcome_cases(source_instance,property_id,order_id,stay_id,occupant_id,person_id,identity_link_id,identity_version,application_id,admitted)
+         SELECT source_instance,property_id,'new-order','new-stay',occupant_id,person_id,identity_link_id,identity_version,application_id,admitted
+         FROM qintopia_agent_os.welcome_cases WHERE id=$1 RETURNING id")
+        .bind(case(&f,0)).fetch_one(pool).await?;
+    sqlx::query("INSERT INTO qintopia_agent_os.welcome_source_versions(source_instance,property_id,aggregate_type,aggregate_id,revision,projection_hash,projection)
+        SELECT v.source_instance,v.property_id,'order','new-order',v.revision,v.projection_hash,
+          v.projection || jsonb_build_object('stay','new-stay','order','new-order')
+        FROM qintopia_agent_os.welcome_cases c JOIN qintopia_agent_os.welcome_source_versions v
+          ON v.source_instance=c.source_instance AND v.property_id=c.property_id AND v.aggregate_id=c.order_id AND v.aggregate_type='order'
+        WHERE c.id=$1").bind(case(&f,0)).execute(pool).await?;
+    let detach="UPDATE qintopia_agent_os.welcome_cases SET application_id=NULL, manual_hold=true WHERE id=$1";
+    sqlx::query(detach).bind(case(&f, 0)).execute(pool).await?;
+    let rebound = call(changed.clone()).await?;
+    assert_eq!(rebound["work"], old["work"]);
+    assert_eq!(rebound["receipt_only"], true);
     changed["material"] = json!(super::digest(b"new photo"));
     changed["template"] = json!("new-template");
     let recovered = call(changed.clone()).await?;
@@ -1170,6 +1188,21 @@ async fn shared_profile_ledger_reuses_card_and_fences_parts_after_unknown() -> R
     let inactive:bool=sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM qintopia_agent_os.welcome_artifact_bindings WHERE artifact_id=$1")
         .bind(id(&original)).fetch_one(pool).await?;
     assert!(inactive);
+    let fresh = call(changed.clone()).await?;
+    let mut replacement = changed.clone();
+    replacement["work"] = fresh["work"].clone();
+    replacement["digest"] = json!(super::digest(b"new stay PNG"));
+    replacement["operation"] = json!("register");
+    let new_card = call(replacement).await?;
+    let bound:Uuid=sqlx::query_scalar("SELECT case_id FROM qintopia_agent_os.welcome_artifact_bindings WHERE artifact_id=$1 AND revoked_at IS NULL")
+        .bind(id(&new_card["artifact"])).fetch_one(pool).await?;
+    assert_eq!(bound, successor_case);
+    sqlx::query(detach)
+        .bind(successor_case)
+        .execute(pool)
+        .await?;
+    sqlx::query("UPDATE qintopia_agent_os.welcome_cases SET application_id=$1, manual_hold=false WHERE id=$2")
+        .bind(application).bind(case(&f,0)).execute(pool).await?;
     let mut restored = workflow_request.clone();
     restored["resource"] = old["resource"].clone();
     let successor = call(restored.clone()).await?;

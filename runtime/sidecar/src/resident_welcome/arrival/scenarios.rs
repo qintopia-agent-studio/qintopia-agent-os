@@ -130,8 +130,14 @@ async fn ahead_of_check_in() -> Result<()> {
         "pms.stay.checked_in",
     ] {
         let f = configured(false).await?;
-        let raw:Value=sqlx::query_scalar("SELECT v.projection FROM qintopia_agent_os.welcome_cases c JOIN qintopia_agent_os.welcome_source_versions v ON v.source_instance=c.source_instance AND v.property_id=c.property_id AND v.aggregate_type='order' AND v.aggregate_id=c.order_id WHERE c.id=$1")
-            .bind(case(&f,0)).fetch_one(&f.welcome.pool).await?;
+        let projection = "SELECT v.projection FROM qintopia_agent_os.welcome_cases c
+            JOIN qintopia_agent_os.welcome_source_versions v ON v.source_instance=c.source_instance
+              AND v.property_id=c.property_id AND v.aggregate_type='order' AND v.aggregate_id=c.order_id
+            WHERE c.id=$1";
+        let raw: Value = sqlx::query_scalar(projection)
+            .bind(case(&f, 0))
+            .fetch_one(&f.welcome.pool)
+            .await?;
         let mut snap: Snapshot = serde_json::from_value(raw)?;
         snap.revision = "11".into();
         snap.state = StayState::InHouse;
@@ -150,6 +156,36 @@ async fn ahead_of_check_in() -> Result<()> {
         submit_observed(&f, next, origin, &snap, Some("11")).await?;
         if next == "pms.order.context_changed" {
             assert_eq!(context(&f, 0).await?["phase"], "formal");
+            // A confirmed check-in also loses authority across a gap,
+            // even if the two endpoints are indistinguishable.
+            snap.revision = "13".into();
+            submit_observed(&f, next, "live", &snap, Some("13")).await?;
+            assert!(context(&f, 0).await.is_err());
+            submit_observed(&f, next, "live", &snap, Some("12")).await?;
+            assert_eq!(context(&f, 0).await?["phase"], "formal");
+            snap.revision = "16".into();
+            submit_observed(&f, next, "live", &snap, Some("16")).await?;
+            assert!(context(&f, 0).await.is_err());
+            submit_observed(
+                &f,
+                "pms.stay.check_in_revoked",
+                "historical_correction",
+                &snap,
+                Some("14"),
+            )
+            .await?;
+            assert!(context(&f, 0).await.is_err());
+            submit_observed(&f, "pms.stay.checked_in", "live", &snap, Some("15")).await?;
+            // A fresh proof supersedes the old one, without releasing the
+            // manual hold imposed by the revocation.
+            let latest: Value = sqlx::query_scalar(projection)
+                .bind(case(&f, 0))
+                .fetch_one(&f.welcome.pool)
+                .await?;
+            assert_eq!(latest["arrival_check_in"]["revision"], "15");
+            assert!(
+                matches!(context(&f, 0).await, Err(e) if e.to_string() == "case_or_route_not_ready")
+            );
         } else {
             assert!(context(&f, 0).await.is_err(), "{next}");
         }
@@ -244,13 +280,15 @@ pub(super) async fn current_check_in() -> Result<()> {
     // A delayed check-in with an ahead-of-event readback neither grants a new
     // admission nor replaces a more recent confirmed one.
     for n in 0..2 {
-        observed_event(
+        // The delayed event reads the current revision. It does not
+        // create a new, otherwise unexplained revision of its own.
+        let current:Value=sqlx::query_scalar("SELECT v.projection FROM qintopia_agent_os.welcome_cases c JOIN qintopia_agent_os.welcome_source_versions v ON v.source_instance=c.source_instance AND v.property_id=c.property_id AND v.aggregate_type='order' AND v.aggregate_id=c.order_id WHERE c.id=$1")
+            .bind(case(&f,n)).fetch_one(&f.welcome.pool).await?;
+        submit_observed(
             &f,
-            n,
             "pms.stay.checked_in",
             "live",
-            StayState::InHouse,
-            None,
+            &serde_json::from_value(current)?,
             Some("1"),
         )
         .await?;

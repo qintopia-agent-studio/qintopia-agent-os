@@ -36,18 +36,6 @@ async fn event(
     state: StayState,
     building: Option<&str>,
 ) -> Result<()> {
-    observed_event(f, n, kind, origin, state, building, None).await
-}
-
-async fn observed_event(
-    f: &Fixture,
-    n: usize,
-    kind: &str,
-    origin: &str,
-    state: StayState,
-    building: Option<&str>,
-    event_revision: Option<&str>,
-) -> Result<()> {
     let raw:Value=sqlx::query_scalar("SELECT v.projection FROM qintopia_agent_os.welcome_cases c JOIN qintopia_agent_os.welcome_source_versions v ON v.source_instance=c.source_instance AND v.property_id=c.property_id AND v.aggregate_type='order' AND v.aggregate_id=c.order_id WHERE c.id=$1")
         .bind(case(f,n)).fetch_one(&f.welcome.pool).await?;
     let mut snapshot: Snapshot = serde_json::from_value(raw)?;
@@ -61,7 +49,7 @@ async fn observed_event(
     if let Some(building) = building {
         snapshot.building = building.into();
     }
-    submit_observed(f, kind, origin, &snapshot, event_revision).await
+    submit_observed(f, kind, origin, &snapshot, None).await
 }
 
 async fn submit_observed(

@@ -210,5 +210,9 @@ class ArrivalGateway:
         # Re-read the outlet policy after receiving a potentially slow body.
         # The adapter must check it at each media transfer, before group commit.
         receipt = await self.adapter.send_resident_arrival(chat, part, data, attempt, self.hosts, check_route, authorize)
-        writer.write(json.dumps({"attempt": attempt, "receipt": access.confirmed_receipt(receipt)}).encode() + b"\n")
+        if part == "text" and receipt is getattr(self.adapter, "ARRIVAL_TEXT_NOT_SUBMITTED", object()):
+            result = {"not_sent": attempt, "digest": header["digest"]}
+        else:
+            result = {"attempt": attempt, "receipt": access.confirmed_receipt(receipt)}
+        writer.write(json.dumps(result).encode() + b"\n")
         await writer.drain()
