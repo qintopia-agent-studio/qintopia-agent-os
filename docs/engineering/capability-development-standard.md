@@ -90,7 +90,7 @@ Automation）和播报计划（Broadcast Plan）。内部沿用 `Space`、`space
 
 居民在原会话询问固定地点的天气。沿[插件注册](../../skills/qintopia-tools/variants/erhua/plugin.yaml)和[处理程序](../../skills/qintopia-tools/variants/erhua/__init__.py)可找到[天气包](../../skills/qintopia-weather/manifest.yaml)。
 
-以下是基于 `0d92031c` 的只读关系节选，仅解释调用路径，不写入正式清单或运行配置。
+以下是天气 V2 的代码关系节选，仅解释调用路径。部署和真实入口验证另见[天气能力卡](../../skills/qintopia-weather/README.md)。
 
 ```yaml
 capability: skills/qintopia-weather
@@ -101,7 +101,11 @@ components:
   - type: Plugin
     ref: skills/qintopia-tools/variants/erhua
     relation: 已有
-    role: 注册工具，转交天气包
+    role: 注册工具，检查二花单项许可与适用空间权限，转交天气包
+  - type: Skill
+    ref: skills/qintopia-weather/SKILL.md
+    relation: 包内
+    role: 模型理解目标，自主组合数据和时段，判断是否需要补查
   - type: Tool
     ref: qintopia_weather_lookup
     relation: 已有
@@ -112,16 +116,16 @@ components:
     role: 在包内调用供应商并处理降级
   - type: MCP
     ref: mcp/weather-provider
-    relation: 仅契约
-    role: 定义供应商适配边界
+    relation: 内嵌
+    role: 受控请求供应商并归一化响应
 effects: [外部气象请求, 查询本身不主动发群]
 ```
 
-[天气包实现](../../skills/qintopia-weather/__init__.py)直接导入供应商模块。
+[天气包实现](../../skills/qintopia-weather/__init__.py)调用内嵌适配器。
 
 - [适配契约](../../mcp/weather-provider/manifest.yaml)列在依赖里，无法据此推定已调用独立 MCP 服务。
 - 适用空间策略时，天气和 GIS 共用
-  `erhua.knowledge.public`。单独撤下天气仍待验证，必须确认旧调用失效且 GIS 仍可用，不能直接关掉共享键。
+  `erhua.knowledge.public`。单独撤下天气时，必须确认旧调用失效且 GIS 仍可用，不能直接关掉共享键。
 
 从仓库根目录反查声明和使用点，例如运行以下命令。
 

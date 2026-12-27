@@ -2,6 +2,50 @@
   "schema_version": 1,
   "businesses": [
     {
+      "id": "qintopia-weather",
+      "name": "秦托邦天气咨询与独立授权",
+      "aliases": ["天气服务 V2", "天气查询", "二花天气"],
+      "scenarios": [
+        {
+          "id": "qintopia-weather/lookup",
+          "name": "分项查询、时效、降级、跨日和无发送渲染",
+          "aliases": ["天气数据覆盖"],
+          "executor": "unittest",
+          "target": {
+            "path": "skills/qintopia-weather/tests",
+            "args": ["-v"],
+            "count_strategy": "unittest"
+          },
+          "requires": ["python"],
+          "timeout_seconds": 120,
+          "required": true,
+          "boundary": {
+            "real": ["天气工具注册、时间范围、证据归一化与社区早报读取"],
+            "simulated": ["模型选参、天气供应商响应、运行配置和签名凭据"]
+          }
+        },
+        {
+          "id": "qintopia-weather/erhua-access",
+          "name": "二花独立许可、挂卸与在途撤权",
+          "aliases": ["天气权限隔离"],
+          "executor": "unittest",
+          "target": {
+            "path": "skills/qintopia-tools/variants/erhua/tests/test_weather_access.py",
+            "args": ["-v"],
+            "count_strategy": "unittest",
+            "cwd": "skills/qintopia-tools/variants/erhua/tests"
+          },
+          "requires": ["python"],
+          "timeout_seconds": 120,
+          "required": true,
+          "boundary": {
+            "real": ["注册处理程序、逐次许可复核、GIS 读取与旧调用失效"],
+            "simulated": ["Profile、空间许可、临时索引及天气结果"]
+          }
+        }
+      ]
+    },
+    {
       "id": "resident-arrival",
       "name": "排房入住预告与自动补卡",
       "aliases": ["二花预告", "无卡文字", "多楼栋补卡"],

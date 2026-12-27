@@ -69,19 +69,57 @@ DAILY_FORECAST_PERIODS = (
 )
 
 
+def _load(name, path):
+    # The same files are loaded by path in the gateway and the brief.
+    spec = importlib.util.spec_from_file_location(name, path)
+    if not spec or not spec.loader:
+        raise ImportError(name)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+query = _load("qintopia_weather_query", Path(__file__).resolve().with_name("query.py"))
+
+
 QINTOPIA_WEATHER_LOOKUP_SCHEMA = {
     "description": (
-        "Look up Qintopia weather through a narrow QWeather MCP wrapper. "
-        "It is fixed to Qintopia coordinates, uses Open-Meteo only as a limited "
-        "fallback, and never exposes typhoon, ocean, solar-radiation, POI, or "
-        "arbitrary-city weather capabilities."
+        "仅查秦托邦·栗峪口。根据对话目标自主组合 datasets、metrics 及预报时段，按需要补查。"
+        "今天和明天按上海时间。实况、预警和鄠邑区 AQI 只描述当前。"
+        "依照 components 来源、coverage 缺口和有效时间回答，注明降级及不确定性。"
+        "预警仅 none 可说暂无。用有依据的建议回答，不照搬早播，不猜测缺测值。"
     ),
     "parameters": {
         "type": "object",
         "properties": {
+            "datasets": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": len(query.DATASETS),
+                "uniqueItems": True,
+                "items": {"type": "string", "enum": list(query.DATASETS)},
+                "description": "按需选择实况 current、逐小时 hourly、近两小时五分钟降水 minutely、官方预警 warnings、鄠邑区 air_quality。",
+            },
+            "metrics": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": len(query.METRICS),
+                "uniqueItems": True,
+                "items": {"type": "string", "enum": list(query.METRICS)},
+                "description": "按需精简实况与预报字段。minutely 仅支持 precipitation。降水概率仅 hourly 提供。省略可看所选数据集全部实有字段。",
+            },
+            "start_time": {
+                "type": "string",
+                "description": "预报区间起点，与 end_time 成对，含时区，例如 2026-12-27T14:30+08:00。已过部分不补造。",
+            },
+            "end_time": {
+                "type": "string",
+                "description": "预报区间终点，不含此时刻。最晚到后天 00:00。与 hours 二选一。",
+            },
             "query": {
                 "type": "string",
-                "description": "Original member weather question.",
+                "maxLength": 1200,
+                "description": "兼容旧调用。无需传原话，此字段不解析、不发给供应商。",
             },
             "intent": {
                 "type": "string",
@@ -93,13 +131,13 @@ QINTOPIA_WEATHER_LOOKUP_SCHEMA = {
                     "air_quality",
                     "general",
                 ],
-                "description": "Weather intent. Defaults to general.",
+                "description": "仅供旧调用兼容。新查询用 datasets 自由组合，无需选择固定场景。",
             },
             "hours": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 24,
-                "description": "Forecast horizon in hours. Defaults to 24 and is capped at 24.",
+                "description": "从现在滚动的预报小时数，可跨日。含 hourly 默认 24，仅 minutely 默认 2。",
             },
         },
         "additionalProperties": False,
@@ -177,12 +215,7 @@ def _qweather_forbidden_tool_names(tool_names: list[str]) -> list[str]:
 
 def _adapter():
     path = Path(__file__).resolve().parents[2] / "mcp" / "weather-provider" / "provider.py"
-    spec = importlib.util.spec_from_file_location("qintopia_weather_provider", path)
-    if not spec or not spec.loader:
-        raise ImportError("adapter_unavailable")
-    provider = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(provider)
-    return provider
+    return _load("qintopia_weather_provider", path)
 
 
 def _reason(exc):
@@ -241,11 +274,13 @@ def _location_valid():
     return True
 
 
-def readiness():
+def readiness(*, dependencies_only=False):
     try:
-        result = _adapter().check(os.environ)
+        result = _adapter().check({} if dependencies_only else os.environ)
     except Exception:
         result = {"dependencies": "adapter_unavailable"}
+    if dependencies_only:
+        return {"dependencies": result["dependencies"]}
     result["location"] = "ready" if _location_valid() else "location_mismatch"
     return result
 
@@ -1012,6 +1047,7 @@ def _validate(name, call, now):
     if name == "current":
         row = data.get("now")
         fields = _fields(row)
+        fields.pop("pop", None)
         if not fields:
             return None, "missing_measurement"
         if not _fresh(row.get("obsTime"), now, 60):
@@ -1029,7 +1065,7 @@ def _open_meteo_fallback(needed, days=1):
     params = {"latitude": lat, "longitude": lon, "timezone": "Asia/Shanghai", "forecast_days": days}
     if "current" in needed:
         params["current"] = (
-            "temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m"
+            "temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m,precipitation"
         )
     if "hourly" in needed:
         params["hourly"] = (
@@ -1110,7 +1146,10 @@ def _collect(datasets, now, hours, fallback_for):
         value, reason = _validate(name, bundle.get(name, {}), now)
         if value and name in ("hourly", "minutely"):
             expected = 24 if name == "minutely" else hours
-            if len(value) < expected:
+            if len(value) < expected or (
+                name == "hourly"
+                and any(not row.get("temp") or not row.get("text") for row in value)
+            ):
                 reason = "partial_coverage"
         values[name] = value
         components[name] = {
@@ -1286,6 +1325,176 @@ def _payload(values, components, now, usable):
     return result
 
 
+def _forecast_points(window, name, rows, source):
+    points = {}
+    for row in rows or ():
+        stamp = row["fxTime"]
+        if stamp not in window.points[name]:
+            continue
+        weather = _qweather_current(row)
+        weather["precip_probability_pct"] = row.get("pop")
+        fields = window.select(name, weather)
+        if fields:
+            points[stamp] = {"valid_at": stamp, "source": source, **fields}
+    return points
+
+
+def _scope(window, name, value, component, source="qweather"):
+    """Reassess availability for this request, not the supplier's larger horizon."""
+    if name == "current":
+        fields = window.select(name, value)
+        if fields:
+            value = {"obs_time": value["obs_time"], **fields}
+            missing = window.missing(name, fields)
+            component["missing_metrics"] = missing
+            if window.metrics:
+                component.update(
+                    status="partial" if missing else "healthy",
+                    reason="missing_measurement" if missing else None,
+                )
+            return value
+        if value:
+            component.pop("observed_at", None)
+            component.update(status="unavailable", reason="missing_measurement")
+        return None
+    if name not in query.STEP:
+        return value
+    points = _forecast_points(window, name, value, source)
+    for key in ("points", "from", "through"):
+        component.pop(key, None)
+    if not points:
+        reason = "outside_requested_window" if value else component["reason"]
+        component.update(status="unavailable", reason=reason)
+        return {}
+    complete = window.coverage(name, points)["status"] == "complete"
+    component.update(
+        status="healthy" if complete else "partial", reason=None if complete else "partial_coverage"
+    )
+    return points
+
+
+def _supplement(window, now, values, components):
+    needed = set()
+    if "current" in values and values["current"] is None:
+        needed.add("current")
+    if "hourly" in values:
+        coverage = window.coverage("hourly", values["hourly"])
+        if coverage["missing_at"] or coverage["missing_metrics"]:
+            needed.add("hourly")
+    if not needed:
+        return
+    fallback = _open_meteo_fallback(needed, window.days)
+    for name in needed:
+        item = components[name]
+        value, reason = _validate(name, fallback.get(name, {}), now)
+        if value is None:
+            item["fallback_reason"] = reason
+            continue
+        if name == "current":
+            secondary = {}
+            selected = _scope(window, name, value, secondary, "open_meteo_fallback")
+            if not selected:
+                item["fallback_reason"] = "missing_measurement"
+                continue
+            values[name] = selected
+            item.update(
+                observed_at=selected["obs_time"],
+                missing_metrics=secondary["missing_metrics"],
+                source="open_meteo_fallback",
+                status="degraded",
+            )
+            continue
+        primary = values["hourly"]
+        existed = bool(primary)
+        added = False
+        for stamp, row in _forecast_points(window, name, value, "open_meteo_fallback").items():
+            if stamp not in primary:
+                primary[stamp] = row
+                added = True
+            else:
+                # Do not replace an official measurement, even when it is zero.
+                missing = window.missing(name, primary[stamp])
+                extra = {
+                    field: row[field]
+                    for metric in missing
+                    for field in query.METRICS[metric]
+                    if field in row
+                }
+                if extra:
+                    primary[stamp].update(extra, source="mixed", fallback_fields=sorted(extra))
+                    added = True
+        if added:
+            item.update(source="mixed" if existed else "open_meteo_fallback", status="degraded")
+        else:
+            item["fallback_reason"] = "no_additional_evidence"
+
+
+def _consult(datasets, window, now):
+    # Ignore unsupported time slices before charging a provider request.
+    names = ["weather_alert" if d == "warnings" else d for d in datasets]
+    requested = [n for n in names if n not in query.STEP or window.points[n]]
+    values, components = _collect(requested, now, window.hours, ()) if requested else ({}, {})
+    for name in names:
+        item = components.setdefault(
+            name, {"status": "unavailable", "reason": "outside_forecast_range", "source": None}
+        )
+        values[name] = _scope(window, name, values.get(name), item)
+    primary_status = _primary_status(components)
+    _supplement(window, now, values, components)
+    result = {}
+    coverage = {}
+    for name in names:
+        value = values[name]
+        if name in query.STEP:
+            coverage[name] = window.coverage(name, value)
+            result[name] = [value[t] for t in sorted(value)]
+            if value:
+                components[name].update(
+                    points=len(value), **{"from": min(value), "through": max(value)}
+                )
+        elif name == "weather_alert":
+            result["warnings"] = value or []
+            result["warning_status"] = (
+                "unknown" if value is None else "present" if value else "none"
+            )
+            components["warnings"] = components.pop("weather_alert")
+        else:
+            result[name] = value
+    if window.forecast:
+        result.update(window=window.describe(), coverage=coverage)
+    usable = any(item["status"] != "unavailable" for item in components.values())
+    status = _summary(components, usable)
+    limitations = []
+    if window.past_excluded:
+        limitations.append("已排除过去时段")
+    if any(part["status"] != "complete" for part in coverage.values()):
+        limitations.append("只报告有数据的时段和指标，不能将缺测视为零或据此判断全天")
+    if status == "degraded":
+        limitations.append("Open-Meteo 仅补充标明的实况或小时趋势")
+    if result.get("warning_status") == "unknown":
+        limitations.append("官方预警未确认")
+    if "air_quality" in result and not (result["air_quality"] or {}).get("pub_time"):
+        limitations.append("区域 AQI 发布时间或读数未确认")
+    result.update(
+        success=usable,
+        status=status,
+        primary_status=primary_status,
+        components=components,
+        limitations=limitations,
+        request_id=uuid.uuid4().hex,
+        skill=QINTOPIA_WEATHER_TOOL,
+        location={
+            "name": DEFAULT_QINTOPIA_WEATHER_LOCATION_NAME,
+            "coordinates": DEFAULT_QINTOPIA_WEATHER_LOCATION,
+            "fixed": True,
+        },
+        generated_at=now.isoformat(timespec="seconds"),
+    )
+    if not usable:
+        result["error"] = "weather_unavailable"
+    return _json(result)
+
+
 def _reject(reason):
     return _json(
         {
@@ -1302,10 +1511,31 @@ def _reject(reason):
 def handle_qintopia_weather_lookup(args: dict[str, Any], **_: Any) -> str:
     if not _location_valid():
         return _reject("location_mismatch: expected approved fixed lon,lat coordinates and region")
-    if not isinstance(args, dict) or set(args) - {"intent", "query", "hours"}:
+    properties = QINTOPIA_WEATHER_LOOKUP_SCHEMA["parameters"]["properties"]
+    if (
+        not isinstance(args, dict)
+        or set(args) - set(properties)
+        or not isinstance(args.get("query", ""), str)
+        or len(args.get("query", "")) > 1200
+    ):
         return _reject("invalid_arguments")
     now = _shanghai_datetime(_qintopia_weather_now_iso())
     intent = args.get("intent", "general")
+    if not isinstance(intent, str) or intent not in properties["intent"]["enum"]:
+        return _reject("invalid_arguments")
+    explicit = bool({"datasets", "metrics", "start_time", "end_time"}.intersection(args))
+    try:
+        datasets = query.selection(
+            args.get("datasets", ["hourly"] if explicit else ["hourly", "minutely"]), query.DATASETS
+        )
+        window = query.Window(args, now, datasets)
+    except ValueError as exc:
+        return _reject(str(exc))
+    if explicit:
+        return _consult(datasets, window, now)
+
+    # Keep the original full morning payload for existing callers. Its date
+    # filter must never trim the rolling evidence for a cross-midnight question.
     required = {
         "current": ("current",),
         "warning": ("weather_alert",),
@@ -1314,12 +1544,31 @@ def handle_qintopia_weather_lookup(args: dict[str, Any], **_: Any) -> str:
         "thunderstorm": ("hourly",),
         "general": ("current", "hourly", "minutely"),
     }
-    if not isinstance(intent, str) or intent not in required:
-        return _reject("invalid_arguments")
     needs = required[intent]
-    values, components = _collect(DATASETS, now, 24, set(needs) & {"current", "hourly"})
-    usable = any(values[name] is not None for name in needs)
-    return _json(_payload(values, components, now, usable))
+    hours = max(window.hours, 24)
+    values, components = _collect(DATASETS, now, hours, set(needs) & {"current", "hourly"})
+    visible = {
+        key: [r for r in values.get(key) or [] if r["fxTime"] in window.points[key]]
+        for key in ("hourly", "minutely")
+        if key in window.points
+    }
+    usable = any(
+        bool(visible[name]) if name in visible else values[name] is not None for name in needs
+    )
+    result = _payload(values, components, now, usable)
+    if "hours" in args:
+        result["window"] = window.describe()
+        result["coverage"] = {
+            key: window.coverage(
+                key, _forecast_points(window, key, rows, components[key]["source"])
+            )
+            for key, rows in visible.items()
+        }
+        rain, thunder = _windows(visible["hourly"], visible.get("minutely", []))
+        result["rolling"] = {"umbrella_windows": rain, "thunderstorm_windows": thunder}
+        if args["hours"] < 24:
+            result.update(result["rolling"])
+    return _json(result)
 
 
 def check_weather_lookup_requirements() -> bool:

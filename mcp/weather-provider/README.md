@@ -38,9 +38,19 @@ Hermes 或后台解释器升级前，分别用目标版本测试新解包的候�
 
 ### 无发送检查
 
-在解包目录用实际目标解释器执行
-`python3 -I -B skills/qintopia-weather/scripts/health.py`。这一步只验证本地依赖、地点、配置和签名，不连接网络，不检查聊天授权，不证明供应商可用。仅在另获授权后使用
-`--probe`，按五项读数逐项记录主源、时间、缺项与安全原因，不回传预报原文，不调用备用源或发消息。全部就绪退出 0，部分可用或失败退出非零。另用实际业务入口检查备用状态和授权，两种检查不能互相替代。
+在新解包的目录用目标解释器执行。下面两个命令均不联网。
+
+```bash
+python3 -I -S -B skills/qintopia-weather/scripts/health.py --dependencies-only
+python3 -I -S -B skills/qintopia-weather/scripts/health.py
+```
+
+1. 第一条只使用临时生成的模拟密钥签名与验签，不读取实际凭据。适合在干净虚拟环境中复验。
+2. 第二条再核对本地地点、配置与实际签名。两条的 `primary_status` 都是 `not_probed`。
+3. 仅在另获授权后向第二条追加
+   `--probe`，检查五项主源。逐项记录来源、时间、缺项与安全原因，不回传原文，不调用备用源或发消息。
+
+退出 0 只表示所选检查通过，部分可用或失败退出非零。另用业务入口验证实际授权和降级结果。
 
 ## Responsibility
 

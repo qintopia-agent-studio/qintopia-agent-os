@@ -49,8 +49,20 @@ flowchart TD
 
 ### P1 查询窗口
 
-模型从上下文决定要查哪些资料和指标。原 `query`、`intent`、`hours`
-保持兼容。滚动窗口与自然日摘要分开。显式时段仅允许从今天到明天结束，进行中的时段从当前时间计算，过去部分不可补造。常规滚动查询 1 至 24 小时。逐项注明盲区，不能把早晨数据外推全天。播报文案保留为既有后台输出，不约束模型的自然对话。
+[咨询 Skill](SKILL.md)
+定义模型如何选择证据。实际注册的工具描述也给出参数与证据边界，允许按上下文调整或补查。Skill 随制品交付，不能仅据此声称已装入线上 Profile。
+
+- 显式 `datasets` 选择实况、小时、分钟、预警和 AQI 的任意非空子集。仅查询所选项。
+  `metrics`
+  按数据集适用范围选择指标，单问气温时只有湿度不算成功。只问预警时不调用天气或备用源。
+- 预报窗口采用含起点、不含终点的上海时间。滚动时长默认 24 小时，单独查分钟时默认 2 小时。指定区间用带偏移的 ISO 时间，最晚可到后天 00:00。过去部分标明已裁去，全在过去则拒绝。
+- 按首尾实际涉及的整点和五分钟格计覆盖，逐点给出有效时间、单位与缺口。时间分辨率不等于观测精度。主源只有部分数据时保留可验证部分，备用至多一次，仅补可以证明的实况或小时缺项。
+- 和风小时接口允许指定预报长度。本包仅为覆盖指定区间向前取数，上限 48 个小时点。单次全选至多六次主源请求，含一次区域定位，且不自动重试。
+- 旧调用保留 `intent`、`query`、`hours`
+  和日摘要字段。无显式选择时继续兼容后台的整份天气合同。 `source=qweather_mcp`
+  是兼容原调用方的历史值，真实适配使用 HTTPS，混合来源以分项为准。
+
+常规滚动查询支持 1 至 24 小时，跨日证据与自然日摘要分开。不得用早晨数据推断全天。既有后台的播报格式不约束模型的自然对话。
 
 ### 验收与回退
 
@@ -167,26 +179,28 @@ returned by its response. It must keep official warning status `unknown`, AQI un
 and minute-level precipitation unknown; it must never turn unavailable evidence into an
 official `none` or an optimistic weather conclusion.
 
-## Scheduled Broadcast Entrypoint
+## No-Send Broadcast Entrypoint
 
-`scripts/qintopia-erhua-weather-broadcast.py` is the release-owned, no-send entrypoint
-for Erhua's future 07:00 cron cutover. It calls
-`handle_qintopia_weather_lookup({"intent": "general", "hours": 24})` and writes only the
-returned top-level `morning_broadcast` to stdout.
+`scripts/qintopia-erhua-weather-broadcast.py` is the release-owned, no-send entrypoint.
+It calls `handle_qintopia_weather_lookup({"intent": "general", "hours": 24})` and writes
+only the returned top-level `morning_broadcast` to stdout.
 
 The entrypoint fails closed with empty stdout when the weather payload is unsuccessful,
 malformed, missing the fixed midday/afternoon/evening periods, over eight lines, or has
 regressed to current-first copy. It never falls back to `current` and never imports or
-calls the QiWe adapter. Hermes owns scheduling and `skills/qiwe` owns group delivery.
+calls the QiWe adapter.
 
-This script is packaged in the immutable deploy bundle, but this package does not render
-or activate Erhua's live `cron/jobs.json`. Follow
-`docs/plans/active/erhua-weather-broadcast-runtime-adoption.md` for the read-only
-inventory and separate cutover gate.
+The immutable deploy bundle includes the script. V2 does not activate or restore Hermes
+Cron. Any future group delivery belongs to the shared group automation mechanism,
+subject to separate approval of the administrator, target and schedule.
 
 ## Validation
 
+统一目录的 `qintopia-weather`
+场景分别运行共享天气包和二花天气授权。使用仓库既有 unittest 执行器，主源、备用源和 Profile 均为模拟，另验真实入口。
+
 ```bash
+pnpm test:business -- --feature qintopia-weather
 pnpm skills:qintopia-weather:check
 pnpm skills:qintopia-tools:check
 pnpm mcp:adapters:check

@@ -64,6 +64,14 @@ class WeatherProvider(unittest.TestCase):
             self.assertEqual(report["primary_status"], "not_probed")
         self.provider._open.assert_not_called()
 
+    def test_clean_process_check_does_not_sign_with_deployed_credentials(self):
+        self.provider._isolated = Mock(return_value="ready")
+        report = self.health.inspect(self.weather, dependencies_only=True)
+        self.assertEqual(report["checks"], {"dependencies": "ready"})
+        self.assertEqual(report["primary_status"], "not_probed")
+        self.provider._isolated.assert_called_once_with(None)
+        self.provider._open.assert_not_called()
+
     def test_readiness_never_queries_and_host_cannot_redirect(self):
         self.provider._isolated = Mock(return_value="offline-token")
         self.assertTrue(self.health.inspect(self.weather)["ready"])
@@ -157,3 +165,53 @@ class WeatherProvider(unittest.TestCase):
         self.assertEqual(result["daily_forecast"]["periods"][0]["max_precip_probability_pct"], 28)
         responses["/airquality/v1/current/34.10/108.61"].pop("pubTime")
         self.assertEqual(self.weather.probe_primary()["primary_status"], "partial")
+
+    def test_registered_tool_reaches_only_selected_http_endpoint(self):
+        os.environ["QINTOPIA_PROFILE_ID"] = "erhua"
+        with tempfile.TemporaryDirectory() as root:
+            permission = Path(root) / "weather"
+            permission.write_text("enabled")
+            permission.chmod(0o600)
+            os.environ["QINTOPIA_ERHUA_WEATHER_ACCESS_FILE"] = str(permission)
+            plugin = load("skills/qintopia-tools/variants/erhua/__init__.py")
+            ctx = Mock()
+            plugin.register(ctx)
+            (tool,) = (
+                call.kwargs
+                for call in ctx.register_tool.call_args_list
+                if call.kwargs["name"] == "qintopia_weather_lookup"
+            )
+            self.assertTrue(tool["check_fn"]())
+            self.assertIn("datasets", tool["schema"]["parameters"]["properties"])
+            core = plugin._qintopia_weather_plugin()
+            core._qintopia_weather_now_iso = lambda: NOW
+            core._adapter = lambda: self.provider
+            core._open_meteo_fallback = self.weather._open_meteo_fallback
+            self.provider._isolated = Mock(return_value="offline-token")
+            self.provider._open.side_effect = lambda *args, **kwargs: Response(
+                {
+                    "validTime": NOW,
+                    "temperature": {"value": 0, "unit": "°C"},
+                    "condition": {"text": "多云"},
+                }
+            )
+            args = {
+                "query": "居民原话 不出门，只关心现在几度",
+                "datasets": ["current"],
+                "metrics": ["temperature"],
+            }
+            raw = tool["handler"](args)
+            self.assertNotIn("居民原话", raw)
+            result = json.loads(raw)
+            self.assertEqual(result["status"], "healthy", result)
+            self.assertEqual(result["current"]["temp_c"], "0")
+            self.provider._open.assert_called_once()
+            req = self.provider._open.call_args.args[0]
+            self.assertEqual(
+                req.full_url,
+                "https://offline.qweatherapi.com/weather/v1/current/34.03/108.57?lang=zh&localTime=true",
+            )
+            self.assertIsNone(req.data)
+            permission.write_text("revoked")
+            self.assertFalse(json.loads(tool["handler"](args))["authorized"])
+            self.provider._open.assert_called_once()
