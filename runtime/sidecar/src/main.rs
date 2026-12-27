@@ -30,6 +30,7 @@ mod evidence;
 mod foundation_test_support;
 mod graph_projection;
 mod group_message_send;
+pub mod group_onboarding;
 mod health;
 #[cfg_attr(
     any(

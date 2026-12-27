@@ -18,6 +18,11 @@ entries:
     manifest: skills/qintopia-tuya-sensors/manifest.yaml
     status: draft
     notes: Shared Silaoshi and Erhua query skill and reviewed fireplace notice text.
+  - id: skills/group-onboarding
+    path: skills/group-onboarding
+    manifest: skills/group-onboarding/manifest.yaml
+    status: draft
+    notes: Isolated group discovery with verified choices. No live channel access.
   - id: skills/qiwe
     path: skills/qiwe
     manifest: skills/qiwe/manifest.yaml

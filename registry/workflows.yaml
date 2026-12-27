@@ -21,6 +21,11 @@ entries:
     manifest: workflows/activity-promotion/workflow.yaml
     status: active
     notes: Multi-Agent operations control-plane workflow for activity promotion.
+  - id: workflows/group-onboarding
+    path: workflows/group-onboarding
+    manifest: workflows/group-onboarding/workflow.yaml
+    status: draft
+    notes: Isolated group discovery with verified choices. No live channel access.
   - id: workflows/erhua-consultation
     path: workflows/erhua-consultation
     manifest: workflows/erhua-consultation/workflow.yaml

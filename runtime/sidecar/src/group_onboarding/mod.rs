@@ -1,0 +1,453 @@
+//! Group discovery for the trusted private management broker. No live caller
+//! or transport is registered. A verified target is only input to a later preview.
+mod qiwe;
+mod query;
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    time::{Duration, Instant},
+};
+
+use crate::person_collaboration::digest;
+pub use qiwe::ReadTransport;
+use qiwe::{valid_id, Failure, Lead, List, Reader};
+pub use query::{Choice, Coverage, Kind, Page, Search, Selection, Summary};
+use uuid::Uuid;
+
+const TTL: Duration = Duration::from_secs(600);
+const LOGIN_INTERVAL: Duration = Duration::from_secs(20);
+const MAX_GROUPS: usize = 2_000;
+const MAX_PAGES: usize = 32;
+const BATCH_SIZE: usize = 10;
+const BATCHES_PER_TURN: usize = 4;
+
+/// Server-only data, rebuilt from the trusted turn, active access and tool policy
+/// on every call. No model-authored role, account, binding or session fields.
+pub struct Context<'a> {
+    pub tenant: &'a str,
+    pub actor_hash: &'a str,
+    pub source_hash: &'a str,
+    pub owner: bool,
+    /// Cover identity, appointment, tool enablement and binding revisions.
+    pub revision: &'a str,
+    pub guid: &'a str,
+    pub receiver: &'a str,
+    pub known: Option<&'a KnownGroups<'a>>,
+}
+
+/// Scope-filtered evidence, never a tenant-wide list of conversations.
+pub struct KnownGroups<'a> {
+    pub tenant: &'a str,
+    pub source_hash: &'a str,
+    pub observed: &'a [String],
+    pub bound: &'a HashSet<String>,
+}
+
+impl Context<'_> {
+    fn scope(&self) -> Option<String> {
+        if !self.owner
+            || self.tenant.trim().is_empty()
+            || self.revision.trim().is_empty()
+            || self.actor_hash.len() != 64
+            || !self.actor_hash.bytes().all(|b| b.is_ascii_hexdigit())
+            || !valid_id(self.guid)
+            || !valid_id(self.receiver)
+            || digest(format!("{}\n{}", self.guid, self.receiver).as_bytes()) != self.source_hash
+            || self
+                .known
+                .is_some_and(|k| k.tenant != self.tenant || k.source_hash != self.source_hash)
+        {
+            return None;
+        }
+        Some(digest(
+            serde_json::json!([
+                self.tenant,
+                self.actor_hash,
+                self.source_hash,
+                self.revision,
+                self.known.is_some()
+            ])
+            .to_string()
+            .as_bytes(),
+        ))
+    }
+
+    fn bound(&self, room: &str) -> Option<bool> {
+        self.known.map(|known| known.bound.contains(room))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Denied,
+    InvalidQuery,
+    AccountUnavailable,
+    Stale,
+    Indistinguishable,
+    BindingUnavailable,
+    VerificationFailed,
+}
+
+/// Internal only. This is neither a grant nor a send target for a business tool.
+pub struct VerifiedTarget {
+    pub room_id: String,
+    pub group: Summary,
+}
+
+struct Candidate {
+    choice: Uuid,
+    room_id: String,
+    group: Summary,
+}
+
+#[derive(Default)]
+struct Cursor {
+    next: Option<u64>,
+    visited: HashSet<u64>,
+}
+
+impl Cursor {
+    fn start() -> Self {
+        Self {
+            next: Some(0),
+            ..Self::default()
+        }
+    }
+
+    fn read(
+        &mut self,
+        reader: &mut Reader<'_>,
+        list: List,
+        incomplete: &mut bool,
+    ) -> Result<Vec<Lead>, Error> {
+        let Some(at) = self.next.take() else {
+            return Ok(vec![]);
+        };
+        self.visited.insert(at);
+        match reader.list(list, at) {
+            Ok(page) => {
+                *incomplete |= page.incomplete;
+                if let Some(next) = page.next {
+                    if self.visited.len() >= MAX_PAGES || self.visited.contains(&next) {
+                        *incomplete = true;
+                    } else {
+                        self.next = Some(next);
+                    }
+                }
+                Ok(page.leads)
+            }
+            Err(Failure::Account) => Err(Error::AccountUnavailable),
+            Err(Failure::Incomplete) => {
+                *incomplete = true;
+                Ok(vec![])
+            }
+        }
+    }
+}
+
+struct Snapshot {
+    id: Uuid,
+    scope: String,
+    started: Instant,
+    created: Cursor,
+    sessions: Cursor,
+    seen: HashMap<String, ListedSize>,
+    pending: VecDeque<String>,
+    verified: Vec<Candidate>,
+    presented: HashSet<Uuid>,
+    coverage: Coverage,
+}
+
+impl Snapshot {
+    fn new(scope: String) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            scope,
+            started: Instant::now(),
+            created: Cursor::start(),
+            sessions: Cursor::start(),
+            seen: HashMap::new(),
+            pending: VecDeque::new(),
+            verified: Vec::new(),
+            presented: HashSet::new(),
+            coverage: Coverage::default(),
+        }
+    }
+
+    fn enqueue(&mut self, leads: impl IntoIterator<Item = Lead>) {
+        for Lead { id, listed } in leads {
+            if !valid_id(&id) {
+                self.coverage.unverified += 1;
+            } else if let Some(size) = self.seen.get_mut(&id) {
+                if let Some(n) = listed {
+                    size.record(n);
+                    // A later page can contradict a group already shown to the owner.
+                    if let Some(room) = self.verified.iter_mut().find(|r| r.room_id == id) {
+                        if size.reconcile(&mut room.group) {
+                            self.presented.remove(&room.choice);
+                            room.choice = Uuid::new_v4();
+                        }
+                    }
+                }
+            } else {
+                if self.seen.len() == MAX_GROUPS {
+                    self.coverage.limit_reached = true;
+                    self.created.next = None;
+                    self.sessions.next = None;
+                    break;
+                }
+                self.seen.insert(
+                    id.clone(),
+                    listed.map_or(ListedSize::Missing, ListedSize::Reported),
+                );
+                self.pending.push_back(id);
+            }
+        }
+    }
+
+    fn has_more(&self) -> bool {
+        !self.pending.is_empty() || self.created.next.is_some() || self.sessions.next.is_some()
+    }
+
+    fn advance(&mut self, reader: &mut Reader<'_>) -> Result<(), Error> {
+        if self.pending.is_empty() {
+            let initial = self.created.visited.is_empty();
+            let created =
+                self.created
+                    .read(reader, List::Created, &mut self.coverage.created_incomplete)?;
+            let sessions = self.sessions.read(
+                reader,
+                List::Sessions,
+                &mut self.coverage.sessions_incomplete,
+            )?;
+            self.enqueue(created);
+            self.enqueue(sessions);
+            if initial {
+                self.coverage.bindings_unknown = reader.ctx.known.is_none();
+                if let Some(known) = reader.ctx.known {
+                    self.enqueue(
+                        known
+                            .observed
+                            .iter()
+                            .chain(known.bound.iter())
+                            .map(|id| Lead {
+                                id: id.clone(),
+                                listed: None,
+                            }),
+                    );
+                }
+            }
+        }
+        for _ in 0..BATCHES_PER_TURN {
+            if self.pending.is_empty() {
+                break;
+            }
+            let ids: Vec<_> = self
+                .pending
+                .drain(..BATCH_SIZE.min(self.pending.len()))
+                .collect();
+            match reader.details(&ids) {
+                Ok(rooms) => {
+                    for (room_id, group) in ids.into_iter().zip(rooms) {
+                        if let Some(mut group) = group {
+                            self.seen[&room_id].reconcile(&mut group);
+                            self.verified.push(Candidate {
+                                choice: Uuid::new_v4(),
+                                room_id,
+                                group,
+                            });
+                        } else {
+                            self.coverage.unverified += 1;
+                        }
+                    }
+                }
+                Err(Failure::Account) => return Err(Error::AccountUnavailable),
+                Err(Failure::Incomplete) => self.coverage.unverified += ids.len(),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ListedSize {
+    Missing,
+    Reported(u64),
+    Conflict,
+}
+
+impl ListedSize {
+    fn record(&mut self, count: u64) {
+        match *self {
+            Self::Missing => *self = Self::Reported(count),
+            Self::Reported(n) if n != count => *self = Self::Conflict,
+            _ => (),
+        }
+    }
+
+    fn reconcile(self, group: &mut Summary) -> bool {
+        let Some(n) = group.members else { return false };
+        if matches!(self, Self::Missing) || matches!(self, Self::Reported(r) if r == u64::from(n)) {
+            return false;
+        }
+        group.members = None;
+        true
+    }
+}
+
+struct Login {
+    source: String,
+    checked: Instant,
+    online: bool,
+}
+
+/// One in-memory slot per trusted account. Discard on unload, revocation,
+/// account change or membership invalidation. No background refresh.
+#[derive(Default)]
+pub struct Directory {
+    active: Option<Snapshot>,
+    login: Option<Login>,
+}
+
+impl Directory {
+    pub fn invalidate(&mut self) {
+        self.active = None;
+        if let Some(login) = &mut self.login {
+            login.online = false;
+        }
+    }
+
+    fn authorize(&mut self, ctx: &Context<'_>) -> Result<String, Error> {
+        let Some(scope) = ctx.scope() else {
+            self.active = None;
+            return Err(Error::Denied);
+        };
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|s| s.scope != scope || s.started.elapsed() >= TTL)
+        {
+            self.active = None;
+        }
+        Ok(scope)
+    }
+
+    fn check_account(&mut self, reader: &mut Reader<'_>) -> Result<(), Error> {
+        if self
+            .login
+            .as_ref()
+            .is_none_or(|l| l.checked.elapsed() >= LOGIN_INTERVAL)
+        {
+            self.login = Some(Login {
+                source: reader.ctx.source_hash.to_owned(),
+                checked: Instant::now(),
+                online: reader.logged_in(),
+            });
+        }
+        if self
+            .login
+            .as_ref()
+            .is_some_and(|l| l.source == reader.ctx.source_hash && l.online)
+        {
+            Ok(())
+        } else {
+            self.invalidate();
+            Err(Error::AccountUnavailable)
+        }
+    }
+
+    pub fn search(
+        &mut self,
+        ctx: &Context<'_>,
+        query: Search,
+        transport: &mut dyn ReadTransport,
+    ) -> Result<Page, Error> {
+        let scope = self.authorize(ctx)?;
+        query.validate()?;
+        let mut scan = match query.snapshot {
+            None => {
+                self.active = None;
+                Snapshot::new(scope)
+            }
+            Some(id) => {
+                if self.active.as_ref().is_none_or(|s| s.id != id) {
+                    return Err(Error::Stale);
+                }
+                self.active.take().ok_or(Error::Stale)?
+            }
+        };
+        let mut reader = Reader { ctx, transport };
+        self.check_account(&mut reader)?;
+        if (query.snapshot.is_none() || query.advance) && scan.has_more() {
+            if let Err(e) = scan.advance(&mut reader) {
+                self.invalidate();
+                return Err(e);
+            }
+            // A slow batch may outlive the cached account check.
+            self.check_account(&mut reader)?;
+        }
+        if scan.started.elapsed() >= TTL {
+            return Err(Error::Stale);
+        }
+        let page = scan.page(query);
+        self.active = Some(scan);
+        Ok(page)
+    }
+
+    pub fn verify(
+        &mut self,
+        ctx: &Context<'_>,
+        selection: Selection,
+        transport: &mut dyn ReadTransport,
+    ) -> Result<VerifiedTarget, Error> {
+        self.authorize(ctx)?;
+        let scan = self
+            .active
+            .as_ref()
+            .filter(|s| s.id == selection.snapshot && s.presented.contains(&selection.choice))
+            .ok_or(Error::Stale)?;
+        let selected = scan
+            .verified
+            .iter()
+            .find(|r| r.choice == selection.choice)
+            .ok_or(Error::Stale)?;
+        if selected.group.bound.is_none() {
+            return Err(Error::BindingUnavailable);
+        }
+        if scan
+            .verified
+            .iter()
+            .any(|r| r.choice != selected.choice && r.group == selected.group)
+        {
+            return Err(Error::Indistinguishable);
+        }
+        let room_id = selected.room_id.clone();
+        let group = selected.group.clone();
+        let listed = scan.seen[&room_id];
+        let mut reader = Reader { ctx, transport };
+        self.check_account(&mut reader)?;
+        let result = reader.details(std::slice::from_ref(&room_id));
+        if matches!(result, Err(Failure::Account)) {
+            self.invalidate();
+            return Err(Error::AccountUnavailable);
+        }
+        self.check_account(&mut reader)?;
+        let mut fresh = result.ok().and_then(|mut r| r.pop().flatten());
+        if let Some(current) = &mut fresh {
+            listed.reconcile(current);
+        }
+        if fresh.as_ref() != Some(&group)
+            || self
+                .active
+                .as_ref()
+                .is_none_or(|s| s.started.elapsed() >= TTL)
+        {
+            self.active = None;
+            return Err(Error::VerificationFailed);
+        }
+        Ok(VerifiedTarget { room_id, group })
+    }
+}
+
+#[cfg(test)]
+mod tests;

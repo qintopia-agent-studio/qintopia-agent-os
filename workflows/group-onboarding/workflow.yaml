@@ -1,0 +1,30 @@
+id: workflows/group-onboarding
+type: workflow
+name: Group Discovery and Onboarding
+owner: PatrickLiveCool
+status: draft
+risk_level: high
+description: Scoped discovery of current QiWe groups and short-lived verified choices.
+source:
+  path: runtime/sidecar/src/group_onboarding
+  reference: group-onboarding-v1
+  disposition: adopt
+production_boundary:
+  external_sends: false
+  database_writes: false
+  runtime_profile: false
+  secrets: false
+validation:
+  commands:
+    - pnpm registry:check
+    - pnpm test:sidecar group_onboarding
+dependencies:
+  - runtime/sidecar
+  - skills/qiwe
+  - skills/person-foundation
+  - skills/group-onboarding
+tags:
+  - workflow
+  - group-onboarding
+next_actions:
+  - Connect the trusted broker after daily news merges. Keep production disabled.
