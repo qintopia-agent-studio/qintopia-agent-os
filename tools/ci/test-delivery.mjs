@@ -873,11 +873,18 @@ try {
     const { eligible, prepare, review, publish, render } =
       await import("./deep-review.mjs");
     const root = process.cwd();
+    const simulated = "sampleValueForReviewOnly";
+    const assignment = ["API", "KEY"].join("_") + "=" + simulated;
     let plan, base, head;
     try {
       process.chdir(scratch);
       git("init", "-q", "--initial-branch=main", "deep");
       process.chdir("deep");
+      for (const step of [runDeep, post]) {
+        assert.equal(step.if, "hashFiles('tools/ci/deep-review.mjs') != ''");
+        assert.ok(!fs.existsSync("tools/ci/deep-review.mjs"));
+        assert.ok(fs.existsSync(path.join(root, "tools/ci/deep-review.mjs")));
+      }
       const snapshot = () => {
         execFileSync("git", ["add", "-A"]);
         execFileSync("git", [
@@ -937,6 +944,24 @@ try {
         [1, 1, 1, 1]
       );
       assert.ok(!balanced.gaps.some((g) => g.includes("主审超限")));
+      for (const req of balanced.requests) {
+        assert.match(req.messages[0].content, /事务、并发、幂等/);
+        assert.equal(
+          JSON.parse(req.messages[1].content).main[0].specialty,
+          "执行与持久化"
+        );
+      }
+      fs.writeFileSync("runtime/test/README.md", assignment);
+      const withContext = snapshot();
+      fs.writeFileSync("runtime/test/worker.rs", "updated\n");
+      fs.writeFileSync("runtime/test/guide.md", assignment);
+      fs.writeFileSync(`runtime/test/${assignment}.md`, "mock");
+      const filtered = prepare(withContext, snapshot(), 160000);
+      assert.ok(filtered.requests.length > 0);
+      assert.ok(filtered.gaps.some((g) => g.includes("guide.md")));
+      assert.ok(filtered.gaps.some((g) => g.includes("README.md")));
+      assert.ok(!JSON.stringify(filtered.requests).includes(simulated));
+      assert.ok(!JSON.stringify(filtered.gaps).includes(simulated));
     } finally {
       process.chdir(root);
     }
@@ -982,6 +1007,37 @@ try {
     assert.equal(calls, 4);
     assert.equal(report.findings.length, 2);
     assert.equal(report.findings[0].evidence.length, 4);
+    const suspicious = await review(plan, settings, async () =>
+      response({ checked: [], gaps: [assignment], findings: [] })
+    );
+    const redacted = render(suspicious, [], head, "run");
+    assert.ok(redacted.incomplete);
+    assert.ok(
+      !redacted.body.includes(simulated) && !redacted.summary.includes(simulated)
+    );
+    const echoed = await review(plan, settings, async (_, options) => {
+      const { main } = JSON.parse(JSON.parse(options.body).messages[1].content);
+      return response({
+        checked: main.map((x) => x.path),
+        gaps: [],
+        findings: [
+          {
+            kind: "缺陷",
+            path: main[0].path,
+            side: main[0].ranges[1][2] ? "new" : "old",
+            line: 1,
+            contract: "rule",
+            trigger: assignment,
+            impact: "wrong",
+            control: "test",
+          },
+        ],
+      });
+    });
+    assert.ok(
+      echoed.lanes.every((l) => l.gaps.includes("发现缺少证据或位置不在材料中"))
+    );
+    assert.ok(!JSON.stringify(render(echoed, [], head, "run")).includes(simulated));
     const partial = await review(plan, settings, async () => {
       switch (++calls) {
         case 5:

@@ -178,6 +178,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Review changed paths concurrently
+        if: hashFiles('tools/ci/deep-review.mjs') != ''
         run: node tools/ci/deep-review.mjs review
         env:
           PR_DEEP_REVIEW_ENABLED: ${{ vars.PR_DEEP_REVIEW_ENABLED }}
@@ -186,6 +187,7 @@ jobs:
           API_BASE: ${{ secrets.PR_AGENT_OPENAI_API_BASE }}
           API_KEY: ${{ secrets.PR_AGENT_OPENAI_KEY }}
       - name: Publish revision-bound advisory summary
+        if: hashFiles('tools/ci/deep-review.mjs') != ''
         run: node tools/ci/deep-review.mjs publish
         env:
           PR_DEEP_REVIEW_ENABLED: ${{ vars.PR_DEEP_REVIEW_ENABLED }}
