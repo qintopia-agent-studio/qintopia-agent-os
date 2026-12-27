@@ -183,6 +183,7 @@ pub(super) async fn resolve(
         &scope.tenant,
         row.get("application_id"),
         row.get("target"),
+        case,
     )
     .await?;
     let preview = states(tx, case).await?;

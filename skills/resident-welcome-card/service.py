@@ -87,9 +87,17 @@ class MediaReceipt:
         self.scope = {key: args[key] for key in ("work", "record", "resource", "material", "template")}
         self.scope["digest"] = digest
 
-    def read(self):
+    def read(self, recovery=None):
         try:
             value = unique_json(private_file(self.path, limit=4096))
+            if recovery:
+                # Only the original material and template may differ from
+                # today's source. Work, record, resource and PNG must match.
+                template = value["scope"]["template"]
+                if (not isinstance(template, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", template)
+                        or hashlib.sha256(template.encode()).hexdigest() != recovery["receipt_template_hash"]):
+                    raise ValueError
+                self.scope.update(material=recovery["receipt_material"], template=template)
             if (value["scope"] != self.scope or value["state"] not in ("ready", "submitted")
                     or not isinstance(value["token"], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", value["token"])):
                 raise ValueError
@@ -330,8 +338,8 @@ class WelcomeCardService:
             raise WelcomeError("artifact_conflict")
 
         journal = MediaReceipt(path, downloaded.parent, args, digest)
-        pending = journal.read()
         receipt_only = opened.get("receipt_only", False)
+        pending = journal.read(opened if receipt_only else None)
         if receipt_only and (not opened.get("attempt") or not pending or pending["state"] != "submitted"):
             raise WelcomeError("attachment_needs_review")
         if pending and pending["state"] == "submitted":
@@ -357,10 +365,10 @@ class WelcomeCardService:
         if not attempt:
             self.check_current(record, source, authorize)
         receipt = {"attempt": attempt} if attempt else {}
-        if receipt_only and opened.get("receipt_field_hash"):
-            # The verified upload can predate a change to the application.
-            # Settle only its recorded source. No later step inherits it.
-            args = {**args, "field_hash": opened["receipt_field_hash"]}
+        if receipt_only:
+            receipt.update(receipt_only=True)
+            args = {**args, "field_hash": opened.get("receipt_field_hash") or args["field_hash"],
+                    "material": pending["scope"]["material"], "template": pending["scope"]["template"]}
         result = self.ledger.step("finish_upload", digest=digest, attachment=found, **args, **receipt)
         if path.exists():
             if png_hash(path) != digest:

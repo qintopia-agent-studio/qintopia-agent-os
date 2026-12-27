@@ -3,10 +3,10 @@ use super::*;
 
 pub(super) async fn manual_history() -> Result<()> {
     let f = configured(true).await?;
-    scenarios::application(&f, 0).await?;
     let pool = &f.welcome.pool;
-    let binding:Uuid=sqlx::query_scalar("SELECT binding_id FROM qintopia_agent_os.application_intake_states WHERE tenant_key=$1 AND record_ref='recArrival0'")
-        .bind(&f.tenant).fetch_one(pool).await?;
+    // Both routes must keep the same application resource across the move.
+    let binding:Uuid=sqlx::query_scalar("INSERT INTO qintopia_agent_os.business_property_bindings(tenant_key,scope_id,source_instance,property_id) VALUES($1,$2,$3,'fixture-property') RETURNING id")
+        .bind(&f.tenant).bind(scope(&f,0)).bind(f.seed["source"].as_str()).fetch_one(pool).await?;
     let current = context(&f, 0).await?;
     let app = id(&current["destination"]["application"]);
     let target_ref = target(&f, 0);
@@ -22,7 +22,24 @@ pub(super) async fn manual_history() -> Result<()> {
     .await?;
     tx.commit().await?;
     let state="UPDATE qintopia_agent_os.work_items SET metadata=jsonb_set(metadata,'{manual_welcome}',$2) WHERE id=$1";
-    for phase in ["preview", "formal"] {
+    for (stage, phase) in ["preview", "preview", "formal"].into_iter().enumerate() {
+        if stage == 1 {
+            // Leave a sent receipt on the original target before moving
+            // this same stay. The unrelated stay already lives in building 2.
+            event(
+                &f,
+                0,
+                "pms.stay.arrangement_changed",
+                "live",
+                StayState::Reserved,
+                Some("二栋"),
+            )
+            .await?;
+            assert_eq!(
+                context(&f, 0).await.unwrap_err().to_string(),
+                "arrival_phase_conflict"
+            );
+        }
         if phase == "formal" {
             event(
                 &f,
@@ -34,7 +51,7 @@ pub(super) async fn manual_history() -> Result<()> {
             )
             .await?;
         }
-        for status in ["sending", "unknown", "sent", "not_sent"] {
+        for status in ["not_sent", "sending", "unknown", "sent"] {
             let prior = json!({"status":status,"part":"image","tenant":f.tenant,"binding":binding,
                 "attempt":Uuid::new_v4(),"profile":"silaoshi","digest":digest(b"earlier"),
                 "receipt":(status=="sent").then(||digest(b"manual"))});
@@ -45,7 +62,12 @@ pub(super) async fn manual_history() -> Result<()> {
                 .await?;
             let result = context(&f, 0).await;
             if status == "not_sent" {
-                assert_eq!(result?["phase"], phase);
+                let ready = result?;
+                assert_eq!(ready["phase"], phase);
+                assert_eq!(
+                    ready["destination"]["target"],
+                    json!(target(&f, usize::from(stage != 0)))
+                );
             } else {
                 assert!(matches!(result,Err(e) if e.to_string()=="arrival_phase_conflict"));
                 assert_eq!(context(&f, 1).await?["phase"], "preview");
@@ -57,6 +79,48 @@ pub(super) async fn manual_history() -> Result<()> {
             .fetch_one(pool)
             .await?;
             assert_eq!(unchanged, prior);
+        }
+        if stage > 0 {
+            for n in [1, 0] {
+                sqlx::query(state)
+                    .bind(work)
+                    .bind(json!({"status":"sent","case_ref":case(&f,n)}))
+                    .execute(pool)
+                    .await?;
+                let result = context(&f, 0).await;
+                if n == 0 {
+                    assert_eq!(result.unwrap_err().to_string(), "arrival_phase_conflict");
+                } else {
+                    assert_eq!(result?["phase"], phase);
+                }
+            }
+        }
+    }
+    // The same application can later cover another stay. In that case
+    // legacy records on another target need an attributable image digest.
+    let artifact = card(&f, 0, false).await?;
+    let hash: String =
+        sqlx::query_scalar("SELECT content_hash FROM qintopia_agent_os.artifacts WHERE id=$1")
+            .bind(artifact)
+            .fetch_one(pool)
+            .await?;
+    let other: Uuid = sqlx::query_scalar(
+        "INSERT INTO qintopia_agent_os.welcome_cases(source_instance,property_id,order_id,stay_id,occupant_id,person_id,application_id)
+         SELECT source_instance,property_id,'other-order','other-stay',occupant_id,person_id,application_id
+         FROM qintopia_agent_os.welcome_cases WHERE id=$1 RETURNING id")
+        .bind(case(&f,0)).fetch_one(pool).await?;
+    for image in [hash.as_str(), "unrelated"] {
+        sqlx::query(state)
+            .bind(work)
+            .bind(json!({"status":"sent","digest":image}))
+            .execute(pool)
+            .await?;
+        let result = context(&f, 0).await;
+        if image == hash {
+            assert_eq!(result.unwrap_err().to_string(), "arrival_phase_conflict");
+        } else {
+            assert_ne!(other, case(&f, 0));
+            assert_eq!(result?["phase"], "formal");
         }
     }
     Ok(())
@@ -103,7 +167,13 @@ async fn settle_pre_upgrade_upload() -> Result<()> {
     .await?;
     assert_eq!(changed.rows_affected(), 1);
     assert!(call(args.clone()).await.is_err());
-    let pending = call(open.clone()).await?;
+    let mut replaced = open.clone();
+    replaced["material"] = json!(digest(b"replacement"));
+    replaced["template"] = json!("next-template");
+    let pending = call(replaced.clone()).await?;
+    assert_eq!(pending["work"], args["work"]);
+    assert_eq!(pending["receipt_material"], open["material"]);
+    assert_eq!(pending["receipt_template_hash"], digest(b"fixture-v10"));
     assert_eq!(pending["attempt"], claim["attempt"]);
     assert_eq!(pending["receipt_only"], true);
     args["operation"] = json!("finish_upload");
@@ -127,13 +197,44 @@ async fn settle_pre_upgrade_upload() -> Result<()> {
     assert_eq!(call(args.clone()).await?, settled);
     args["attachment"] = json!("other-card");
     assert!(call(args).await.is_err());
-    let next = call(open).await?;
+    let next = call(replaced.clone()).await?;
     assert_ne!(id(&next["work"]), old);
     assert!(next["upload_status"].is_null());
     assert_eq!(
         next["known_attachments"],
         json!([digest(b"simulated-old-card")])
     );
+    // Repeat on a versioned key with only a photo change. Consent
+    // and application revisions remain unchanged throughout.
+    replaced["work"] = next["work"].clone();
+    replaced["digest"] = json!(digest(b"second-png"));
+    replaced["operation"] = json!("register");
+    call(replaced.clone()).await?;
+    replaced["operation"] = json!("begin_upload");
+    let issued = call(replaced.clone()).await?;
+    let mut fresh = open.clone();
+    fresh["template"] = replaced["template"].clone();
+    let recovered = call(fresh.clone()).await?;
+    assert_eq!(recovered["receipt_only"], true);
+    assert_eq!(recovered["work"], next["work"]);
+    assert_eq!(recovered["attempt"], issued["attempt"]);
+    assert_eq!(recovered["receipt_material"], replaced["material"]);
+    replaced["attempt"] = recovered["attempt"].clone();
+    replaced["operation"] = json!("finish_upload");
+    replaced["attachment"] = json!("simulated-second");
+    replaced["receipt_only"] = json!(true);
+    let done = call(replaced.clone()).await?;
+    assert_eq!(done["historical"], true);
+    assert_eq!(call(replaced.clone()).await?, done);
+    replaced["operation"] = json!("open");
+    assert!(call(replaced).await.is_err());
+    let opened = call(fresh.clone()).await?;
+    assert_ne!(opened["work"], next["work"]);
+    assert!(opened["upload_status"].is_null());
+    fresh["work"] = opened["work"].clone();
+    fresh["digest"] = json!(digest(b"new-photo-card"));
+    fresh["operation"] = json!("register");
+    assert_eq!(call(fresh).await?["upload_status"], "prepared");
     sqlx::query(mode)
         .bind(&f.tenant)
         .bind("synthetic")

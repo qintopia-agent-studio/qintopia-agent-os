@@ -430,8 +430,9 @@ class ArrivalService:
                         raise ArrivalError("source_changed")
                     return fresh
 
-                def check_pair():
-                    fresh = current_attempt()
+                def check_pair(fresh=None):
+                    if fresh is None:
+                        fresh = current_attempt()
                     if formal and self.prepare_formal(fresh, grant, source) != formal:
                         raise ArrivalError("source_changed")
                     if paired:
@@ -476,8 +477,7 @@ class ArrivalService:
                         # Keep the original attempt and approved pair. Missing or
                         # revoked membership never enters this bounded retry.
                         refresh_attempt()
-                        if formal and self.prepare_formal(fresh, grant, source) != formal:
-                            raise ArrivalError("source_changed")
+                        check_pair(fresh)
                         check_final(fresh)
 
                 try:

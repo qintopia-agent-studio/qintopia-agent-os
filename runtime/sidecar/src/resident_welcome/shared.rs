@@ -52,6 +52,8 @@ struct Request {
     delivery_work: Option<Uuid>,
     #[serde(default)]
     internal_only: bool,
+    #[serde(default)]
+    receipt_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -212,24 +214,48 @@ pub(super) async fn check_manual_history(
     tenant: &str,
     application: Uuid,
     target: Uuid,
+    case: Uuid,
 ) -> Result<()> {
-    let bindings: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT b.id FROM qintopia_agent_os.business_property_bindings b
-         JOIN qintopia_agent_os.welcome_targets t
-           ON t.source_instance=b.source_instance AND t.property_id=b.property_id
-         WHERE b.tenant_key=$1 AND t.id=$2",
+    // Manual sends required exactly one case in the property. When more
+    // stays have since been linked, use the original image binding only
+    // if it distinguishes this stay. Retired building targets still count.
+    let conflict: bool = sqlx::query_scalar(
+        "WITH history AS (
+           SELECT t.id AS target, p.part, w.metadata->'manual_welcome' AS claim
+           FROM qintopia_agent_os.welcome_targets current
+           JOIN qintopia_agent_os.business_property_bindings b
+             ON b.source_instance=current.source_instance AND b.property_id=current.property_id
+           JOIN qintopia_agent_os.welcome_targets t
+             ON t.source_instance=b.source_instance AND t.property_id=b.property_id AND t.kind='building'
+           CROSS JOIN (VALUES ('image'),('text')) p(part)
+           JOIN qintopia_agent_os.work_items w ON w.idempotency_key=
+             concat('manual-welcome/',b.id,'/',$2::uuid,'/',t.id,'/',p.part)
+           WHERE b.tenant_key=$1 AND current.id=$3 AND w.metadata ? 'manual_welcome'
+        ), stays AS (
+           SELECT c.id FROM qintopia_agent_os.welcome_cases c
+           JOIN qintopia_agent_os.welcome_targets t
+             ON c.source_instance=t.source_instance AND c.property_id=t.property_id
+           WHERE t.id=$3 AND c.application_id=$2
+        )
+        SELECT EXISTS(SELECT 1 FROM history h
+          WHERE h.claim->>'status' IS DISTINCT FROM 'not_sent'
+          AND CASE WHEN h.claim ? 'case_ref' THEN h.claim->>'case_ref'=$4::uuid::text
+              ELSE h.target=$3 OR NOT EXISTS (SELECT 1 FROM stays WHERE id<>$4)
+                OR (h.part='image' AND (
+                    SELECT bool_and(ab.case_id=$4) FROM qintopia_agent_os.welcome_artifact_bindings ab
+                    JOIN qintopia_agent_os.artifacts a ON a.id=ab.artifact_id
+                    JOIN stays ON stays.id=ab.case_id
+                    WHERE ab.application_id=$2 AND a.artifact_type='welcome_card'
+                      AND a.content_hash=h.claim->>'digest'))
+              END)",
     )
     .bind(tenant)
+    .bind(application)
     .bind(target)
-    .fetch_all(&mut **tx)
+    .bind(case)
+    .fetch_one(&mut **tx)
     .await?;
-    for binding in bindings {
-        for part in ["image", "text"] {
-            if let Some(status) = manual::existing(tx, binding, application, target, part).await? {
-                ensure!(status == "not_sent", "arrival_phase_conflict");
-            }
-        }
-    }
+    ensure!(!conflict, "arrival_phase_conflict");
     Ok(())
 }
 

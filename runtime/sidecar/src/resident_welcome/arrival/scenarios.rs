@@ -1467,7 +1467,12 @@ async fn prepared_before_consent_change() -> Result<()> {
     ] {
         let mut other = open.clone();
         other[key] = json!(value);
-        assert_eq!(call(other).await.unwrap_err().to_string(), "source_changed");
+        let pending = call(other.clone()).await?;
+        assert_eq!(pending["receipt_only"], true);
+        assert_eq!(pending["work"], current["work"]);
+        assert_eq!(pending["attempt"], permit["attempt"]);
+        other["profile"] = json!("intake");
+        assert!(call(other).await.is_err());
     }
     // A restarted host knows only the application. It must recover the
     // same attempt from open, without gaining another upload or send.

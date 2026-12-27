@@ -66,11 +66,15 @@ class ServiceTests(unittest.TestCase):
                 if len(receipts) == 1:
                     raise TimeoutError
                 self.assertEqual(data["field_hash"], "1"*64)
+                self.assertEqual(data["material"], "1"*64)
+                self.assertEqual(data["template"], "fixture-v1")
+                self.assertTrue(data["receipt_only"])
             result = original(operation, **data)
             if operation == "begin_upload":
                 claims.append(result["attempt"])
             if operation == "open" and claims:
-                result.update(receipt_only=True, attempt=claims[0], receipt_field_hash="1"*64)
+                result.update(receipt_only=True, attempt=claims[0], receipt_field_hash="1"*64,
+                              receipt_material="1"*64, receipt_template_hash=hashlib.sha256(b"fixture-v1").hexdigest())
             if operation == "finish_upload":
                 result["historical"] = True
             return result
@@ -79,7 +83,10 @@ class ServiceTests(unittest.TestCase):
             self.service.card(args, source, self.spool / "verified.png", lambda *_: None)
         with self.assertRaises(TimeoutError):
             run()
-        self.service = WelcomeCardService(self.ledger, self.provider, self.render, self.provider, self.spool, "fixture-v1")
+        self.service = WelcomeCardService(self.ledger, self.provider, self.render, self.provider, self.spool, "fixture-v2")
+        source = dict(source, revision="4"*64)
+        self.provider.read = Mock(return_value=source)
+        args.update(material=source["revision"], template="fixture-v2")
         saved = self.provider.images
         self.provider.images = {}
         with self.assertRaisesRegex(WelcomeError, "attachment_needs_review"):
@@ -88,6 +95,7 @@ class ServiceTests(unittest.TestCase):
         with self.assertRaisesRegex(WelcomeError, "source_changed"):
             run()
         self.assertEqual(receipts, claims * 2)
+        self.assertEqual((args["material"], args["template"]), ("4"*64, "fixture-v2"))
         self.assertEqual((self.provider.uploads, self.provider.appends, self.ledger.status), (1, 1, "registered"))
         self.assertFalse(list(self.spool.glob("*.media.json")))
         self.assertFalse(self.provider.sends)

@@ -51,6 +51,35 @@ async fn current_archive(
         "{base}/{}/{}",
         source["revision"], source["consent_version"]
     );
+    // A restart can observe a different photo or template. Recover only the
+    // original uploader's in-flight work in this cell, never a new upload.
+    // receipt_basis checks the complete old key against the submitted journal.
+    if r.operation == "open" {
+        let pending: Option<String> = sqlx::query_scalar(
+            "SELECT idempotency_key FROM qintopia_agent_os.work_items
+             WHERE work_item_type='welcome_card' AND status='processing'
+               AND target_agent='silaoshi' AND capability_key='resident_welcome.coordinate'
+               AND metadata->'internal_card' @> $1 AND NOT starts_with(idempotency_key,$2)
+             LIMIT 1 FOR SHARE",
+        )
+        .bind(
+            json!({"binding":scope.binding,"application":app,"resource":r.resource,
+                    "profile":r.profile,"status":"uploading"}),
+        )
+        .bind(&base)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if let Some(old) = pending {
+            ensure!(
+                old.starts_with(&format!(
+                    "internal-card/{}/{app}/{}/",
+                    scope.binding, r.resource
+                )),
+                "artifact_conflict"
+            );
+            return Ok((app, old, source));
+        }
+    }
     // Existing jobs from before versioned keys retain their work and media
     // receipts. Never bypass an unresolved upload by opening another work.
     let prior = sqlx::query(
@@ -100,6 +129,7 @@ async fn current_archive(
         if completed && (older || (legacy && (now != (1, 1) || saved["receipt_only"] == true))) {
             continue;
         }
+        ensure!(saved["receipt_only"] != true, "source_changed");
         // A restart loses the attempt in memory. The original uploader may
         // recover it only to read back a previously submitted attachment.
         let recover = (legacy
@@ -211,8 +241,14 @@ async fn receipt_basis(
             && (1..=now.1).contains(&consent),
         "artifact_conflict"
     );
-    let historical =
-        (revision, consent) != now || row.get::<String, _>("field_hash") != r.field_hash;
+    ensure!(
+        !r.receipt_only || card["status"] == "uploading" || card["receipt_only"] == true,
+        "artifact_conflict"
+    );
+    let historical = r.receipt_only
+        || card["receipt_only"] == true
+        || (revision, consent) != now
+        || row.get::<String, _>("field_hash") != r.field_hash;
     Ok((app, key, source.clone(), historical))
 }
 
@@ -244,15 +280,30 @@ pub(super) async fn archive(
     };
     let row=sqlx::query("SELECT metadata->'internal_card' AS state FROM qintopia_agent_os.work_items
         WHERE id=$1 AND idempotency_key=$2 AND work_item_type='welcome_card' AND status IN ('processing','completed') FOR UPDATE")
-        .bind(work).bind(key).fetch_optional(&mut **tx).await?.ok_or_else(||anyhow!("source_changed"))?;
+        .bind(work).bind(&key).fetch_optional(&mut **tx).await?.ok_or_else(||anyhow!("source_changed"))?;
     let mut state = row.get::<Option<Value>, _>("state").unwrap_or(Value::Null);
     if r.operation == "open" {
         let known = known_attachments(tx, scope, app, &r.resource).await?;
         let attempt = (state["status"] == "uploading" && state["profile"] == r.profile)
             .then(|| state["attempt"].clone());
         let receipt_only = attempt.is_some() && state["source"] != source;
+        let mut original = key.split('/').skip(4);
+        let (material, template) = (original.next(), original.next());
+        if receipt_only {
+            ensure!(
+                material.is_some_and(sha)
+                    && template.is_some_and(sha)
+                    && state["digest"].as_str().is_some_and(sha)
+                    && state["attempt"]
+                        .as_str()
+                        .is_some_and(|id| Uuid::parse_str(id).is_ok()),
+                "artifact_conflict"
+            );
+        }
         return Ok(
             json!({"work":work,"attempt":attempt,"receipt_only":receipt_only,
+                   "receipt_material":receipt_only.then_some(material),
+                   "receipt_template_hash":receipt_only.then_some(template),
                    "receipt_field_hash":receipt_only.then(|| state["source"]["field_hash"].clone()),
                    "known_attachments":known,"digest":state["digest"],"upload_status":state["status"],"token_hash":state["token_hash"]}),
         );
@@ -298,7 +349,7 @@ pub(super) async fn archive(
                 state["token_hash"].is_null() || state["token_hash"] == token_hash,
                 "artifact_conflict"
             );
-            if historical && source.is_null() {
+            if historical && (source.is_null() || r.receipt_only) {
                 state["receipt_only"] = json!(true);
             }
             state["status"] = json!("registered");

@@ -75,6 +75,9 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
     async def test_second_expiry_after_member_refresh_stops_submission(self):
         await self.formal_after_cdn(22, stop="expired")
 
+    async def test_text_limit_shrinks_during_last_refresh(self):
+        await self.formal_after_cdn(22, stop="budget")
+
     async def formal_after_cdn(self, context_seconds, member_first=False, stop=None):
         from test_arrival import CASE, Source, TOKEN, context
 
@@ -119,6 +122,8 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
                     delay("refresh", 5)
                     if stop == "left":
                         self.rooms = []
+                    if stop == "budget":
+                        self.adapter.qiwe.max_reply_chars = 2
                 observed = elapsed
                 return {"refreshed": True, "basis_hash": state["basis_hash"]}
             if operation == "finish":

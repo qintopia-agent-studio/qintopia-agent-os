@@ -215,6 +215,7 @@ pub(super) async fn start(
             return Ok(json!({"status":"needs_review"}));
         }
     }
+    let mut case_ref = None;
     if part != "notice" {
         ensure!(row.get::<bool, _>("consent_active"), "permission_denied");
         if governed {
@@ -232,6 +233,7 @@ pub(super) async fn start(
                 "case_not_ready"
             );
             if matches!(part, "image" | "text") {
+                case_ref = Some(cases[0]);
                 let card = sqlx::query("SELECT a.content_hash FROM qintopia_agent_os.artifacts a
                 JOIN qintopia_agent_os.welcome_artifact_bindings ab ON ab.artifact_id=a.id AND ab.revoked_at IS NULL
                 JOIN qintopia_agent_os.welcome_cases c ON c.id=ab.case_id AND c.version=ab.case_version
@@ -285,8 +287,11 @@ pub(super) async fn start(
         }
     }
     let attempt = Uuid::new_v4();
-    let claim = json!({"attempt":attempt,"tenant":scope.tenant,"binding":scope.binding,"profile":r.profile,
+    let mut claim = json!({"attempt":attempt,"tenant":scope.tenant,"binding":scope.binding,"profile":r.profile,
                        "evidence":message,"digest":r.content_hash,"part":part,"status":"sending"});
+    if let Some(case) = case_ref {
+        claim["case_ref"] = json!(case);
+    }
     sqlx::query("UPDATE qintopia_agent_os.work_items SET status='processing',metadata=jsonb_set(metadata,'{manual_welcome}',$2) WHERE id=$1")
         .bind(work).bind(claim).execute(&mut **tx).await?;
     audit(

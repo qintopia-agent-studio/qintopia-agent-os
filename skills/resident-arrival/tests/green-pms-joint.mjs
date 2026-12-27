@@ -96,8 +96,23 @@ try {
   });
   finished = new Promise((resolve, reject) => {
     receiver.once("error", reject);
-    receiver.once("exit", (code) => resolve(code));
+    receiver.once("close", (code) => resolve(code));
   });
+  function checkReceiver(stage) {
+    const reason = receiver.signalCode ?? receiver.exitCode;
+    if (reason !== null)
+      throw Error(`receiver exited (${reason}) before ${stage}\n${output}`);
+  }
+  async function milestone(name) {
+    await until(
+      () => {
+        checkReceiver(name);
+        return output.includes(name);
+      },
+      `timed out waiting for ${name}`,
+      60000
+    );
+  }
   const ready = async () => {
     for (let i = 0; i < 600; i++) {
       const up = await new Promise((resolve) => {
@@ -108,8 +123,8 @@ try {
           resolve(true);
         });
       });
+      checkReceiver("readiness");
       if (up) return;
-      if (receiver.exitCode !== null) throw Error("receiver exited before readiness");
       await delay(100);
     }
     throw Error("receiver startup timeout");
@@ -118,19 +133,10 @@ try {
   await pms.resume();
   await pms.startWorker(proxy.ca);
   // Check in only after Agent OS has read and confirmed this booking.
-  for (let i = 0; i < 600 && !output.includes("ARRIVAL_JOINT_PREVIEW_READY"); i++) {
-    if (receiver.exitCode !== null) break;
-    await delay(100);
-  }
-  assert.match(output, /ARRIVAL_JOINT_PREVIEW_READY/);
+  await milestone("ARRIVAL_JOINT_PREVIEW_READY");
   const checkedIn = await pms.command("CHECK_IN", { orderId: receipt.result.orderId });
   await checkedIn.replay();
-  await until(
-    () => output.includes("ARRIVAL_JOINT_FOUR_RECEIPTS") || receiver.exitCode !== null,
-    "timed out waiting for the first four receipts",
-    60000
-  );
-  assert.match(output, /ARRIVAL_JOINT_FOUR_RECEIPTS/);
+  await milestone("ARRIVAL_JOINT_FOUR_RECEIPTS");
   const { rows } = await pms.owner.query(
     "SELECT event_id, body, body::jsonb->>'event_type' AS kind FROM integration_published_events WHERE body::jsonb->>'aggregate_id'=$1 ORDER BY publish_seq",
     [receipt.result.orderId]
@@ -191,7 +197,11 @@ try {
   assert.match(ack.receipt_id, /^[0-9a-f-]{36}$/);
   // The receiver will only resume for the original inbox receipt UUID.
   await writeFile(path.join(temp, ack.receipt_id + ".replayed"), "", { flag: "wx" });
-  assert.equal(await finished, 0, output);
+  assert.equal(
+    await finished,
+    0,
+    `receiver stopped (${receiver.signalCode ?? receiver.exitCode})\n${output}`
+  );
   assert.match(output, /1 passed; 0 failed/);
   assert.match(output, /ARRIVAL_JOINT_REPLAY_UNCHANGED/);
 
@@ -222,7 +232,8 @@ try {
     "PMS booking and check-in, signed delivery, signed duplicate acknowledged, independent Erhua readback and four unchanged simulated QiWe receipts passed"
   );
 } finally {
-  if (receiver && receiver.exitCode === null) receiver.kill();
+  if (receiver && receiver.exitCode === null && receiver.signalCode === null)
+    receiver.kill();
   await finished;
   await pms?.close();
   await proxy?.close();
