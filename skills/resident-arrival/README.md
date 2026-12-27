@@ -178,6 +178,9 @@ pnpm test:harness
 RUSTUP_TOOLCHAIN=1.96.0 pnpm test:business -- --feature resident-arrival
 ```
 
+更新验收记录后依次运行 `pnpm format:check` 和
+`pnpm lint:md`。带链接的长行可改用文末引用并拆分段落。
+
 统一验收入口创建并清理本次专用 PostgreSQL，精确选择数据库场景，另执行工具／服务测试。不把默认编译中被条件排除的数据库测试或零匹配当作通过。
 
 数据库场景只连接显式配置的 loopback
