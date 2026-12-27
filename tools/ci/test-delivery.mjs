@@ -925,9 +925,18 @@ try {
       assert.ok(prepare(base, head, 12100).gaps.length >= 5);
       fs.symlinkSync("worker.rs", "runtime/test/link.rs");
       fs.writeFileSync("runtime/test/secret.py", "excluded material");
-      const excluded = prepare(base, snapshot(), 160000);
+      const prior = snapshot();
+      const excluded = prepare(base, prior, 160000);
       assert.equal(excluded.gaps.length, 2);
       assert.ok(!JSON.stringify(excluded.requests).includes("excluded material"));
+      for (const id of [1, 2, 3, 4])
+        fs.writeFileSync(`runtime/test/worker${id}.rs`, "x".repeat(80000));
+      const balanced = prepare(prior, snapshot(), 160000);
+      assert.deepEqual(
+        balanced.requests.map((r) => r.main.length),
+        [1, 1, 1, 1]
+      );
+      assert.ok(!balanced.gaps.some((g) => g.includes("主审超限")));
     } finally {
       process.chdir(root);
     }

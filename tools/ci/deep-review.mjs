@@ -111,13 +111,11 @@ const instructions = ([name, , focus]) => `你是只读代码评审员，专项�
 function references(head, main, gaps, name) {
   const names = new Set();
   for (const { diff } of main) {
-    for (const [, symbol] of diff.matchAll(/\b([a-zA-Z_]\w{5,79})\s*\(/g)) {
-      if (
-        !/^(function|assert|return|require|String|Number|format|append|expect|unwrap|collect)$/.test(
-          symbol
-        )
-      )
-        names.add(symbol);
+    for (const line of diff.split("\n")) {
+      if (!/^[+-]/.test(line)) continue;
+      for (const [, symbol] of line.matchAll(/(?<![.\w])([a-zA-Z_]\w{9,79})\s*\(/g)) {
+        if (symbol.includes("_") || /[a-z][A-Z]/.test(symbol)) names.add(symbol);
+      }
     }
   }
   if (!names.size) return new Set();
@@ -131,9 +129,9 @@ function references(head, main, gaps, name) {
       "-I",
       "-l",
       "-z",
-      "-w",
-      "-F",
-      ...[...names].flatMap((n) => ["-e", n]),
+      "-E",
+      "-e",
+      `(^|[^.[:alnum:]_])(${[...names].join("|")})[[:blank:]]*\\(`,
       head,
       "--",
       "*.rs",
@@ -182,9 +180,23 @@ export function prepare(base, head, limit) {
     gaps.push(`无法安全取材：${path}`);
   }
   const groups = lanes.map(() => []);
-  for (const item of changes) {
-    const index = lanes.findIndex(([, re]) => re.test(item.path));
-    groups[index < 0 ? 3 : index].push(item);
+  const available = lanes.map(
+    (lane) =>
+      limit - reserve - byteSize({ role: "system", content: instructions(lane) }) - 1024
+  );
+  const ranked = changes
+    .map((item) => ({ item, size: byteSize(item) + 1 }))
+    .sort((a, b) => b.size - a.size);
+  for (const { item, size } of ranked) {
+    const preferred = lanes.findIndex(([, re]) => re.test(item.path));
+    const largest = available.indexOf(Math.max(...available));
+    const index = preferred >= 0 && available[preferred] >= size ? preferred : largest;
+    if (available[index] < size) {
+      gaps.push(`主审超限：${item.path}`);
+      continue;
+    }
+    groups[index].push(item);
+    available[index] -= size;
   }
   const tree = git("ls-tree", "-rz", head)
     .split("\0")
@@ -197,9 +209,9 @@ export function prepare(base, head, limit) {
     if (!primary.length) continue;
     const [name] = lanes[i];
     const system = { role: "system", content: instructions(lanes[i]) };
-    const main = [],
+    const main = primary,
       related = [];
-    let left = limit - reserve - byteSize(system) - 1024;
+    let left = available[i];
     function add(list, item) {
       const bytes = byteSize(item) + 1;
       if (bytes > left) return false;
@@ -207,9 +219,6 @@ export function prepare(base, head, limit) {
       list.push(item);
       return true;
     }
-    for (const item of primary)
-      if (!add(main, item)) gaps.push(`${name} 主审超限：${item.path}`);
-    if (!main.length) continue;
     const dirs = new Set(main.map((f) => posix.dirname(f.path)));
     const packages = new Set(main.map((f) => packageOf(f.path)));
     const tokens = new Set(
@@ -241,16 +250,18 @@ export function prepare(base, head, limit) {
     for (const path of [...tree].sort((a, b) => score(a) - score(b))) {
       const own = main.find((f) => f.path === path);
       if (changed.has(path) && (!own || /^new file mode /m.test(own.diff))) continue;
-      const sibling = dirs.has(posix.dirname(path));
+      const sibling =
+        dirs.has(posix.dirname(path)) &&
+        /\/(?:mod\.rs|__init__\.py|tests?\.|README\.md)/.test(path);
       if (
         !own &&
         !linked(path) &&
         !sibling &&
-        !(packages.has(packageOf(path)) && path.endsWith("/README.md"))
+        !(packages.has(packageOf(path)) && path === packageOf(path) + "/README.md")
       )
         continue;
       try {
-        const item = source(head, path);
+        const item = left > 128 && source(head, path);
         if (item && add(related, item)) continue;
       } catch {
         /* Report missing evidence, not its contents. */
