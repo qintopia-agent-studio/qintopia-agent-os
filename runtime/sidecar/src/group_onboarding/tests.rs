@@ -111,6 +111,7 @@ fn context<'a>(known: &'a KnownGroups<'a>) -> Context<'a> {
         source_hash: known.source_hash,
         guid: GUID,
         receiver: BOT,
+        name_encoding: NameEncoding::Plain,
         known: Some(known),
     }
 }
@@ -165,7 +166,7 @@ fn joined_created_and_observed_are_exact_deduplicated_and_private() {
         ],
         Some(7),
     );
-    let mut joined = room(ROOM, "6K+75Lmm576k");
+    let mut joined = room(ROOM, "读书群");
     joined["roomId"] = json!(18014398509481985_u64);
     let mut made = room("created", "内部书友");
     made["roomExtType"] = json!(0);
@@ -250,7 +251,8 @@ fn compound_filters_followup_and_ambiguous_names_never_select_by_name() {
         .unwrap()
         .push(json!({"userId":"third"}));
     rows[2]["roomExtType"] = json!(99);
-    rows[2]["roomCreateTime"] = Value::Null;
+    // A known date separates this group even though its kind and count are missing.
+    rows[2]["roomCreateTime"] = json!(1735693200);
     rows[2]["roomMemberCount"] = json!(120);
     rows[3]["roomExtType"] = json!(0);
     rows[4]["roomName"] = json!("读书社 内测");
@@ -705,6 +707,34 @@ fn cursor_cycles_and_partial_failures_do_not_claim_absence() {
         .unwrap();
     assert_eq!(current.groups[0].group.members, None);
     assert_ne!(current.groups[0].choice, prior.groups[1].choice);
+
+    // A malformed reported count is conflicting evidence, not an absent field.
+    io.expect(
+        "/room/getRoomList",
+        json!({"limit":100,"nextStartIndex":0}),
+        json!({"hasMore":0,"roomCount":2,"roomList":[
+            {"roomId":ROOM,"roomMemberCount":"112"},
+            {"roomId":"negative","roomMemberCount":-1}
+        ]}),
+    );
+    io.sessions(0, vec![], None);
+    io.details(
+        &[ROOM, "negative"],
+        vec![room(ROOM, "读书"), room("negative", "观影")],
+    );
+    let uncertain = dir
+        .search(
+            &ctx,
+            Search {
+                max_members: Some(10),
+                ..Search::default()
+            },
+            &mut io,
+        )
+        .unwrap();
+    assert!(uncertain.groups.is_empty());
+    assert_eq!(uncertain.filter_unknown, 2);
+    assert!(uncertain.coverage.created_incomplete);
     io.complete();
 }
 
@@ -807,5 +837,252 @@ fn bounded_detail_reads_are_separate_from_display_pages() {
     }
     let limited = dir.search(&ctx, Search::default(), &mut io).unwrap();
     assert!(limited.coverage.limit_reached && limited.can_advance);
+    io.complete();
+}
+
+#[test]
+fn missing_evidence_does_not_distinguish_namesakes() {
+    let src = source();
+    let bound = HashSet::new();
+    let known = known(&src, &bound);
+    let ctx = context(&known);
+    let mut dir = Directory::default();
+    let mut io = Script::default();
+    io.login();
+    for (field, value) in [
+        ("roomMemberCount", json!(12)),
+        ("roomExtType", json!(9)),
+        ("roomCreateTime", Value::Null),
+    ] {
+        let mut ambiguous = room("other", "长桌");
+        ambiguous[field] = value;
+        io.created(0, &[ROOM, "other"], None);
+        io.sessions(0, vec![], None);
+        io.details(&[ROOM, "other"], vec![room(ROOM, "长桌"), ambiguous]);
+        let page = dir.search(&ctx, Search::default(), &mut io).unwrap();
+        assert_eq!(page.groups.len(), 2);
+        assert!(page.groups.iter().all(|g| g.same_name));
+        for i in 0..2 {
+            assert!(matches!(
+                dir.verify(&ctx, select(&page, i), &mut io),
+                Err(Error::Indistinguishable)
+            ));
+        }
+    }
+    io.complete();
+}
+
+#[test]
+fn previous_page_count_corrections_do_not_skip_unseen_matches() {
+    let src = source();
+    let bound = HashSet::new();
+    let known = known(&src, &bound);
+    let ctx = context(&known);
+    let owned: Vec<_> = (1..=11).map(|i| i.to_string()).collect();
+    let ids: Vec<_> = owned.iter().map(String::as_str).collect();
+    for combined in [true, false] {
+        let mut dir = Directory::default();
+        let mut io = Script::default();
+        io.login();
+        io.created(0, &ids, Some(12));
+        io.sessions(0, vec![], None);
+        for chunk in ids.chunks(10) {
+            io.details(
+                chunk,
+                chunk
+                    .iter()
+                    .map(|id| room(id, &format!("楼栋{id}")))
+                    .collect(),
+            );
+        }
+        let first = dir
+            .search(
+                &ctx,
+                Search {
+                    max_members: Some(10),
+                    ..Search::default()
+                },
+                &mut io,
+            )
+            .unwrap();
+        assert_eq!(first.groups.len(), 10);
+        let offset = first.next_offset.unwrap();
+        io.expect(
+            "/room/getRoomList",
+            json!({"limit":100,"nextStartIndex":12}),
+            json!({"hasMore":0,"roomCount":1,"roomList":[{"roomId":"2","roomMemberCount":100}]}),
+        );
+        if !combined {
+            dir.search(
+                &ctx,
+                Search {
+                    snapshot: Some(first.snapshot),
+                    advance: true,
+                    ..Search::default()
+                },
+                &mut io,
+            )
+            .unwrap();
+        }
+        let last = dir
+            .search(
+                &ctx,
+                Search {
+                    snapshot: Some(first.snapshot),
+                    advance: combined,
+                    offset,
+                    max_members: Some(10),
+                    ..Search::default()
+                },
+                &mut io,
+            )
+            .unwrap();
+        assert_eq!(last.filter_unknown, 1);
+        assert_eq!(last.groups.len(), 1);
+        assert_eq!(last.groups[0].group.name, "楼栋11");
+        assert_eq!(last.next_offset, None);
+        io.complete();
+    }
+}
+
+#[test]
+fn full_snapshot_still_reconciles_later_rows_in_the_received_batch() {
+    let src = source();
+    let bound = HashSet::new();
+    let observed: Vec<_> = (1..=1999).map(|i| i.to_string()).collect();
+    let known = KnownGroups {
+        observed: &observed,
+        ..known(&src, &bound)
+    };
+    let ctx = context(&known);
+    let mut dir = Directory::default();
+    let mut io = Script::default();
+    io.login();
+    io.created(0, &[ROOM], Some(15));
+    io.sessions(0, vec![], None);
+    let ids: Vec<_> = std::iter::once(ROOM)
+        .chain(observed.iter().map(String::as_str))
+        .collect();
+    let mut snapshot = None;
+    let mut old = None;
+    for batch in ids.chunks(40) {
+        for chunk in batch.chunks(10) {
+            let rows = if chunk.contains(&ROOM) {
+                vec![room(ROOM, "先前展示")]
+            } else {
+                vec![]
+            };
+            io.details(chunk, rows);
+        }
+        let page = dir
+            .search(
+                &ctx,
+                Search {
+                    snapshot,
+                    advance: snapshot.is_some(),
+                    ..Search::default()
+                },
+                &mut io,
+            )
+            .unwrap();
+        snapshot = Some(page.snapshot);
+        old.get_or_insert_with(|| select(&page, 0));
+    }
+    io.expect(
+        "/room/getRoomList",
+        json!({"limit":100,"nextStartIndex":15}),
+        json!({"hasMore":1,"nextStartIndex":16,"roomCount":2,
+            "roomList":[{"roomId":"overflow"},{"roomId":ROOM,"roomMemberCount":100}]}),
+    );
+    let page = dir
+        .search(
+            &ctx,
+            Search {
+                snapshot,
+                advance: true,
+                ..Search::default()
+            },
+            &mut io,
+        )
+        .unwrap();
+    assert!(page.coverage.limit_reached && !page.can_advance);
+    assert_eq!(page.groups.len(), 1);
+    assert_eq!(page.groups[0].group.members, None);
+    assert!(matches!(
+        dir.verify(&ctx, old.unwrap(), &mut io),
+        Err(Error::Stale)
+    ));
+    io.complete();
+}
+
+#[test]
+fn room_titles_follow_the_trusted_encoding_not_a_content_guess() {
+    let src = source();
+    let bound = HashSet::new();
+    let known = known(&src, &bound);
+    let ctx = context(&known);
+    let mut dir = Directory::default();
+    let mut io = Script::default();
+    io.login();
+    io.created(0, &["plain", "zeros"], None);
+    io.sessions(0, vec![], None);
+    io.details(
+        &["plain", "zeros"],
+        vec![room("plain", "YWJj"), room("zeros", "AAAA")],
+    );
+    let page = dir.search(&ctx, Search::default(), &mut io).unwrap();
+    assert_eq!(page.groups.len(), 2);
+    assert_eq!(page.groups[0].group.name, "YWJj");
+    assert_eq!(page.groups[1].group.name, "AAAA");
+    let search = Search {
+        snapshot: Some(page.snapshot),
+        name_contains: Some("YWJj".into()),
+        ..Search::default()
+    };
+    let exact = dir.search(&ctx, search, &mut io).unwrap();
+    assert_eq!(exact.groups.len(), 1);
+    io.details(&["plain"], vec![room("plain", "YWJj")]);
+    assert_eq!(
+        dir.verify(&ctx, select(&exact, 0), &mut io)
+            .unwrap()
+            .group
+            .name,
+        "YWJj"
+    );
+
+    let encoded = Context {
+        name_encoding: NameEncoding::Base64Utf8,
+        ..ctx
+    };
+    assert!(matches!(
+        dir.verify(&encoded, select(&page, 0), &mut io),
+        Err(Error::Stale)
+    ));
+    let ids = ["plain", "chinese", "malformed", "controls", "invalid-utf8"];
+    io.created(0, &ids, None);
+    io.sessions(0, vec![], None);
+    io.details(
+        &ids,
+        vec![
+            room("plain", "YWJj"),
+            room("chinese", "6K+75Lmm576k"),
+            room("malformed", "明文不可回退"),
+            room("controls", "AAAA"),
+            room("invalid-utf8", "////"),
+        ],
+    );
+    let page = dir.search(&encoded, Search::default(), &mut io).unwrap();
+    assert_eq!(page.groups.len(), 2);
+    assert_eq!(page.groups[0].group.name, "abc");
+    assert_eq!(page.groups[1].group.name, "读书群");
+    assert_eq!(page.coverage.unverified, 3);
+    io.details(&["chinese"], vec![room("chinese", "6K+75Lmm576k")]);
+    assert_eq!(
+        dir.verify(&encoded, select(&page, 1), &mut io)
+            .unwrap()
+            .group
+            .name,
+        "读书群"
+    );
     io.complete();
 }

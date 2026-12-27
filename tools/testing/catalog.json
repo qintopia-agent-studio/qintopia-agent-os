@@ -476,6 +476,90 @@
           }
         },
         {
+          "id": "group-onboarding/unknown-namesakes",
+          "name": "同名群缺一侧证据不能直接选定",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/group_onboarding/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "group_onboarding::tests::missing_evidence_does_not_distinguish_namesakes",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": ["双方已核实的区分字段和复核准入"],
+            "simulated": ["私聊权限上下文、模型参数和 QiWe 只读响应"]
+          }
+        },
+        {
+          "id": "group-onboarding/stable-page",
+          "name": "补查改正人数后翻页不漏原末项",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/group_onboarding/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "group_onboarding::tests::previous_page_count_corrections_do_not_skip_unseen_matches",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": ["组合与分步补查下的稳定翻页位置"],
+            "simulated": ["私聊权限上下文、模型参数和 QiWe 只读响应"]
+          }
+        },
+        {
+          "id": "group-onboarding/capped-batch",
+          "name": "目录达到上限后仍核对已收到的冲突证据",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/group_onboarding/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "group_onboarding::tests::full_snapshot_still_reconciles_later_rows_in_the_received_batch",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": ["数量上限、批内旧群复核及选项作废"],
+            "simulated": ["私聊权限上下文、模型参数和 QiWe 只读响应"]
+          }
+        },
+        {
+          "id": "group-onboarding/room-encoding",
+          "name": "明文与编码群名依据可信渠道契约区分",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/group_onboarding/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "group_onboarding::tests::room_titles_follow_the_trusted_encoding_not_a_content_guess",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": ["群名处理与编码方式变化后的引用失效"],
+            "simulated": ["私聊权限上下文、模型参数和 QiWe 只读响应"]
+          }
+        },
+        {
           "id": "group-onboarding/batches",
           "name": "渠道补查与结果翻页分别受限",
           "aliases": [],

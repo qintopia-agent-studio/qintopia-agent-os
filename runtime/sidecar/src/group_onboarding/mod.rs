@@ -21,6 +21,13 @@ const MAX_PAGES: usize = 32;
 const BATCH_SIZE: usize = 10;
 const BATCHES_PER_TURN: usize = 4;
 
+/// The trusted channel must declare its wire format. No automatic detection.
+#[derive(Clone, Copy, serde::Serialize)]
+pub enum NameEncoding {
+    Plain,
+    Base64Utf8,
+}
+
 /// Server-only data, rebuilt from the trusted turn, active access and tool policy
 /// on every call. No model-authored role, account, binding or session fields.
 pub struct Context<'a> {
@@ -32,6 +39,7 @@ pub struct Context<'a> {
     pub revision: &'a str,
     pub guid: &'a str,
     pub receiver: &'a str,
+    pub name_encoding: NameEncoding,
     pub known: Option<&'a KnownGroups<'a>>,
 }
 
@@ -65,6 +73,7 @@ impl Context<'_> {
                 self.actor_hash,
                 self.source_hash,
                 self.revision,
+                self.name_encoding,
                 self.known.is_some()
             ])
             .to_string()
@@ -179,8 +188,7 @@ impl Snapshot {
             if !valid_id(&id) {
                 self.coverage.unverified += 1;
             } else if let Some(size) = self.seen.get_mut(&id) {
-                if let Some(n) = listed {
-                    size.record(n);
+                if size.record(listed) {
                     // A later page can contradict a group already shown to the owner.
                     if let Some(room) = self.verified.iter_mut().find(|r| r.room_id == id) {
                         if size.reconcile(&mut room.group) {
@@ -194,12 +202,10 @@ impl Snapshot {
                     self.coverage.limit_reached = true;
                     self.created.next = None;
                     self.sessions.next = None;
-                    break;
+                    // Reconcile later rows already received for existing choices.
+                    continue;
                 }
-                self.seen.insert(
-                    id.clone(),
-                    listed.map_or(ListedSize::Missing, ListedSize::Reported),
-                );
+                self.seen.insert(id.clone(), listed);
                 self.pending.push_back(id);
             }
         }
@@ -232,7 +238,7 @@ impl Snapshot {
                             .chain(known.bound.iter())
                             .map(|id| Lead {
                                 id: id.clone(),
-                                listed: None,
+                                listed: ListedSize::Missing,
                             }),
                     );
                 }
@@ -269,20 +275,24 @@ impl Snapshot {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum ListedSize {
     Missing,
     Reported(u64),
-    Conflict,
+    Unreliable,
 }
 
 impl ListedSize {
-    fn record(&mut self, count: u64) {
-        match *self {
-            Self::Missing => *self = Self::Reported(count),
-            Self::Reported(n) if n != count => *self = Self::Conflict,
-            _ => (),
+    fn record(&mut self, new: Self) -> bool {
+        if new == Self::Missing || *self == new || *self == Self::Unreliable {
+            return false;
         }
+        *self = if *self == Self::Missing {
+            new
+        } else {
+            Self::Unreliable
+        };
+        true
     }
 
     fn reconcile(self, group: &mut Summary) -> bool {
@@ -417,7 +427,7 @@ impl Directory {
         if scan
             .verified
             .iter()
-            .any(|r| r.choice != selected.choice && r.group == selected.group)
+            .any(|r| r.choice != selected.choice && !r.group.distinguishable_from(&selected.group))
         {
             return Err(Error::Indistinguishable);
         }

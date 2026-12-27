@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use crate::strict_json::{parse_strict_bounded_slice, RAW_EVENT_ENVELOPE_LIMITS};
 
-use super::{Context, Kind, Summary};
+use super::{Context, Kind, ListedSize, NameEncoding, Summary};
 
 /// POST a JSON request to the single trusted doApi endpoint. Never forward a
 /// transport exception, response body or user-provided destination to the model.
@@ -28,7 +28,7 @@ pub(super) enum List {
 
 pub(super) struct Lead {
     pub id: String,
-    pub listed: Option<u64>,
+    pub listed: ListedSize,
 }
 
 pub(super) struct Batch {
@@ -129,7 +129,16 @@ impl Reader<'_> {
             match identifier(&row[id]) {
                 Some(id) => leads.push(Lead {
                     id,
-                    listed: row["roomMemberCount"].as_u64(),
+                    listed: match row.get("roomMemberCount") {
+                        None => ListedSize::Missing,
+                        Some(value) => value.as_u64().map_or_else(
+                            || {
+                                incomplete = true;
+                                ListedSize::Unreliable
+                            },
+                            ListedSize::Reported,
+                        ),
+                    },
                 }),
                 None => incomplete = true,
             }
@@ -156,7 +165,7 @@ impl Reader<'_> {
             if !seen.insert(i) {
                 return Err(Failure::Incomplete);
             }
-            found[i] = summary(room, self.ctx.receiver, self.ctx.bound(&id));
+            found[i] = summary(room, self.ctx, self.ctx.bound(&id));
         }
         Ok(found)
     }
@@ -179,16 +188,21 @@ fn identifier(value: &Value) -> Option<String> {
     }
 }
 
-fn display_name(value: &Value) -> Option<String> {
+fn display_name(value: &Value, encoding: NameEncoding) -> Option<String> {
     let raw = value.as_str()?;
     if raw.len() > 1024 {
         return None;
     }
-    let decoded = Base64::decode_vec(raw)
-        .or_else(|_| Base64Unpadded::decode_vec(raw))
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok());
-    let name = decoded.as_deref().unwrap_or(raw);
+    let decoded;
+    let name = match encoding {
+        NameEncoding::Plain => raw,
+        NameEncoding::Base64Utf8 => {
+            decoded = Base64::decode_vec(raw)
+                .or_else(|_| Base64Unpadded::decode_vec(raw))
+                .ok()?;
+            std::str::from_utf8(&decoded).ok()?
+        }
+    };
     if name.trim().is_empty()
         || name.chars().count() > 128
         || name.chars().any(|c| {
@@ -202,7 +216,8 @@ fn display_name(value: &Value) -> Option<String> {
     Some(name.trim().to_owned())
 }
 
-fn summary(room: &Value, receiver: &str, bound: Option<bool>) -> Option<Summary> {
+fn summary(room: &Value, ctx: &Context<'_>, bound: Option<bool>) -> Option<Summary> {
+    let receiver = ctx.receiver;
     let members = room["memberList"].as_array()?;
     let mut identities = HashSet::new();
     let mut counted = true;
@@ -234,7 +249,7 @@ fn summary(room: &Value, receiver: &str, bound: Option<bool>) -> Option<Summary>
         .or_else(|| created.as_str()?.parse().ok())
         .filter(|&t| t > 0 && chrono::DateTime::from_timestamp(t, 0).is_some());
     Some(Summary {
-        name: display_name(&room["roomName"])?,
+        name: display_name(&room["roomName"], ctx.name_encoding)?,
         kind: match room["roomExtType"].as_i64() {
             Some(0) => Some(Kind::Internal),
             Some(2) => Some(Kind::External),

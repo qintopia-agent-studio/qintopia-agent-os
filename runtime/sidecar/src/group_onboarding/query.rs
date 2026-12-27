@@ -44,6 +44,20 @@ pub struct Summary {
     pub bound: Option<bool>,
 }
 
+impl Summary {
+    pub(super) fn distinguishable_from(&self, other: &Self) -> bool {
+        fn differs<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
+            a.zip(b).is_some_and(|(x, y)| x != y)
+        }
+
+        self.name != other.name
+            || differs(self.kind, other.kind)
+            || differs(self.members, other.members)
+            || differs(self.created_at, other.created_at)
+            || differs(self.bound, other.bound)
+    }
+}
+
 #[derive(Serialize)]
 pub struct Choice {
     pub choice: Uuid,
@@ -133,13 +147,14 @@ impl Snapshot {
     pub(super) fn page(&mut self, query: Search) -> Page {
         const PAGE_SIZE: usize = 10;
         let mut groups = Vec::new();
-        let mut matched = 0;
         let mut filter_unknown = 0;
         let mut next_offset = None;
-        for room in &self.verified {
+        // Positions in this vector never move. Matches can fall out of the
+        // filter on a later channel page, so counting matches would skip rows.
+        for (position, room) in self.verified.iter().enumerate() {
             match query.matches(&room.group) {
-                Some(true) => {
-                    if matched >= query.offset && groups.len() < PAGE_SIZE {
+                Some(true) if position >= query.offset => {
+                    if groups.len() < PAGE_SIZE {
                         self.presented.insert(room.choice);
                         groups.push(Choice {
                             choice: room.choice,
@@ -148,13 +163,12 @@ impl Snapshot {
                                 other.choice != room.choice && other.group.name == room.group.name
                             }),
                         });
-                    } else if matched == query.offset + PAGE_SIZE {
-                        next_offset = Some(matched);
+                    } else {
+                        next_offset.get_or_insert(position);
                     }
-                    matched += 1;
                 }
                 None => filter_unknown += 1,
-                Some(false) => (),
+                Some(_) => (),
             }
         }
         Page {
