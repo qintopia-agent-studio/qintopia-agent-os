@@ -870,15 +870,15 @@ try {
       "fetch-depth": 0,
       "persist-credentials": false,
     });
-    assert.equal(runDeep.env.GH_TOKEN, undefined);
+    assert.equal(runDeep.env.GH_TOKEN, "${{ github.token }}");
     assert.equal(post.env.API_KEY, undefined);
     assert.equal(post.env.GH_TOKEN, "${{ github.token }}");
-    const { eligible, prepare, review, publish, render } =
+    const { eligible, prepare, review, reviewCurrent, publish, render } =
       await import("./deep-review.mjs");
     const root = process.cwd();
     const simulated = "sampleValueForReviewOnly";
     const assignment = ["API", "KEY"].join("_") + "=" + simulated;
-    let plan, base, head;
+    let plan, base, head, mixed, screened;
     try {
       process.chdir(scratch);
       git("init", "-q", "--initial-branch=main", "deep");
@@ -949,10 +949,9 @@ try {
       assert.ok(!balanced.gaps.some((g) => g.includes("主审超限")));
       for (const req of balanced.requests) {
         assert.match(req.messages[0].content, /事务、并发、幂等/);
-        assert.equal(
-          JSON.parse(req.messages[1].content).main[0].specialty,
-          "执行与持久化"
-        );
+        assert.deepEqual(JSON.parse(req.messages[1].content).main[0].specialties, [
+          "执行与持久化",
+        ]);
       }
       fs.writeFileSync("runtime/test/README.md", assignment);
       const withContext = snapshot();
@@ -975,15 +974,35 @@ try {
         "export const load = () => fetch('/example');\n"
       );
       const external = prepare(generic, snapshot(), 160000);
-      assert.equal(external.requests[0].main[0].specialty, "外部数据");
+      assert.deepEqual(external.requests[0].main[0].specialties, ["外部数据"]);
       fs.writeFileSync(
         "skills/example/index.ts",
         "export const can = () => has_access();\n"
       );
-      assert.equal(
-        prepare(generic, snapshot(), 160000).requests[0].main[0].specialty,
-        "配置与授权"
+      assert.deepEqual(
+        prepare(generic, snapshot(), 160000).requests[0].main[0].specialties,
+        ["配置与授权"]
       );
+      const distant = "runtime/test/settings.ts";
+      const prefix = assignment.split("=")[0] + " = `\n" + "padding\n".repeat(15);
+      fs.writeFileSync(distant, prefix + simulated + "`\n");
+      const old = snapshot();
+      fs.writeFileSync(distant, prefix + simulated + "Changed`\n");
+      fs.writeFileSync(
+        "skills/example/command.ts",
+        "if (has_access()) fetch('/example');\n"
+      );
+      const next = snapshot();
+      screened = prepare(old, next, 160000);
+      assert.ok(screened.gaps.some((g) => g.includes(distant)));
+      mixed = screened.requests.find((r) =>
+        r.main.some((m) => m.path.endsWith("command.ts"))
+      );
+      assert.deepEqual(JSON.parse(mixed.messages[1].content).main[0].specialties, [
+        "入口与确认",
+        "配置与授权",
+        "外部数据",
+      ]);
     } finally {
       process.chdir(root);
     }
@@ -1003,6 +1022,26 @@ try {
         ],
         ...overrides,
       });
+    const bodies = [];
+    const missing = await review(screened, settings, async (_, options) => {
+      bodies.push(options.body);
+      return response({
+        checked: [
+          {
+            path: "skills/example/command.ts",
+            specialties: ["入口与确认", "配置与授权"],
+          },
+        ],
+        gaps: [],
+        findings: [],
+      });
+    });
+    assert.ok(bodies.length && bodies.every((body) => !body.includes(simulated)));
+    assert.ok(
+      missing.lanes.some((l) =>
+        l.gaps.some((g) => g.includes("外部数据") && g.includes("command.ts"))
+      )
+    );
     const report = await review(plan, settings, async (url, options) => {
       calls++;
       assert.equal(url.href, "https://example.invalid/v1/chat/completions");
@@ -1021,7 +1060,7 @@ try {
       await Promise.resolve();
       assert.equal(calls, 4);
       return response({
-        checked: main.map((x) => x.path),
+        checked: main.map(({ path, specialties }) => ({ path, specialties })),
         gaps: [],
         findings: [f, { ...f, impact: "重复执行" }],
       });
@@ -1040,7 +1079,7 @@ try {
     const echoed = await review(plan, settings, async (_, options) => {
       const { main } = JSON.parse(JSON.parse(options.body).messages[1].content);
       return response({
-        checked: main.map((x) => x.path),
+        checked: main.map(({ path, specialties }) => ({ path, specialties })),
         gaps: [],
         findings: [
           {
@@ -1100,6 +1139,114 @@ try {
       head: { ref: "feat/a", sha: head, repo: local },
     };
     const event = { action: "opened", pull_request: pr };
+    // Exercise the exact workflow shell against a local Git history, with all HTTP mocked.
+    const cwd = path.join(scratch, "deep");
+    execFileSync("git", ["switch", "--detach", "-q", base], { cwd });
+    fs.mkdirSync(path.join(cwd, "tools/ci"), { recursive: true });
+    for (const file of ["changed-paths.mjs", "review-scope.mjs", "deep-review.mjs"])
+      fs.copyFileSync(
+        path.join(root, "tools/ci", file),
+        path.join(cwd, "tools/ci", file)
+      );
+    const mock = path.join(scratch, "http.cjs");
+    fs.writeFileSync(
+      mock,
+      `const fs=require('node:fs');
+      const env=process.env, mode=process.argv[2];
+      const record = tag => fs.appendFileSync(env.RUNNER_TEMP+'/calls', tag+'\\n');
+      if ((mode==='current') !== !!env.GH_TOKEN || (mode==='review') !== !!env.API_KEY || (mode==='review') !== !!env.API_BASE) throw Error('unexpected credentials');
+      record(mode);
+      global.fetch=async(url,opts)=>{
+        if(String(url)==='https://api.github.com/repos/${repo}/pulls/7' && opts.headers.Authorization==='Bearer github'){
+          record('github');
+          if(env.CASE==='failure')return new Response('',{status:503});
+          const pr=JSON.parse(fs.readFileSync(env.GITHUB_EVENT_PATH)).pull_request;
+          if(env.CASE==='stale')pr.head.sha='0'.repeat(40);
+          return Response.json(pr);
+        }
+        record('model');
+        if(String(url)!=='https://example.invalid/v1/chat/completions'||opts.headers.Authorization!=='Bearer mock')throw Error('wrong target');
+        const {main}=JSON.parse(JSON.parse(opts.body).messages[1].content);
+        const checked=main.map(({path,specialties})=>({path,specialties}));
+        return Response.json({model:'gpt-6.3-astra',choices:[{finish_reason:'stop',message:{content:JSON.stringify({checked,findings:[],gaps:[]})}}]});
+      };`
+    );
+    for (const test of ["current", "failure", "stale"]) {
+      const temp = fs.mkdtempSync(path.join(scratch, "entry-"));
+      const eventPath = path.join(temp, "event.json");
+      fs.writeFileSync(eventPath, JSON.stringify(event));
+      const result = spawnSync("bash", ["-e", "-c", runDeep.run], {
+        cwd,
+        encoding: "utf8",
+        env: {
+          ...settings,
+          PATH: process.env.PATH,
+          HOME: temp,
+          CASE: test,
+          GH_TOKEN: "github",
+          RUNNER_TEMP: temp,
+          MAX_CONTEXT: "160000",
+          GITHUB_RUN_ID: "51",
+          GITHUB_RUN_ATTEMPT: "1",
+          GITHUB_EVENT_PATH: eventPath,
+          GITHUB_EVENT_NAME: "pull_request",
+          NODE_OPTIONS: `--require ${JSON.stringify(mock)}`,
+        },
+      });
+      const ok = test === "current";
+      assert.equal(result.status, ok ? 0 : 1, result.stderr);
+      assert.deepEqual(
+        fs.readFileSync(path.join(temp, "calls"), "utf8").trim().split("\n"),
+        [
+          "prepare",
+          "current",
+          "github",
+          ...(ok ? ["review", ...Array(4).fill("model")] : []),
+        ]
+      );
+      const resultFile = path.join(temp, "deep-51-1.json");
+      assert.equal(fs.existsSync(resultFile), ok);
+      if (ok)
+        assert.ok(
+          !render(JSON.parse(fs.readFileSync(resultFile)), [], head, "run").incomplete
+        );
+    }
+    let sent = 0;
+    const countSend = async () => {
+      sent++;
+      return response({ checked: [], gaps: [], findings: [] });
+    };
+    for (const patch of [
+      { state: "closed" },
+      { head: { ...pr.head, sha: "0".repeat(40) } },
+      { base: { ...pr.base, sha: "1".repeat(40) } },
+    ]) {
+      await assert.rejects(
+        reviewCurrent(
+          plan,
+          event,
+          settings,
+          async () => ({ ...pr, ...patch }),
+          countSend
+        ),
+        /Revision changed/
+      );
+    }
+    await assert.rejects(
+      reviewCurrent(
+        plan,
+        event,
+        settings,
+        async () => {
+          throw Error("unavailable");
+        },
+        countSend
+      ),
+      /unavailable/
+    );
+    assert.equal(sent, 0);
+    await reviewCurrent(plan, event, settings, async () => pr, countSend);
+    assert.equal(sent, 4);
     for (const patch of [
       { state: "closed" },
       { author_association: "NONE" },

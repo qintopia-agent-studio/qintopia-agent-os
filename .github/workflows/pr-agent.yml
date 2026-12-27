@@ -179,8 +179,13 @@ jobs:
           persist-credentials: false
       - name: Review changed paths concurrently
         if: hashFiles('tools/ci/deep-review.mjs') != ''
-        run: node tools/ci/deep-review.mjs review
+        run: |
+          set -eu
+          env -u GH_TOKEN -u API_KEY -u API_BASE node tools/ci/deep-review.mjs prepare
+          env -u API_KEY -u API_BASE node tools/ci/deep-review.mjs current
+          env -u GH_TOKEN node tools/ci/deep-review.mjs review
         env:
+          GH_TOKEN: ${{ github.token }}
           PR_DEEP_REVIEW_ENABLED: ${{ vars.PR_DEEP_REVIEW_ENABLED }}
           PR_DEEP_REVIEW_MODEL: ${{ vars.PR_DEEP_REVIEW_MODEL }}
           MAX_CONTEXT: ${{ vars.PR_AGENT_CUSTOM_MODEL_MAX_TOKENS || '160000' }}
