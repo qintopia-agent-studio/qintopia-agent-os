@@ -28,6 +28,29 @@ class ServiceTests(unittest.TestCase):
         return self.service.process("recFixture", "send_if_allowed" if send else "card_only",
                                     "room" if send else None, lambda *_: (who, {"scope": "assigned_work", "owner": who}))
 
+    def test_internal_verified_receipt_uses_original_attempt_without_releasing_old_card(self):
+        record = "recFixture"
+        source = self.provider.read(record)
+        args = {"profile": "silaoshi", "record": record, "internal_only": True,
+                "resource": source["resource_sha256"], "material": source["revision"],
+                "field_hash": source["intake_field_hash"], "template": "fixture-v1"}
+        original = self.ledger.step
+        attempts = []
+        def step(operation, **data):
+            result = original(operation, **data)
+            if operation == "begin_upload":
+                attempts.append(result["attempt"])
+            if operation == "finish_upload":
+                self.assertEqual(attempts, [data["attempt"]])
+                self.assertEqual(data["attachment"], "simulated-attachment")
+                result["historical"] = True
+            return result
+        self.ledger.step = step
+        with self.assertRaisesRegex(WelcomeError, "source_changed"):
+            self.service.card(args, source, self.spool / "verified.png", lambda *_: None)
+        self.assertEqual((self.provider.uploads, self.provider.appends, self.ledger.status), (1, 1, "registered"))
+        self.assertFalse(self.provider.sends)
+
     def test_two_workers_one_upload_same_verified_artifact(self):
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(self.run_card, ["silaoshi", "anan"]))

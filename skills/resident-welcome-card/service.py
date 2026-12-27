@@ -346,8 +346,17 @@ class WelcomeCardService:
         if (not found or (token_hash and hashlib.sha256(found.encode()).hexdigest() != token_hash)
                 or not downloaded.is_file() or png_hash(downloaded) != digest):
             raise WelcomeError("upload_unconfirmed")
-        self.check_current(record, source, authorize)
-        result = self.ledger.step("finish_upload", digest=digest, attachment=found, **args)
+        # An internal upload receipt is evidence of an already verified
+        # attachment. Bind it to the issuing attempt, never a new approval.
+        attempt = opened.get("attempt") if args.get("internal_only") else None
+        if not attempt:
+            self.check_current(record, source, authorize)
+        receipt = {"attempt": attempt} if attempt else {}
+        result = self.ledger.step("finish_upload", digest=digest, attachment=found, **args, **receipt)
+        if attempt:
+            self.check_current(record, source, authorize)
+            if result.get("historical"):
+                raise WelcomeError("source_changed")
         if path.exists():
             if png_hash(path) != digest:
                 raise WelcomeError("artifact_conflict")
@@ -366,6 +375,8 @@ class WelcomeCardService:
             claim = self.ledger.step("begin_upload", digest=digest, **args)
             if not claim["started"]:
                 raise WelcomeError("upload_unconfirmed")
+            if args.get("internal_only"):
+                opened["attempt"] = claim["attempt"]
             try:
                 authorize(record)
             except Exception:

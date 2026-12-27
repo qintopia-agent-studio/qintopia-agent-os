@@ -63,9 +63,10 @@ class Source:
         self.attachments = []
 
     def arrival_attachments(self, record):
-        return self.attachments
+        return "模拟原卡列", self.attachments
 
-    def arrival_material(self, record, *, formal=False):
+    def arrival_material(self, record, *, formal=False, card_name=None):
+        assert card_name in (None, "模拟原卡列")
         assert record == "recArrivalA"
         data = {"consent": self.consent, "field_hash": "1" * 64, "resource_sha256": "2" * 64, "material": dict(self.material)}
         if self.consent:
@@ -136,8 +137,7 @@ class ServiceTests(unittest.TestCase):
         c = context()
         service, ledger = self.service([("context", c), ("context", c), ("context", c),
             ("begin", {"status": "started", "attempt": ATTEMPT}),
-            ("context", context({"text": "sending"})), ("finish", {"status": "sent"}),
-            ("context", context({"text": "sent"}))])
+            ("context", context({"text": "sending"})), ("finish", {"status": "sent"})])
         result = service.process(CASE, self.grant)
         self.assertEqual(result["status"], "awaiting_card")
         self.assertEqual([call[1] for call in self.sender.calls], ["text"])
@@ -151,7 +151,7 @@ class ServiceTests(unittest.TestCase):
             ("begin", {"status": "started", "attempt": ATTEMPT}), ("context", context({"image": "sending"}, True)),
             ("finish", {"status": "sent"}), ("context", context({"image": "sent"}, True)),
             ("begin", {"status": "started", "attempt": ATTEMPT}), ("context", context({"image": "sent", "text": "sending"}, True)),
-            ("finish", {"status": "sent"}), ("context", context({"image": "sent", "text": "sent"}, True))])
+            ("finish", {"status": "sent"})])
         self.assertEqual(service.process(CASE, self.grant)["status"], "complete")
         self.assertEqual([x[1] for x in self.sender.calls], ["image", "text"])
         self.assertEqual(self.sender.calls[0][2], PNG)
@@ -161,9 +161,7 @@ class ServiceTests(unittest.TestCase):
         c = context({"text": "sent"}, True)
         service, ledger = self.service([("context", c), ("context", c),
             ("begin", {"status": "started", "attempt": ATTEMPT}),
-            ("context", context({"text": "sent", "image": "sending"}, True)), ("finish", {"status": "sent"}),
-            ("context", context({"text": "sent", "image": "sent"}, True)),
-            ("context", context({"text": "sent", "image": "sent"}, True))])
+            ("context", context({"text": "sent", "image": "sending"}, True)), ("finish", {"status": "sent"})])
         self.assertEqual(service.process(CASE, self.grant)["status"], "complete")
         self.assertEqual([x[1] for x in self.sender.calls], ["image"])
         self.assertFalse(ledger.responses)
@@ -195,7 +193,7 @@ class ServiceTests(unittest.TestCase):
                 c["card"]["material"] = "a" * 64
             values = self.provider.attachments + [digest(TOKEN.encode())] if situation != "stale_material" else self.provider.attachments
             failure = OSError() if situation == "unreadable" else None
-            with patch.object(self.provider, "arrival_attachments", return_value=values, side_effect=failure):
+            with patch.object(self.provider, "arrival_attachments", return_value=("模拟原卡列", values), side_effect=failure):
                 with self.assertRaises(ArrivalError):
                     service.process(CASE, self.grant)
             self.assertEqual([op for op, _ in ledger.calls], ["context"])
@@ -284,16 +282,47 @@ class ProfileTests(unittest.TestCase):
         self.grants_path.write_text(json.dumps(self.config))
         self.grants_path.chmod(0o600)
 
+    def test_formal_worker_claim_after_preview_finish_keeps_manual_receipt(self):
+        before = dict(context({"text": "sent"}, True), phase="preview", formal_due=True)
+        for both in (False, True):
+            with self.subTest(formal_grant=both):
+                if both:
+                    self.config["profiles"]["erhua"]["formal_routes"] = {"一栋": TARGET}
+                    self.save()
+                grant = Grant(self.grants_path, "erhua", os.geteuid(), self.token, TURN)
+                provider, sender = Source(), Sender()
+                provider.attachments = [digest(TOKEN.encode())]
+                claimed = False
+
+                def step(operation, **data):
+                    nonlocal claimed
+                    if claimed:
+                        if operation == "context" and data["phase"] == "formal":
+                            return dict(context({"image": "sending"}, True), phase="formal")
+                        raise ArrivalError("arrival_phase_conflict")
+                    if operation == "context":
+                        return before
+                    if operation == "begin":
+                        return {"status": "started", "attempt": ATTEMPT}
+                    self.assertEqual((operation, data["attempt"], data["outcome"]), ("finish", ATTEMPT, "sent"))
+                    claimed = True
+                    return {"status": "sent"}
+                ledger = types.SimpleNamespace(step=step)
+                result = ArrivalService(ledger, provider, sender, self.root).process(CASE, grant)
+                self.assertEqual(result, {"phase": "preview", "status": "complete",
+                                          "parts": {"image": "sent", "text": "sent"}})
+                self.assertTrue(claimed)
+                self.assertEqual([x[1] for x in sender.calls], ["image"])
+
     def test_late_preview_cannot_replace_a_formal_unknown_or_worker_denial(self):
-        before = context({"text": "sent"}, True)
-        done = dict(context({"text": "sent", "image": "sent"}, True), phase="preview", formal_due=True)
+        before = dict(context({"text": "sent"}, True), phase="preview", formal_due=True)
         uncertain = dict(context({"image": "unknown"}, True), phase="formal")
         for worker in (True, False):
             with self.subTest(worker=worker):
                 ledger = ScriptedLedger([("context", before), ("context", before),
                     ("begin", {"status": "started", "attempt": ATTEMPT}),
                     ("context", context({"text": "sent", "image": "sending"}, True)),
-                    ("finish", {"status": "sent"}), ("context", done), ("context", done),
+                    ("finish", {"status": "sent"}),
                     ("context", uncertain)])
                 provider, sender = Source(), Sender()
                 provider.attachments = [digest(TOKEN.encode())]
@@ -341,8 +370,7 @@ class ProfileTests(unittest.TestCase):
         ledger = ScriptedLedger([("pending", {"cases": [CASE, second_case]}), ("context", first),
             ("context", second), ("context", second), ("context", second),
             ("begin", {"status": "started", "attempt": ATTEMPT}),
-            ("context", {**second, "parts": {"text": "sending"}}), ("finish", {"status": "sent"}),
-            ("context", {**second, "parts": {"text": "sent"}})])
+            ("context", {**second, "parts": {"text": "sending"}}), ("finish", {"status": "sent"})])
         sender = Sender()
         host = ArrivalHost(self.grants_path, ArrivalService(ledger, Source(), sender, self.root))
         result = host.once(Grant(self.grants_path, "erhua", worker=True))

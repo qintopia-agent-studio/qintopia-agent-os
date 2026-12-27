@@ -9,7 +9,7 @@ import socket
 import tempfile
 from datetime import date
 
-from arrival_access import ArrivalError, RouteNotAuthorized, confirmed_receipt, peer_uid, qiwe_targets, unique_json
+from arrival_access import CHANNEL_SECONDS, ArrivalError, RouteNotAuthorized, confirmed_receipt, peer_uid, qiwe_targets, unique_json
 
 FIELDS = ("自我介绍", "你的家乡", "专业|职业", "兴趣爱好是", "您最期待在社区入住期间获得什么")
 SENSITIVE = re.compile(
@@ -134,7 +134,8 @@ class QiWeSender:
             if part == "image":
                 header["media_checks"] = True
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-                client.settimeout(125)
+                # Per channel response. Host verification runs between reads.
+                client.settimeout(CHANNEL_SECONDS + 5)
                 client.connect(self.path)
                 if peer_uid(client) != self.uid:
                     raise PermissionError("gateway_identity_mismatch")
@@ -207,8 +208,9 @@ class ArrivalService:
             current["archive_selection"] = selection
         return current
 
-    def current_material(self, current):
-        value = self.provider.arrival_material(current["record"], formal=current.get("phase") == "formal")
+    def current_material(self, current, card_name=None):
+        value = self.provider.arrival_material(current["record"], formal=current.get("phase") == "formal",
+                                               card_name=card_name)
         if (value["consent"] is not True or value["field_hash"] != current["field_hash"]
                 or value["resource_sha256"] != current["resource_sha256"]):
             raise ArrivalError("source_changed")
@@ -218,15 +220,15 @@ class ArrivalService:
         # First access requires consent before reading attachment references.
         # For a previously authorized send, observe consent last so withdrawal
         # during the attachment read cannot be hidden by an older snapshot.
-        value = None if recheck else self.current_material(current)
+        if not recheck:
+            self.current_material(current)
         try:
-            attachments = self.provider.arrival_attachments(current["record"])
+            card_name, attachments = self.provider.arrival_attachments(current["record"])
         except Exception:
             raise ArrivalError("card_readback_required") from None
         if not isinstance(attachments, list) or any(not isinstance(t, str) for t in attachments):
             raise ArrivalError("card_readback_required")
-        if recheck:
-            value = self.current_material(current)
+        value = self.current_material(current, card_name)
         attachments = sorted(attachments)
         if value.get("attachment_hashes") != attachments:
             raise ArrivalError("card_readback_required")
@@ -290,7 +292,12 @@ class ArrivalService:
         result = self._phase(case_ref, grant)
         # At most two distinct stages, never repeat an uncertain first stage.
         if result.pop("formal_due", False) and result["status"] == "complete":
-            result = self._phase(case_ref, grant, "formal")
+            formal = self._phase(case_ref, grant, "formal")
+            # A worker can take the formal claim immediately after our
+            # preview receipt. Report only the phase we actually finished.
+            if not grant.worker and "sending" in formal["parts"].values() and "unknown" not in formal["parts"].values():
+                return result
+            result = formal
             result.pop("formal_due", None)
         return result
 
@@ -390,7 +397,7 @@ class ArrivalService:
                         raise ArrivalError("source_changed")
                     return fresh
 
-                def validate():
+                def verify():
                     fresh = current_attempt()
                     if formal and self.prepare_formal(fresh, grant, source) != formal:
                         raise ArrivalError("source_changed")
@@ -408,6 +415,21 @@ class ArrivalService:
                     elif isinstance(self.sender, QiWeSender):
                         current_attempt()
                     self.authorize(grant, fresh)
+
+                def validate():
+                    try:
+                        verify()
+                    except ArrivalError as error:
+                        if error.code != "pms_refresh_required" or not self.refresh_stale:
+                            raise
+                        self.authorize(grant, current)
+                        refreshed = self.scoped_step(grant, "refresh", **data, attempt=attempt,
+                                                     basis_hash=verified_basis, archive_selection=selection)
+                        if refreshed.get("refreshed") is not True or refreshed.get("basis_hash") != verified_basis:
+                            raise ArrivalError("source_changed")
+                        # Repeat all checks, including membership, original
+                        # attachment, consent and final approval. No loop.
+                        verify()
 
                 try:
                     validate()
@@ -427,8 +449,16 @@ class ArrivalService:
                 except Exception:
                     self.ledger.step("finish", **data, attempt=attempt, outcome="unknown")
                     return {"phase": phase, "status": "unknown", "parts": {**current["parts"], part: "unknown"}}
-                self.ledger.step("finish", **data, attempt=attempt, outcome="sent", receipt=sha(receipt.encode()))
-        current = self.context(case_ref, grant, phase, selection=selection)
+                finished = self.ledger.step("finish", **data, attempt=attempt, outcome="sent", receipt=sha(receipt.encode()))
+                if finished.get("status") != "sent":
+                    raise ArrivalError("ledger_unavailable")
+                # Sent parts are terminal. Once this receipt completes a
+                # preview, another worker may already own the formal phase.
+                current = {**current, "parts": {**current["parts"], part: "sent"}}
+                if part == "text" or current["parts"].get("text") == "sent":
+                    break
+        else:
+            current = self.context(case_ref, grant, phase, selection=selection)
         parts = current["parts"]
         status = "complete" if all(parts.get(p) == "sent" for p in ("image", "text")) else "awaiting_card"
         formal_due = phase == "preview" and current.get("formal_due", False)

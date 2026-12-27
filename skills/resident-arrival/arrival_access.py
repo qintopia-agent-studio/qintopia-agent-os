@@ -20,6 +20,10 @@ private_file, unique_json, peer_uid = _shared.private_file, _shared.unique_json,
 PROFILE, TOKEN = _shared.PROFILE, _shared.TOKEN
 TOOL = "qintopia_resident_arrival"
 FRAME_LIMIT = 8192
+OUTLET_FRAME_SECONDS = 20
+HOST_CHECK_SECONDS = 50
+# Stage, CDN request, callback, download and send (4 x 15 + 45), plus slack.
+CHANNEL_SECONDS = 110
 PUBLIC_ERRORS = frozenset({"disabled", "invalid_request", "permission_denied", "case_or_route_not_ready",
                           "stay_not_applicable", "pms_refresh_required", "arrival_date_required", "changed_stay_requires_review",
                           "reservation_required", "direct_authority_required", "card_version_ambiguous", "source_changed",

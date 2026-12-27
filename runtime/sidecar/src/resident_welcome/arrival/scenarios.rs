@@ -85,8 +85,21 @@ pub(super) async fn formal_receipts(f: &Fixture) -> Result<()> {
         results.iter().filter(|r| r["status"] == "unknown").count(),
         1
     );
+    let refresh = json!({"operation":"refresh_route","phase":"formal","part":"image",
+        "attempt":started["attempt"],"basis_hash":args["basis_hash"]});
+    for (key, bad) in [
+        ("part", json!("text")),
+        ("attempt", json!(Uuid::new_v4())),
+        ("basis_hash", json!(digest(b"wrong"))),
+        ("phase", json!("preview")),
+    ] {
+        let mut forged = refresh.clone();
+        forged[key] = bad;
+        assert!(request(f, 1, forged).await.is_err(), "{key}");
+    }
     let mut close = json!({"operation":"finish","phase":"formal","part":"image","attempt":started["attempt"],"outcome":"unknown"});
     request(f, 1, close.clone()).await?;
+    assert!(request(f, 1, refresh).await.is_err());
     assert_eq!(request(f, 1, args).await?["status"], "unknown");
     close["outcome"] = json!("not_sent");
     assert!(request(f, 1, close).await.is_err());
@@ -779,7 +792,106 @@ async fn confirmation_after_preview() -> Result<()> {
     Ok(())
 }
 
+async fn prepared_before_cutover() -> Result<()> {
+    let f = configured(false).await?;
+    let pool = &f.welcome.pool;
+    let case_ref = case(&f, 0);
+    let target_ref = target(&f, 0);
+    let saved:Value=sqlx::query_scalar("DELETE FROM qintopia_agent_os.resident_arrival_routes r WHERE target_id=$1 RETURNING to_jsonb(r)").bind(target_ref).fetch_one(pool).await?;
+    sqlx::query("UPDATE qintopia_agent_os.collaboration_local_executors SET available=true WHERE tenant_key=$1 AND agent_key='anan'").bind(&f.tenant).execute(pool).await?;
+    setting(&f, 0, "direct", &["image", "text"], None, 0).await?;
+    card(&f, 0, false).await?;
+    let before = f
+        .welcome
+        .foundation_prepare(case_ref, target_ref, "formal")
+        .await?;
+    assert_eq!(before["actions"].as_array().unwrap().len(), 2);
+    let pending="SELECT count(*) FROM qintopia_agent_os.welcome_actions a JOIN qintopia_agent_os.work_items w ON a.work_item_id=w.id WHERE a.case_id=$1 AND a.phase='formal' AND a.status='prepared' AND a.attempt_id IS NULL AND a.receipt_hash IS NULL AND w.requester_agent='anan' AND w.target_agent='erhua' AND w.attempts=0 AND w.status='awaiting_publish'";
+    let count: i64 = sqlx::query_scalar(pending)
+        .bind(case_ref)
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(count, 2);
+
+    sqlx::query("UPDATE qintopia_agent_os.collaboration_local_executors SET available=false WHERE tenant_key=$1 AND agent_key<>'erhua'").bind(&f.tenant).execute(pool).await?;
+    sqlx::query("INSERT INTO qintopia_agent_os.resident_arrival_routes SELECT * FROM jsonb_populate_record(null::qintopia_agent_os.resident_arrival_routes,$1)").bind(saved).execute(pool).await?;
+    let old = f
+        .welcome
+        .foundation_prepare(case_ref, target_ref, "formal")
+        .await?;
+    assert_eq!(old["waiting"][0]["reason"], "resident_arrival_owned");
+    assert!(context(&f, 0).await.is_err());
+
+    event(
+        &f,
+        0,
+        "pms.stay.checked_in",
+        "live",
+        StayState::InHouse,
+        None,
+    )
+    .await?;
+    let args = image_request(&f, 0).await?;
+
+    // Even one previously claimed part makes the pair unsafe to adopt.
+    let change="UPDATE qintopia_agent_os.welcome_actions SET fence=$2 WHERE case_id=$1 AND phase='formal' AND part='text'";
+    sqlx::query(change)
+        .bind(case_ref)
+        .bind(1_i64)
+        .execute(pool)
+        .await?;
+    assert!(request(&f, 0, args.clone()).await.is_err());
+    sqlx::query(change)
+        .bind(case_ref)
+        .bind(0_i64)
+        .execute(pool)
+        .await?;
+    let claim = request(&f, 0, args.clone()).await?;
+    assert_eq!(claim["status"], "started");
+    assert_eq!(request(&f, 0, args.clone()).await?["status"], "unknown");
+    request(
+        &f,
+        0,
+        json!({"operation":"finish","phase":"formal","part":"image",
+        "attempt":claim["attempt"],"outcome":"not_sent"}),
+    )
+    .await?;
+    let image = request(&f, 0, args.clone()).await?;
+    assert_eq!(image["status"], "started");
+    assert_ne!(image["attempt"], claim["attempt"]);
+    request(
+        &f,
+        0,
+        json!({"operation":"finish","phase":"formal","part":"image",
+        "attempt":image["attempt"],"outcome":"sent","receipt":digest(b"image")}),
+    )
+    .await?;
+    let mut text = args.clone();
+    text["part"] = json!("text");
+    text["artifact"] = Value::Null;
+    text["content_hash"] = json!(digest(
+        prepare(&f, 0).await?["text"].as_str().unwrap().as_bytes()
+    ));
+    let started = request(&f, 0, text.clone()).await?;
+    assert_eq!(started["status"], "started");
+    request(
+        &f,
+        0,
+        json!({"operation":"finish","phase":"formal","part":"text",
+        "attempt":started["attempt"],"outcome":"unknown"}),
+    )
+    .await?;
+    assert_eq!(request(&f, 0, text).await?["status"], "unknown");
+    let count:i64=sqlx::query_scalar("SELECT count(*) FROM qintopia_agent_os.welcome_actions a
+       JOIN qintopia_agent_os.work_items w ON a.work_item_id=w.id WHERE a.case_id=$1 AND a.phase='formal'
+       AND a.status IN ('succeeded','unknown') AND w.requester_agent='anan' AND w.target_agent='erhua'")
+       .bind(case_ref).fetch_one(pool).await?;
+    assert_eq!(count, 2);
+    Ok(())
+}
+
 pub(super) async fn old_entry_and_epoch() -> Result<()> {
+    prepared_before_cutover().await?;
     confirmation_after_preview().await?;
     let f = configured(true).await?;
     let pool = &f.welcome.pool;
@@ -904,8 +1016,10 @@ pub(super) async fn original_file(
     r["operation"] = json!("register");
     call(r.clone()).await?;
     r["operation"] = json!("begin_upload");
-    assert_eq!(call(r.clone()).await?["started"], true);
+    let upload = call(r.clone()).await?;
+    assert_eq!(upload["started"], true);
     r["operation"] = json!("finish_upload");
+    r["attempt"] = upload["attempt"].clone();
     r["attachment"] = json!(token);
     call(r).await?;
     sqlx::query(
@@ -1099,7 +1213,41 @@ async fn prepared_before_consent_change() -> Result<()> {
         .bind(true)
         .execute(pool)
         .await?;
-    assert!(call(open).await.is_err());
+    assert!(call(open.clone()).await.is_err());
+    let mut receipt = open.clone();
+    receipt["operation"] = json!("finish_upload");
+    receipt["work"] = current["work"].clone();
+    receipt["digest"] = active["digest"].clone();
+    receipt["attempt"] = permit["attempt"].clone();
+    receipt["attachment"] = json!("simulated-original");
+    for (key, bad) in [
+        ("attempt", json!(Uuid::new_v4())),
+        ("profile", json!("intake")),
+        ("work", json!(old)),
+        ("digest", json!(digest(b"wrong"))),
+        ("template", json!("wrong")),
+        ("record", json!("recArrival1")),
+        ("field_hash", json!(digest(b"other"))),
+    ] {
+        let mut forged = receipt.clone();
+        forged[key] = bad;
+        assert!(call(forged).await.is_err(), "{key}");
+    }
+    assert!(call(open.clone()).await.is_err());
+    let result = call(receipt.clone()).await?;
+    assert_eq!(result["artifact"], active["artifact"]);
+    assert_eq!(call(receipt.clone()).await?, result);
+    receipt["attachment"] = json!("simulated-different");
+    assert!(call(receipt).await.is_err());
+    let fresh = call(open).await?;
+    assert_ne!(fresh["work"], current["work"]);
+    assert!(fresh["upload_status"].is_null());
+    let registered: Value = sqlx::query_scalar(state)
+        .bind(id(&current["work"]))
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(registered["source"], active["source"]);
+    assert_eq!(registered["status"], "registered");
     let after: Value = sqlx::query_scalar(state).bind(old).fetch_one(pool).await?;
     assert_eq!(before, after);
     Ok(())

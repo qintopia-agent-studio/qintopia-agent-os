@@ -6,6 +6,8 @@
 **进度为隔离已验待接入。**
 12 月 27 日按负责人确认的范围复验，暂不办理转审。二花独立办理两个阶段。其他智能体执行器全部不可用时，二花仍能读原申请、按本栋规则和现有授权办理。制卡与归档是上游事实，不需要其他智能体实时响应。原卡没有归档时，二花不制卡、不发起制卡任务。
 
+最新变更和逐条验收见[12 月 28 日 PR 复核](#12-月-28-日-pr-复核)。
+
 ## 群里看到的效果
 
 以下为模拟排版，花名和日期为示例。图片指向已获准的原申请附件。没有额外原照片、审批信息、电话、付款信息或内部备注。
@@ -153,10 +155,10 @@ KiB，或整包超过 128 KiB 均被拒绝。工具、PMS 事件和群消息保�
 - [隔离库中正式提交暂停](../../runtime/sidecar/src/resident_welcome/arrival/takeover_tests.rs)，保持同一事项、身份、原图和文字，仅解除暂停。原图已送达、文字已明确未向渠道提交时，恢复原来会报
   `arrival_phase_conflict`。现核对本次未发证据、完整授权与二花工作项归属后，仅文字取得新的尝试编号。暂停期间不能办理，旧编号也不能继续使用。模拟直接切换暂停状态只用于核对账本，未增加解除暂停入口。
 - [撤回既有批准](../../runtime/sidecar/src/resident_welcome/arrival/scenarios.rs)使正式原图尝试和工作项均被取消。此前恢复直发会误选预告。现已实际取得正式发送许可的记录即使取消仍关闭预告。恢复完整授权后，正式欢迎按图文顺序完成，原预告仍只有一条文字。伪造原尝试编号、缺失原图文凭据均拒绝。未取得发送许可就取消的记录不能作为恢复依据。
-- 另做两项本地模拟，不计入下文业务套件的检查总数。用[飞书适配器](../../skills/resident-welcome-card/adapters.py)模拟原卡列改名，保持字段 ID 和附件不变。预告及正式欢迎均返回
+- 以下为修复前的两项本地模拟，最新结果见文末 PR 复核。用[飞书适配器](../../skills/resident-welcome-card/adapters.py)模拟原卡列改名，保持字段 ID 和附件不变。预告及正式欢迎均返回
   `card_readback_required`，恢复约定名称后读回通过。[原卡接入约定](../../skills/resident-welcome-card/cutover.md)要求一并核实字段 ID、名称和类型，未自动接受未核实的新列。
 - 用[制卡服务](../../skills/resident-welcome-card/service.py)模拟附件已追加后撤回展示同意。上传一次、追加一次，未发群。保留原工作、待核 PNG 和私有素材回执。
-- PostgreSQL 用例验证未决上传期间同意换版会阻止另领上传许可。当前上游没有跨版本自动结案入口。即使持有素材回执，也须由上游核对实际附件和原尝试，可能推迟新卡归档。二花不结算旧上传或重新制卡。
+- PostgreSQL 用例验证未决上传期间同意换版会阻止另领上传许可。当时上游没有跨版本结案入口。即使持有素材回执，也须由上游核对实际附件和原尝试，可能推迟新卡归档。二花不结算旧上传或重新制卡。
 
 ### 本群手动补图的阶段回执
 
@@ -362,6 +364,78 @@ Worker、回环 HTTPS 代理、Sidecar、二花宿主、QiWe 出口和回执账�
 - 另比对前台收集、天气和壁炉提醒的本地版本。前台的执行计划文档、壁炉的报告索引和能力注册与主线已有文本冲突。与本分支比对时冲突位置和数量相同，天气分支未触及本次文件。未改动这些工作树。
 - 沿用现有表、运行入口和默认关闭的调度模板。没有新迁移、常驻订阅或独立群发程序。未改每日新闻工作树、Green
   PMS 源码、CI、部署规则或真实授权。
+
+## 12 月 28 日 PR 复核
+
+以合入主线变更后的 `d2654dea` 为起点，对照 `master` 的
+`b5e0b0a4`。本轮在独立工作树操作，沿用既有两阶段流程和批准门禁。下表逐条记录核查依据，GitHub 的讨论开关和 CI 结论以对应提交的线上状态为准。
+
+### 新增反例与修复
+
+- [宿主](../../skills/resident-arrival/arrival_service.py)和[住宿回查](../../runtime/sidecar/src/resident_welcome/arrival/refresh.rs)在原许可上复验。修复前，[双栋模拟](../../skills/resident-arrival/tests/ledger_journey.py)在 CDN 回调后让住宿观测过期，群提交失败。修复后预告及正式图片各发生一次在途回查，没有重传。锁外读 PMS，读前读后核验相同尝试及原依据，随后重新核对本栋成员、原卡、展示同意和有效批准。
+- [手动回执测试](../../skills/resident-arrival/tests/test_arrival.py)在补图结案后立即模拟后台领取正式图片。修复前，无论手动入口有无正式权限都报阶段冲突。修复后，两种授权下均显示预告完成，手动操作只有一笔补图。原测试继续覆盖正式回执不明和后台撤权。
+- [切换及归档测试](../../runtime/sidecar/src/resident_welcome/arrival/scenarios.rs)从旧流程准备两项、开启楼栋接管、取得新入住事件开始。旧工作项请求方保持原样。未领取的正式图文用现行批准办理，明确未提交的原图能续办，文字结果不明后不再领新许可。内部归档换版时原尝试可登记已经回验的原附件，重放同一回执幂等，不恢复旧版使用权。没有核实附件的未决上传继续阻止重复上传。
+- [飞书适配器测试](../../skills/resident-welcome-card/tests/test_adapters.py)核对稳定字段 ID、类型、列名和原行。已核实本机 CLI
+  1.0.96 的[记录矩阵列对应关系](https://github.com/larksuite/cli/blob/v1.0.96/shortcuts/base/recordexport/dataset.go)，沿用现有投影，不额外申请表结构权限。仅使用模拟记录，真实原表仍待验。
+- [本机套接字](../../skills/resident-arrival/tests/test_qiwe_delivery.py)按步骤核验，每次宿主复核上限 50 秒。模拟时钟另配合两次实际等待，固定账本持续有效。三次复核各 40 秒和 43 秒回调共约 163 秒，三次复核各 38 秒和图文回执各 10 秒共约 134 秒。两例均只暂存及上传一次，群图文各一条。实际网络和成员查询时延待验。
+
+### 复验结果
+
+- `20261227195155-fa35fb9813` 排房 5 个场景 42 项和 `20261227195257-9620d34dd8`
+  原欢迎 16 个场景 85 项，共 127 项，无跳过。首次回归发现跨 Profile 模拟沿用了另一笔已取消的上传尝试，改为明确断言拒绝，再用本次新尝试确认。两套库均为临时独占实例。
+- Green PMS 与 Agent
+  OS 重新核对各自独立的数据目录，同一模拟订单经签名事件、回读、预告和实际入住得到 4 条模拟回执。两栋流程另验 8 条，触发重放没有新增。
+- 在每日新闻 `8b3382a9`
+  的临时副本合入本分支，5 个共享文件无冲突。排房通过 38 项，QiWe 通过 433 项。macOS 跳过的 1 项 Linux 对端身份检查已在断网的 Python
+  3.11、3.12、3.13 容器中分别通过，三个环境各另通过 38 项排房测试。没有修改每日新闻工作树。
+- 初次运行仓库检查时修正了文档格式，改用操作系统私有临时目录和常规文件权限。默认端口占用期间仅用独立端口，控制面写入检查因数据库地址不在许可范围内停止。待默认端口释放后，新建本次独占实例并回读数据目录复验，未改变许可范围或 CI。
+
+### 逐条核验
+
+| 原讨论                                                                                                                           | 结论及验收依据                                                                                                                                                    |
+| -------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [图文顺序](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5061713273)                           | 按已确认的方案 B 先发卡，规则中的图文列表决定授权范围。反序列表测试通过。                                                                                         |
+| [换批后补文字](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5061713275)                       | 重新核验同版图文及本次批准，只补文字。                                                                                                                            |
+| [退群与领取并发](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5061713276)                     | 核发许可时锁定成员、身份。群提交前再查成员。                                                                                                                      |
+| [能力停用与领取并发](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5061838089)                 | 锁定能力记录。停用或撤掉调用权时不能领新许可。                                                                                                                    |
+| [公开称呼的依据](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5061930080)                     | 核验原申请摘要和花名，不使用群昵称。                                                                                                                              |
+| [跨代次恢复](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5061930085)                         | 需有效新入住事件、相同目标和本次明确未发记录。                                                                                                                    |
+| [新代次补文字](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062061292)                       | 保留原图回执，只补未提交的文字。                                                                                                                                  |
+| [授权过期后上传](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062061297)                     | 旧同意版本不能上传。使用当前授权重新登记。                                                                                                                        |
+| [登记姓名泄露风险](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062174396)                   | 花名缺失时使用通用称呼。上线前仍要检查原图内印制的内容。                                                                                                          |
+| [预告仅有文字](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062174399)                       | 同代次且有预告直发权时先补图。若执行代次变化，旧预告不跨代次重放。                                                                                                |
+| [接收归属](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062174404)                           | 入口明确来源。验签入账不产生群发布权。                                                                                                                            |
+| [旧预告挡住新入住](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062274858)                   | 凭新代次当前入住独立办理。改栋和外发结果不明仍暂停。                                                                                                              |
+| [并发上传锁](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062274863)                         | 在既有租户锁内并发复验，只有一次获得上传许可，未复现死锁。保留原锁顺序。                                                                                          |
+| [同申请重复上传](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062354342)                     | 同申请未决上传限制覆盖不同素材、模板和归档入口。                                                                                                                  |
+| [住宿版本变化](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062354347)                       | 保持原卡和历史关联，经核验重新关联现版本。                                                                                                                        |
+| [从未领取文字](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062354349)                       | 原图已成功时，重新核验后允许首次领取文字。                                                                                                                        |
+| [从直发改为需确认](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062354354)                   | 已获完整批准时只办正式欢迎，不借用批准追补预告。                                                                                                                  |
+| [跨群状态泄露风险](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062456519)                   | 先限制受信群。跨群和未知引用都不返回具体事项状态。                                                                                                                |
+| [接管前手动投递](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062456523)                     | 核对旧记录。已发、进行中和不确定均停下。                                                                                                                          |
+| [旧归档已结案](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062456527)                       | 同意换版后允许新登记，旧授权不能复用。含升级前格式。                                                                                                              |
+| [多份归档原卡](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062456535)                       | 核对当前材料与原申请附件，只用唯一匹配的原件。                                                                                                                    |
+| [相互矛盾的回执](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062456543)                     | 重复字段拒绝确认，保留未知结果。                                                                                                                                  |
+| [查群期间撤回同意](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062580483)                   | 先查成员，再从飞书核对同意、材料及原卡。                                                                                                                          |
+| [异常退出后重启](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062580489)                     | 只回收属主、文件身份和连接拒绝均核实的旧套接字。                                                                                                                  |
+| [入住后才归档](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062679868)                       | 仅有当前实际入住事件时也可按原制卡权限归档。                                                                                                                      |
+| [大群成员查询](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062679870)                       | 名册单独限 1 MiB，481 人模拟通过。发送回执仍限 64 KiB。                                                                                                           |
+| [读飞书时撤回批准](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062773785)                   | 远端读取后再次核实本次权限和两份批准。跨系统仍有时间差。                                                                                                          |
+| [附件读取期间换卡](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062773788)                   | 同一次原行读取核实同意、材料和原卡，分别比对稳定字段 ID 读取结果。                                                                                                |
+| [归档权限与发布权](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062773790)                   | 撤掉发布权，仍可按有效制卡授权归档，二花不能投递。                                                                                                                |
+| [上传途中同意换版](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062879326)                   | 仅原办理方凭原尝试、工作项、申请与摘要登记已经核对的旧回执。异人、异次、异卡均拒绝，换版后须重新登记。                                                            |
+| [保存暂停后恢复](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062879332)                     | 相同事项、图文及当前授权下，只恢复有匹配未发证据的文字。模拟解除暂停，未新增管理入口。                                                                            |
+| [撤批重开旧预告](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062879335)                     | 已领过正式许可即关闭预告。撤批后恢复直发权也不能重开。                                                                                                            |
+| [飞书列改名](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062879340)                         | 按原字段 ID 投影读到当前列名和类型，复核同一原行。改名后原卡仍可用，同名的另一列不能替代。                                                                        |
+| [补图成功的回执被掩盖](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5062964000)               | 在模拟账本和本机双栋插件复现。补图已确认且本群仅有预告权时只报告预告完成，保留正式未授权、未知结果及跨群防护。                                                    |
+| [超限文案导致只发出图片](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5063028204)             | 本地出口预先按绑定账号构造文字。长文、换行和首部空格变化已在领取许可前拒绝。上传中收紧限制也无群提交。                                                            |
+| [读取原图时撤权后仍上传](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5063092124)             | 已复现并修复。分段读取最后一字节前停用出口、撤路或改群，均零暂存、零 CDN 上传、零群发。暂存完成或等待锁时撤权，不再向 CDN 提交。已暂存的内容无法追回。            |
+| [撤回展示同意仍提交 CDN](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5063165951)             | 同一尝试在暂存、提交 CDN 和向群提交之前分别由宿主复核业务授权。五个反例已复现并修复。模拟混用新旧服务、错用许可、占用回调锁时均停发。已发送到暂存的内容不能追回。 |
+| [登记锁交接期间已核发的许可仍会排队](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5063251956) | 已复现并修复。即使锁暂时显示空闲，存在前一位被唤醒的等待者时也会停止。交接时撤回同意，模拟 CDN 提交从一次降至零，群提交零次。新请求可正常发送，历史图仍可排队。   |
+| [旧流程待发卡住接管](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5063352299)                 | 锁定旧图文和工作项。保留原请求方和分项键，核实从未领取后才凭新授权办理。任一旧分项有过领取痕迹即停止。                                                            |
+| [慢速图片交接超时](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5063352307)                   | 分配请求、宿主复核和渠道等待时间。两次慢速模拟均只上传一次，并得到图文各一条回执。                                                                                |
+| [在途住宿观测过期](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5063581531)                   | 在回调后将观测置为过期，预告及正式图片均在原尝试下完成。错误阶段、分项、依据、尝试及不明状态拒绝。                                                                |
+| [正式领取与预告结案并发](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5063581533)             | 预告补图确认后模拟后台立即取得正式许可。手动调用仍报告预告完成，正式图不重复，正式不明仍须核查。                                                                  |
 
 ## 本期范围及仍待接入的事项
 

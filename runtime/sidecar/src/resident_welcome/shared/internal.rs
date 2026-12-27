@@ -134,13 +134,68 @@ pub(super) async fn verify(
     Ok(())
 }
 
+// A verified attachment may arrive after consent was renewed. Only the
+// original uploader can settle its existing attempt. The historical source
+// stays on the card and cannot become a current approval.
+async fn receipt_basis(
+    tx: &mut Transaction<'_, Postgres>,
+    scope: &Scope,
+    r: &Request,
+) -> Result<(Uuid, String, Value, bool)> {
+    let row = sqlx::query("SELECT a.id, a.revision, a.consent_version, a.field_hash,
+            w.idempotency_key, w.metadata->'internal_card' AS card
+        FROM qintopia_agent_os.application_intake_states i
+        JOIN qintopia_agent_os.welcome_applications a ON a.id=i.application_id
+        JOIN qintopia_agent_os.work_items w ON w.id=$5
+        WHERE i.binding_id=$1 AND i.tenant_key=$2 AND i.resource_alias=$3 AND i.record_ref=$4
+        AND w.work_item_type='welcome_card' AND w.target_agent='silaoshi'
+        AND w.metadata->'internal_card' @> jsonb_build_object('application',a.id,'binding',i.binding_id,
+            'profile',$6::text,'attempt',$7::uuid,'resource',$8::text)
+        FOR SHARE OF i,a FOR UPDATE OF w")
+        .bind(scope.binding).bind(&scope.tenant).bind(&scope.alias).bind(&r.record)
+        .bind(r.work).bind(&r.profile).bind(r.attempt).bind(&r.resource)
+        .fetch_optional(&mut **tx).await?.ok_or_else(||anyhow!("artifact_conflict"))?;
+    let app: Uuid = row.get("id");
+    let card: Value = row.get("card");
+    let source = &card["source"];
+    let revision = source["revision"]
+        .as_i64()
+        .ok_or_else(|| anyhow!("artifact_conflict"))?;
+    let consent = source["consent_version"]
+        .as_i64()
+        .ok_or_else(|| anyhow!("artifact_conflict"))?;
+    let now = (
+        row.get::<i64, _>("revision"),
+        row.get::<i64, _>("consent_version"),
+    );
+    let key = format!("{}/{revision}/{consent}", key(scope, app, r));
+    ensure!(
+        row.get::<&str, _>("idempotency_key") == key
+            && matches!(card["status"].as_str(), Some("uploading" | "registered"))
+            && source["field_hash"] == r.field_hash
+            && source["material"] == r.material
+            && source["template"] == r.template
+            && (1..=now.0).contains(&revision)
+            && (1..=now.1).contains(&consent),
+        "artifact_conflict"
+    );
+    let historical =
+        (revision, consent) != now || row.get::<String, _>("field_hash") != r.field_hash;
+    Ok((app, key, source.clone(), historical))
+}
+
 pub(super) async fn archive(
     tx: &mut Transaction<'_, Postgres>,
     scope: &Scope,
     r: &Request,
 ) -> Result<Value> {
     check(r)?;
-    let (app, key, source) = current_archive(tx, scope, r).await?;
+    let (app, key, source, historical) = if r.operation == "finish_upload" && r.attempt.is_some() {
+        receipt_basis(tx, scope, r).await?
+    } else {
+        let (app, key, source) = current_archive(tx, scope, r).await?;
+        (app, key, source, false)
+    };
     check_pending_upload(tx, scope, app, r, &key).await?;
     let work = if r.operation == "open" {
         create_profile_work(
@@ -161,8 +216,10 @@ pub(super) async fn archive(
     let mut state = row.get::<Option<Value>, _>("state").unwrap_or(Value::Null);
     if r.operation == "open" {
         let known = known_attachments(tx, scope, app, &r.resource).await?;
+        let attempt = (state["status"] == "uploading" && state["profile"] == r.profile)
+            .then(|| state["attempt"].clone());
         return Ok(
-            json!({"work":work,"known_attachments":known,"digest":state["digest"],"upload_status":state["status"],"token_hash":state["token_hash"]}),
+            json!({"work":work,"attempt":attempt,"known_attachments":known,"digest":state["digest"],"upload_status":state["status"],"token_hash":state["token_hash"]}),
         );
     }
     let hash = r
@@ -192,6 +249,10 @@ pub(super) async fn archive(
                 Some("prepared" | "uploading" | "registered")
             ) =>
         {
+            ensure!(
+                state["status"] != "uploading" || r.attempt.is_some(),
+                "artifact_conflict"
+            );
             let token = r
                 .attachment
                 .as_deref()
@@ -204,7 +265,7 @@ pub(super) async fn archive(
             );
             state["status"] = json!("registered");
             state["token_hash"] = json!(token_hash);
-            json!({"artifact":state["artifact"]})
+            json!({"artifact":state["artifact"],"historical":historical})
         }
         _ => return Err(anyhow!("artifact_conflict")),
     };

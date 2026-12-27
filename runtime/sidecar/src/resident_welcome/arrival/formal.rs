@@ -373,6 +373,43 @@ pub(super) async fn prepare(
     Ok(prepared)
 }
 
+// Legacy preparations already target Erhua, but retain their original
+// requester. Lock the entire pair before the first effect. A prior claim
+// can be reset to prepared, so status alone is never sufficient.
+async fn check_legacy_work(
+    tx: &mut Transaction<'_, Postgres>,
+    scope: &Scope,
+    case: Uuid,
+    target: Uuid,
+    work: Uuid,
+    current: &Value,
+) -> Result<bool> {
+    let rows = sqlx::query("SELECT a.work_item_id,a.foundation_basis ? 'arrival_destination' AS owned,
+        a.status='prepared' AND a.fence=0 AND a.attempt_id IS NULL AND a.receipt_hash IS NULL
+        AND a.execution_epoch<=$3 AND a.target_version=$4 AND a.foundation_basis->>'tenant'=$5
+        AND w.requester_agent='anan' AND w.target_agent='erhua' AND w.work_item_type='welcome_delivery'
+        AND w.capability_key='resident_welcome.coordinate' AND w.status='awaiting_publish'
+        AND w.idempotency_key=concat('welcome-v1/',a.case_id,'/formal/',a.target_id,'/',a.part)
+        AND w.attempts=0 AND w.claimed_by IS NULL AND w.locked_at IS NULL AND w.claim_expires_at IS NULL AS untouched
+        FROM qintopia_agent_os.welcome_actions a JOIN qintopia_agent_os.work_items w ON w.id=a.work_item_id
+        WHERE a.case_id=$1 AND a.target_id=$2 AND a.phase='formal' FOR UPDATE OF a,w")
+        .bind(case).bind(target).bind(current["destination"]["epoch"].as_i64())
+        .bind(current["destination"]["target_version"].as_i64()).bind(&scope.tenant)
+        .fetch_all(&mut **tx).await?;
+    let mut adopt = false;
+    for row in rows {
+        if row.get::<Option<bool>, _>("owned") == Some(true) {
+            continue;
+        }
+        ensure!(
+            row.get::<Option<bool>, _>("untouched") == Some(true),
+            "arrival_phase_conflict"
+        );
+        adopt |= row.get::<Uuid, _>("work_item_id") == work;
+    }
+    Ok(adopt)
+}
+
 pub(super) async fn begin(
     pool: &PgPool,
     tx: &mut Transaction<'_, Postgres>,
@@ -431,6 +468,7 @@ pub(super) async fn begin(
         "awaiting_publish",
     )
     .await?;
+    let adopt = check_legacy_work(tx, scope, case, target, work, &current).await?;
     // check_history locked the previous attempt and required its exact
     // not_sent event. Cancellation alone never grants a fresh attempt.
     let resume_cancelled: bool = sqlx::query_scalar(
@@ -461,29 +499,31 @@ pub(super) async fn begin(
             artifact_id=EXCLUDED.artifact_id,foundation_basis=EXCLUDED.foundation_basis,version=welcome_actions.version+1
         WHERE (welcome_actions.status IN ('prepared','retryable') OR (welcome_actions.status='cancelled' AND $11))
             AND welcome_actions.work_item_id=EXCLUDED.work_item_id
-            AND (welcome_actions.execution_epoch=EXCLUDED.execution_epoch OR (
+            AND ($12 OR welcome_actions.execution_epoch=EXCLUDED.execution_epoch OR (
                 welcome_actions.status IN ('retryable','cancelled') AND welcome_actions.execution_epoch<EXCLUDED.execution_epoch
                 AND welcome_actions.receipt_hash IS NULL AND welcome_actions.foundation_basis ? 'arrival_destination'
                 AND welcome_actions.foundation_basis->'arrival_content'=EXCLUDED.foundation_basis->'arrival_content'))")
         .bind(case).bind(target).bind(part).bind(work).bind(basis["approval_ref"].as_str().map(Uuid::parse_str).transpose()?)
         .bind(current["destination"]["target_version"].as_i64()).bind(current["destination"]["epoch"].as_i64())
-        .bind(attempt).bind(artifact).bind(&basis).bind(resume_cancelled).execute(&mut **tx).await?;
+        .bind(attempt).bind(artifact).bind(&basis).bind(resume_cancelled).bind(adopt).execute(&mut **tx).await?;
     ensure!(updated.rows_affected() == 1, "arrival_phase_conflict");
-    // A pre-existing task may share the legacy deduplication key. Never
-    // take ownership of it or overwrite another executor's pending claim.
+    // Mark the exact work once so our own proven not_sent result can be
+    // resumed without changing the historical requester.
     let claimed = sqlx::query("UPDATE qintopia_agent_os.work_items SET status='processing',
+        metadata=CASE WHEN $4 THEN metadata || jsonb_build_object('arrival_takeover',$5::text) ELSE metadata END,
         claimed_by=$2,locked_at=now(),claim_expires_at=now()+interval '5 minutes',attempts=attempts+1
-        WHERE id=$1 AND requester_agent='erhua' AND target_agent='erhua'
+        WHERE id=$1 AND target_agent='erhua' AND (requester_agent='erhua' OR
+            (requester_agent='anan' AND ($4 OR metadata->>'arrival_takeover'=$5)))
             AND (status='awaiting_publish' OR (status='cancelled' AND $3))
             AND claimed_by IS NULL AND locked_at IS NULL AND claim_expires_at IS NULL")
-        .bind(work).bind(attempt.to_string()).bind(resume_cancelled).execute(&mut **tx).await?;
+        .bind(work).bind(attempt.to_string()).bind(resume_cancelled).bind(adopt).bind(&scope.tenant).execute(&mut **tx).await?;
     ensure!(claimed.rows_affected() == 1, "arrival_phase_conflict");
     audit(
         tx,
         Some(work),
         "arrival_formal_started",
         None,
-        json!({"attempt":attempt,"part":part,"proof_hash":req.proof_hash}),
+        json!({"attempt":attempt,"part":part,"proof_hash":req.proof_hash,"adopted_preparation":adopt}),
     )
     .await?;
     Ok(json!({"status":"started","attempt":attempt}))

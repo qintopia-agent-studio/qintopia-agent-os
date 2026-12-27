@@ -29,6 +29,34 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
         return await asyncio.wait_for(asyncio.to_thread(self.sender.deliver, self.target, part, content,
             str(uuid4()), service.sha(raw), validate), timeout=5)
 
+    async def test_slow_media_steps_do_not_consume_each_others_budget(self):
+        # Advance the loop clock at each host check and at the CDN
+        # callback. The original 120 s deadline would expire before commit.
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        elapsed = 0
+        checks = []
+        def verify():
+            nonlocal elapsed
+            checks.append(elapsed)
+            elapsed += 40
+
+        receiver = self.adapter._chart_replies
+        callback = receiver.callback
+        async def delayed(envelope):
+            nonlocal elapsed
+            elapsed += 43
+            await callback(envelope)
+
+        with (patch.object(loop, "time", lambda: clock() + elapsed),
+              patch.object(loop, "slow_callback_duration", 200),
+              patch.object(receiver, "callback", delayed)):
+            receipt = await asyncio.to_thread(self.sender.deliver, self.target, "image", self.image,
+                str(uuid4()), service.sha(PNG), verify)
+        self.assertTrue(receipt)
+        self.assertEqual(checks, [0, 40, 123])
+        self.assertEqual((len(self.uploads), len(self.calls)), (1, 1))
+
     async def test_membership_requires_exact_account_and_room(self):
         verified = {"userId": "90071992547409931234", "name": "模拟小禾"}
         same_name = {"userId": "other", "name": "模拟小禾"}
@@ -298,12 +326,12 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
                     snapshot = list(source.attachments)
                     if stage == "attachment":
                         change_source()
-                    return snapshot
+                    return "模拟原卡列", snapshot
 
                 material = source.arrival_material
 
-                def read_row(record, *, formal):
-                    value = material(record, formal=formal)
+                def read_row(record, *, formal, card_name):
+                    value = material(record, formal=formal, card_name=card_name)
                     if stage == "row":
                         change_source()
                     return value

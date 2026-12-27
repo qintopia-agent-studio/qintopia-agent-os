@@ -882,9 +882,16 @@ async fn assert_manual_receipts(
     internal["digest"] = digest.clone();
     call(internal.clone()).await?;
     internal["operation"] = json!("begin_upload");
-    assert_eq!(call(internal.clone()).await?["started"], true);
+    let upload = call(internal.clone()).await?;
+    assert_eq!(upload["started"], true);
     internal["operation"] = json!("finish_upload");
     internal["attachment"] = json!("testtoken");
+    // The previously cancelled stay upload is not this internal claim.
+    assert_eq!(
+        call(internal.clone()).await.unwrap_err().to_string(),
+        "artifact_conflict"
+    );
+    internal["attempt"] = upload["attempt"].clone();
     internal["artifact"] = call(internal.clone()).await?["artifact"].clone();
     for part in ["notice", "image", "text"] {
         internal["part"] = json!(part);

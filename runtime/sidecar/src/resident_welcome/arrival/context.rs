@@ -34,15 +34,42 @@ pub(super) async fn current(
     req: &Request,
 ) -> Result<Value> {
     let current = resolve(tx, scope, req, false).await?;
-    if let Some(attempt) = req.attempt {
-        let current_attempt:bool=sqlx::query_scalar("SELECT EXISTS(
-            SELECT 1 FROM qintopia_agent_os.resident_arrival_parts WHERE case_id=$1 AND part=$2 AND attempt_id=$3 AND status='sending' AND $4='preview'
-            UNION ALL SELECT 1 FROM qintopia_agent_os.welcome_actions WHERE case_id=$1 AND part=$2 AND attempt_id=$3 AND status='sending' AND $4='formal'
-                AND phase='formal' AND foundation_basis ? 'arrival_destination')")
-            .bind(req.case_ref).bind(&req.part).bind(attempt).bind(current["phase"].as_str()).fetch_one(&mut **tx).await?;
-        ensure!(current_attempt, "source_changed");
+    if req.attempt.is_some() {
+        require_attempt(tx, req, &current["phase"]).await?;
     }
     Ok(current)
+}
+
+async fn require_attempt(
+    tx: &mut Transaction<'_, Postgres>,
+    req: &Request,
+    phase: &Value,
+) -> Result<()> {
+    let sql = match req.phase.as_deref() {
+        Some("preview") if phase == "preview" => {
+            "SELECT EXISTS(
+            SELECT 1 FROM qintopia_agent_os.resident_arrival_parts WHERE case_id=$1 AND part=$2
+            AND attempt_id=$3 AND status='sending' AND profile=$4 FOR SHARE)"
+        }
+        Some("formal") if phase == "formal" => {
+            "SELECT EXISTS(
+            SELECT 1 FROM qintopia_agent_os.welcome_actions a
+            JOIN qintopia_agent_os.work_items w ON w.id=a.work_item_id
+            WHERE a.case_id=$1 AND a.part=$2 AND a.attempt_id=$3 AND a.status='sending'
+            AND a.phase='formal' AND a.foundation_basis ? 'arrival_destination'
+            AND w.target_agent=$4 FOR SHARE OF a)"
+        }
+        _ => return Err(anyhow!("source_changed")),
+    };
+    let valid: bool = sqlx::query_scalar(sql)
+        .bind(req.case_ref)
+        .bind(&req.part)
+        .bind(req.attempt)
+        .bind(&req.profile)
+        .fetch_one(&mut **tx)
+        .await?;
+    ensure!(valid, "source_changed");
+    Ok(())
 }
 
 // Only the alternate event admission is shared with the card host. Its
@@ -220,7 +247,7 @@ pub(super) async fn resolve(
                 || (formal && publish.status == "confirmation_required")),
         "direct_authority_required"
     );
-    if read_basis {
+    if read_basis && req.attempt.is_none() {
         ensure!(
             !parts
                 .as_object()
@@ -243,12 +270,26 @@ pub(super) async fn resolve(
         "field_hash":row.get::<String,_>("field_hash"),"application_revision":row.get::<i64,_>("application_revision"),
         "consent_version":row.get::<i64,_>("consent_version"),"projection_hash":row.get::<String,_>("projection_hash"),
         "authority":rule.grant_id,"publish":publish.grant_id,"card":card});
+    let basis_hash = digest(&serde_json::to_vec(&basis)?);
+    if read_basis {
+        // An in-flight read must match the original host proof before and
+        // after the GET. It cannot claim a new part or change the target.
+        require_attempt(tx, req, &json!(phase)).await?;
+        ensure!(
+            req.basis_hash.as_ref() == Some(&basis_hash),
+            "source_changed"
+        );
+        return Ok(
+            json!({"snapshot":snapshot,"basis_hash":basis_hash,"phase":phase,
+            "destination":destination,"parts":parts,"attempt":req.attempt,"part":req.part}),
+        );
+    }
     Ok(
         json!({"case_ref":case,"member":member,"phase":phase,"formal_due":formal_due,"scope_id":target_scope,"authority_person":author,"record":row.get::<String,_>("record_ref"),"profile":req.profile,
         "route":route,"target":row.get::<Uuid,_>("target"),"building":snapshot.building,
         "namespace":row.get::<String,_>("namespace"),"conversation":row.get::<String,_>("conversation_ref"),
         "arrival_date":arrival,"field_hash":row.get::<String,_>("field_hash"),"resource_sha256":row.get::<String,_>("resource_sha256"),
-        "destination":destination,"basis_hash":digest(&serde_json::to_vec(&basis)?),"parts":parts,"card":card}),
+        "destination":destination,"basis_hash":basis_hash,"parts":parts,"card":card}),
     )
 }
 

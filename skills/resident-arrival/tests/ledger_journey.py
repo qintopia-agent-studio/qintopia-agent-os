@@ -53,10 +53,13 @@ class Provider(FeishuWelcomeStore):
         self.photo_field = "照片"
         self.intake = load_intake()
 
+    def _field_observation(self, record, field):
+        return ["模拟原卡列"], self._field_files(record, field)
+
     def _read_row(self, record, *, include_fields=False):
         fields = {"花名": "模拟" + record, "姓名": "模拟登记名", "自我介绍": "喜欢散步，期待认识朋友。",
                   "手机号码": "13800138000", "允许公开": True}
-        fields["欢迎卡片"] = [{"file_token": token, "size": size}
+        fields["模拟原卡列"] = [{"file_token": token, "size": size}
                               for token, size in self._field_files(record, self.card_field)]
         config = {"fields": {"nickname": "花名", "name": "姓名", "phone": "手机号码", "consent": "允许公开"},
                   "consent_value": True}
@@ -126,7 +129,13 @@ def restarted_host(root, path, contexts, calls, ready):
                 else:
                     assert raw == PNG
                 provider.receipt = {"isSendSuccess": 1, "msgUniqueIdentifier": "receipt-" + attempt, "toId": chat}
-                receipt = await actual(chat, part, raw, attempt, hosts, check_route, authorize)
+                async def after_callback(step="commit"):
+                    if part == "image" and step == "commit" and c == contexts[0]:
+                        # The callback used up the remaining observation lifetime.
+                        # No channel timeout and no replacement send attempt.
+                        DatabaseLedger(path).step(fixture="expire")
+                    await authorize(step)
+                receipt = await actual(chat, part, raw, attempt, hosts, check_route, after_callback)
                 assert provider.calls[-1]["params"]["toId"] == chat
                 calls.append((c["target"], part, attempt))
                 return receipt
@@ -386,15 +395,18 @@ def main():
                 assert done.get("ok") and done["result"]["status"] == "complete", done
                 routes[revoked_building] = revoked_target
                 save()
+                source.reads.clear()
                 tick()
-                assert source.reads[-1] == ('same', True)
+                assert source.reads == [('same', True)] * 2, source.reads
                 assert sender.calls[-1][:2] == (contexts[0]['target'], 'image')
                 check_in(0)
                 tick(expected=3)
                 assert len(sender.calls) == 6
                 config["profiles"]["erhua"]["formal_routes"] = dict(routes)
                 save()
+                source.reads.clear()
                 tick()
+                assert source.reads == [('same', True)] * 2, source.reads
                 tick()
                 assert [c[:2] for c in sender.calls[6:]] == [(contexts[0]["target"], "image"), (contexts[0]["target"], "text")]
                 ledger.step(fixture="card", index=0, replace=True)

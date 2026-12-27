@@ -126,8 +126,8 @@ class ArrivalGateway:
         try:
             if access.peer_uid(writer.get_extra_info("socket")) != self.uid:
                 return
-            async with asyncio.timeout(120):
-                await self.dispatch(reader, writer)
+            async with asyncio.timeout(access.OUTLET_FRAME_SECONDS) as deadline:
+                await self.dispatch(reader, writer, deadline)
         except Exception:
             # No positive reply is possible on an unconfirmed send. The host
             # owns durable recovery and cannot switch to a fallback channel.
@@ -135,7 +135,8 @@ class ArrivalGateway:
         finally:
             writer.close()
 
-    async def dispatch(self, reader, writer):
+    async def dispatch(self, reader, writer, deadline):
+        import asyncio
         from hashlib import sha256
         from uuid import UUID
 
@@ -189,15 +190,22 @@ class ArrivalGateway:
         if sha256(data).hexdigest() != header["digest"] or (part == "image" and not data.startswith(b"\x89PNG\r\n\x1a\n")):
             raise ValueError("arrival_content_mismatch")
 
+        # Budget the full media path separately from the three host
+        # round trips. A slow header/body cannot consume that allowance.
+        checks = 3 if part == "image" else 1
+        channel = access.CHANNEL_SECONDS if part == "image" else access.OUTLET_FRAME_SECONDS
+        deadline.reschedule(asyncio.get_running_loop().time() + checks * access.HOST_CHECK_SECONDS + channel)
+
         async def authorize(step="commit"):
             check_route()
             request = {"ready": attempt, "digest": header["digest"]}
             if step != "commit":
                 request["media"] = step
             writer.write(json.dumps(request).encode() + b"\n")
-            await writer.drain()
-            if access.unique_json(await reader.readline()) != {step: attempt}:
-                raise PermissionError("arrival_not_committed")
+            async with asyncio.timeout(access.HOST_CHECK_SECONDS):
+                await writer.drain()
+                if access.unique_json(await reader.readline()) != {step: attempt}:
+                    raise PermissionError("arrival_not_committed")
             check_route()
 
         # Re-read the outlet policy after receiving a potentially slow body.

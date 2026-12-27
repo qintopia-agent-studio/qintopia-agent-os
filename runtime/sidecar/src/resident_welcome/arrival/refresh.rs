@@ -17,13 +17,17 @@ where
 {
     let mut tx = pool.begin().await?;
     let basis = context::resolve(&mut tx, scope, req, true).await?;
-    ensure!(
-        req.basis_hash.as_ref()
-            == Some(&crate::resident_welcome::digest(&serde_json::to_vec(
-                &basis
-            )?)),
-        "source_changed"
-    );
+    // In-flight reads carry the original send basis, validated by resolve.
+    // Pre-claim reads use the route proof from the preceding lookup.
+    if req.attempt.is_none() {
+        ensure!(
+            req.basis_hash.as_ref()
+                == Some(&crate::resident_welcome::digest(&serde_json::to_vec(
+                    &basis
+                )?)),
+            "source_changed"
+        );
+    }
     tx.commit().await?;
     let old: Snapshot = serde_json::from_value(basis["snapshot"].clone())?;
     let (source, property, order) = (old.source.clone(), old.property.clone(), old.order.clone());
@@ -59,6 +63,12 @@ where
         .bind(&old.source).bind(&old.property).bind(&old.order).bind(expected).bind(&fresh.revision).bind(&fresh.source_hash).execute(&mut *tx).await?;
     ensure!(updated.rows_affected() == 1, "source_changed");
     let current = context::current(&mut tx, scope, req).await?;
+    if req.attempt.is_some() {
+        ensure!(
+            current["basis_hash"] == basis["basis_hash"],
+            "source_changed"
+        );
+    }
     tx.commit().await?;
     Ok(json!({"refreshed":true,"basis_hash":current["basis_hash"]}))
 }

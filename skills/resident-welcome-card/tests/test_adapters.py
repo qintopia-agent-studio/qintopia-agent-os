@@ -36,6 +36,7 @@ class AdapterTests(unittest.TestCase):
         self.files = [{"file_token": "tokenOther", "size": len(PNG)}, {"file_token": "tokenCard", "size": len(PNG)}]
         self.downloads = {"tokenCard": PNG, "tokenOther": b"x" * len(PNG)}
         self.calls = []
+        self.card_column = {"field_id": "fldCard", "name": "欢迎卡片", "type": "attachment"}
 
     def test_explicit_hermes_context_and_bot_identity(self):
         self.store.hermes_home = str(self.directory)
@@ -65,8 +66,9 @@ class AdapterTests(unittest.TestCase):
             field = args[args.index("--field-id") + 1]
             self.assertIn(field, ("fldCard", "fldPhoto"))
             values = self.files if field == "fldCard" else self.raw["data"]["record"]["fields"].get("照片", [])
-            return {"data": {"data": [[list(values)]], "record_id_list": ["recTest"],
-                             "field_id_list": [field], "field_type_list": ["attachment"]}}
+            column = self.card_column if field == "fldCard" else {"field_id": field, "name": "照片", "type": "attachment"}
+            return {"data": {"data": [[list(values)]], "record_id_list": ["recTest"], "fields": [column["name"]],
+                             "field_id_list": [column["field_id"]], "field_type_list": [column["type"]]}}
         if args[1] == "+record-download-attachment":
             token = args[args.index("--file-token") + 1]
             (Path(cwd) / "download.bin").write_bytes(self.downloads[token])
@@ -100,7 +102,7 @@ class AdapterTests(unittest.TestCase):
                        "欢迎卡片": self.files,
                        "兴趣爱好是": {"unavailable": True}})
         with patch.object(self.store, "_lark", self.invoke), patch.object(self.store, "_field_files", side_effect=AssertionError("no photo read")):
-            value = self.store.arrival_material("recTest")
+            value = self.store.arrival_material("recTest", card_name="欢迎卡片")
             self.assertTrue(value["consent"])
             self.assertEqual(value["material"]["自我介绍"], "喜欢阅读")
             self.assertEqual(value["material"]["兴趣爱好是"], "")
@@ -108,7 +110,7 @@ class AdapterTests(unittest.TestCase):
             self.assertNotIn("private-phone", repr(value))
             self.assertNotIn("模拟住客", repr(value))
             self.assertNotIn("姓名", value["material"])
-            formal = self.store.arrival_material("recTest", formal=True)
+            formal = self.store.arrival_material("recTest", formal=True, card_name="欢迎卡片")
             self.assertEqual(formal["material"], value["material"])
             self.assertEqual(formal["verification_fields"]["name"], "模拟住客")
             self.assertEqual(formal["card_material"], value["card_material"])
@@ -117,9 +119,25 @@ class AdapterTests(unittest.TestCase):
                 self.assertEqual(data["attachment_hashes"], hashes)
                 self.assertNotIn("tokenCard", repr(data))
             del fields["欢迎卡片"]
-            self.assertEqual(self.store.arrival_material("recTest")["attachment_hashes"], [])
+            self.assertEqual(self.store.arrival_material("recTest", card_name="欢迎卡片")["attachment_hashes"], [])
             fields["模拟同意"] = "撤回"
             self.assertEqual(self.store.arrival_material("recTest")["material"], {})
+
+    def test_renamed_card_column_is_bound_by_id_not_old_name_or_photo(self):
+        fields = self.raw["data"]["record"]["fields"]
+        fields["原卡存档"] = self.files
+        fields["欢迎卡片"] = [{"file_token": "wrong", "size": 100}]
+        self.card_column["name"] = "原卡存档"
+        with patch.object(self.store, "_lark", self.invoke):
+            for formal in (False, True):
+                name, hashes = self.store.arrival_attachments("recTest")
+                receipt = self.store.arrival_material("recTest", formal=formal, card_name=name)
+                self.assertEqual(receipt["attachment_hashes"], sorted(hashes))
+            fields["原卡存档"] = []
+            self.assertFalse(self.store.arrival_material("recTest", card_name=name)["attachment_hashes"])
+            for change in ({"type": "text"}, {"field_id": "fldWrong"}, {"name": "照片"}, {"name": ""}):
+                with patch.dict(self.card_column, change), self.assertRaises(WelcomeError):
+                    self.store.arrival_attachments("recTest")
 
     def test_cli_wrapper_uses_the_same_authoritative_row(self):
         with patch.object(self.store, "_lark", self.invoke):
