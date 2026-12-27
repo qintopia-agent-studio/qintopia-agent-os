@@ -121,7 +121,7 @@ class QiWeSender:
         if reply != {"target": target, "checked_text": sha(data)}:
             raise ArrivalError("channel_not_committed")
 
-    def deliver(self, target, part, content, attempt, content_hash, validate):
+    def deliver(self, target, part, content, attempt, content_hash, validate, *, paired_text=None):
         committing = False
         try:
             namespace, chat = self.routes[target]
@@ -130,20 +130,28 @@ class QiWeSender:
                 raise ArrivalError("source_changed")
             header = {"target": target, "namespace": namespace, "chat": chat, "size": len(data),
                       "digest": content_hash, "part": part, "attempt": attempt}
-            # Older outlets reject this field before transmitting any media.
+            # Keep the caption off the provider's image request. Bind it to
+            # this private frame even when only the missing image is due.
+            caption = b""
             if part == "image":
-                header["media_checks"] = True
+                if paired_text is not None:
+                    caption = paired_text.encode("utf-8")
+                    if not 0 < len(caption) <= 32768:
+                        raise ArrivalError("source_changed")
+                header.update(media_checks=True, paired_size=len(caption), paired_digest=sha(caption))
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 # Per channel response. Host verification runs between reads.
                 client.settimeout(CHANNEL_SECONDS + 5)
                 client.connect(self.path)
                 if peer_uid(client) != self.uid:
                     raise PermissionError("gateway_identity_mismatch")
-                client.sendall(json.dumps(header).encode() + b"\n" + data)
+                client.sendall(json.dumps(header).encode() + b"\n" + data + caption)
                 with client.makefile("rb") as stream:
                     steps = ("stage", "cdn", "commit") if part == "image" else ("commit",)
                     for step in steps:
                         expected = {"ready": attempt, "digest": content_hash}
+                        if part == "image":
+                            expected["paired_digest"] = header["paired_digest"]
                         if step != "commit":
                             expected["media"] = step
                         if unique_json(stream.readline(1024)) != expected:
@@ -153,7 +161,7 @@ class QiWeSender:
                         committing = step == "commit"
                         client.sendall(json.dumps({step: attempt}).encode() + b"\n")
                     reply = unique_json(stream.readline(1024))
-                    if part == "text" and reply == {"not_sent": attempt, "digest": content_hash}:
+                    if reply == {"not_sent": attempt, "digest": content_hash}:
                         raise BeforeCommit
                     if reply["attempt"] != attempt:
                         raise ValueError("mismatched_receipt")
@@ -489,7 +497,8 @@ class ArrivalService:
                     raise
                 try:
                     if isinstance(self.sender, QiWeSender):
-                        receipt = self.sender.deliver(current["target"], part, content, attempt, content_hash, validate)
+                        receipt = self.sender.deliver(current["target"], part, content, attempt, content_hash,
+                                                      validate, paired_text=message if paired else None)
                     else:
                         receipt = self.sender(current["target"], part, content, attempt)
                     if not isinstance(receipt, str) or not receipt:

@@ -554,6 +554,26 @@ Worker、回环 HTTPS 代理、Sidecar、二花宿主、QiWe 出口和回执账�
   433 项。macOS 跳过的一项对端身份检查及排房 50 项均在断网 Linux Python
   3.11、3.12、3.13 下通过。
 
+### 配文复核、撤权和独立关停
+
+- 复核 `90084fa0` 的五条意见。先用本机套接字和模拟账本重现四个失败。末次 `verify_formal`
+  时调低限额，图片仍被提交。此时改绑出口路由，图或文虽未提交仍被记为结果不明。可选出口清理异常还会打断主通道断连。
+- 现将待发配文及其摘要随原图通过私有连接交给出口。发图许可返回后再按当前账号核验配文，原图和文字分别发送。模拟图片超限、发图撤权、发文撤权时，本次群提交均为零，原尝试登记为明确未发。图片此前已经暂存并提交 CDN，不能追回。
+- 恢复后重新领取未发分项。原图已送达只补文字。图、文调用后返回异常均保留未知，再次办理未增加调用。老版图片请求、配文摘要不符和长度越界时未上传。流程图按领取、最终复核、群提交和回执结案逐步走查。
+- 模拟出口关闭监听后清理路径抛出权限异常，核对日志、提醒任务、空间任务、普通监听器及断连状态。另用
+  `node --test skills/resident-arrival/tests/receiver-group.test.mjs`
+  复验组长退出、管道关闭后仍存活且忽略 `SIGTERM`
+  的同组子进程，约两秒后核验子进程和进程组均不存在。
+- 双库联测仍为四条模拟回执。重复断言和关停同时出错仍能查到两项错误，监听端口全部释放。
+- 隔离业务验收 `20261227221004-f7ccda7be9` 和 `20261227220929-d85a239f2f`
+  分别通过 59 和 87 项，合计 21 个场景、146 项检查，无跳过。两套临时业务库均已停止。每日新闻临时合并副本通过排房 55 项和 QiWe
+  433 项。断网 Linux Python
+  3.11、3.12、3.13 各通过排房 55 项和 macOS 跳过的对端身份检查。
+- `90084fa0`
+  的[远端 CI](https://github.com/qintopia-agent-studio/qintopia-agent-os/actions/runs/52177668570)
+  通过。本地 `pnpm check:pr:postgres`
+  也已通过，含人员协作 179 项、欢迎模块 31 项及控制面写入。未改 CI。
+
 ### 逐条核验
 
 | 原讨论                                                                                                                           | 结论及验收依据                                                                                                                                                    |
@@ -641,6 +661,11 @@ Worker、回环 HTTPS 代理、Sidecar、二花宿主、QiWe 出口和回执账�
 | [换住宿卡死](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068648505)                         | 同申请改绑住宿后，由原办理方按原工作、尝试和附件结清旧账。旧卡绑定已撤销，新卡登记在新住宿。                                                                      |
 | [清理掩盖原错误](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068648508)                     | 模拟重复回执断言与代理关闭同时失败。保留断言实际值和关闭错误，等待三项清理结束。                                                                                  |
 | [流程图漏判代次](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068648511)                     | 补图的两条入口都要求同一执行代次、直发权仍有效且未开始正式投递。跨代次不重放预告。                                                                                |
+| [配文限额过期](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068696641)                       | 把配文和摘要绑定到图片尝试。模拟末次账本复核期间下调限额，零次群提交。恢复后重验，图文各提交一次。                                                                |
+| [撤权误锁](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068696645)                           | 图、文均在最后一次核验时撤销路由。确认未提交的原尝试可按现行路由重办，接口已调用且结果异常时仍停发。                                                              |
+| [关停未隔离](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068696647)                         | 模拟可选出口删除监听路径失败，记录错误，主通道的后台任务、监听器和断连状态均完成清理。                                                                            |
+| [进程组退出漏验](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068696649)                     | 构造不继承输出管道、忽略常规退出信号的同组子进程。组长退出后独立检查整个进程组，确认子进程也已退出。                                                              |
+| [发送记账顺序](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068696654)                       | 流程图按分项先登记尝试并取得许可，最终复核后才提交。回执不明或结案前退出均拦截重发。                                                                              |
 
 ## 本期范围及仍待接入的事项
 

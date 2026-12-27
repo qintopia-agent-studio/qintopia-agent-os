@@ -2493,8 +2493,12 @@ class QiWeAdapter(BasePlatformAdapter):
 
     async def disconnect(self) -> None:
         if self._arrival_gateway:
-            await self._arrival_gateway.stop()
-            self._arrival_gateway = None
+            try:
+                await self._arrival_gateway.stop()
+            except Exception:
+                logger.error("[qiwe] resident arrival outlet cleanup failed")
+            finally:
+                self._arrival_gateway = None
         if self._comfort_tool:
             self._comfort_tool.clear()
         if self._chart_tool:

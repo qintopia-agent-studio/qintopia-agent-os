@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
 from simulated_qiwe import PNG, SimulatedQiWe, plugin, service
@@ -240,7 +240,7 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
     async def test_revoke_route_while_receiving_image_prevents_upload(self):
         header = {"target": self.target, "namespace": "simulated-qiwe", "chat": "building-1",
                   "part": "image", "size": len(PNG), "attempt": str(uuid4()), "digest": service.sha(PNG),
-                  "media_checks": True}
+                  "media_checks": True, "paired_size": 0, "paired_digest": service.sha(b"")}
         self.after_upload = Mock()
         checked = asyncio.Event()
         check = self.gateway.check
@@ -273,6 +273,23 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
                     writer.close()
                     await writer.wait_closed()
 
+    async def test_image_requires_bound_caption_before_any_upload(self):
+        raw = "预计入住".encode()
+        header = {"target": self.target, "namespace": "simulated-qiwe", "chat": "building-1",
+                  "part": "image", "size": len(PNG), "attempt": str(uuid4()), "digest": service.sha(PNG),
+                  "media_checks": True}
+        for invalid in ({}, {"paired_size": len(raw), "paired_digest": service.sha(b"other")},
+                        {"paired_size": 32769, "paired_digest": service.sha(raw)}):
+            reader, writer = await asyncio.open_unix_connection(self.path)
+            try:
+                writer.write(json.dumps({**header, **invalid}).encode() + b"\n" + PNG + raw)
+                await writer.drain()
+                self.assertEqual(await asyncio.wait_for(reader.read(1), 2), b"")
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        self.assertEqual((self.uploads, self.calls), ([], []))
+
     async def test_image_permission_cannot_skip_a_step_or_commit_a_message(self):
         attempt = str(uuid4())
         header = {"target": self.target, "namespace": "simulated-qiwe", "chat": "building-1",
@@ -285,7 +302,8 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
                 reader, writer = await asyncio.open_unix_connection(self.path)
                 try:
                     # A legacy request lacks the handshake marker altogether.
-                    request = dict(header, media_checks=True) if replies else header
+                    request = (dict(header, media_checks=True, paired_size=0, paired_digest=service.sha(b""))
+                               if replies else header)
                     writer.write(json.dumps(request).encode() + b"\n" + PNG)
                     await writer.drain()
                     for step in replies:
@@ -609,19 +627,70 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.adapter.qiwe.max_reply_chars, 2)
         self.assertEqual(self.calls, [])
 
+    async def test_gateway_cleanup_failure_does_not_abort_disconnect(self):
+        adapter = self.adapter
+        adapter._arrival_gateway = self.gateway
+        adapter._comfort_tool = adapter._chart_tool = None
+        adapter._reminder_worker = AsyncMock()
+        adapter._space_agent_completion = AsyncMock()
+        adapter._dispatch_tasks = set()
+        runner = adapter._runner = AsyncMock()
+        adapter._mark_disconnected = Mock()
+        with (patch.object(plugin.access, "remove_listener", side_effect=PermissionError("unsafe directory")),
+              self.assertLogs("adapter", level="ERROR")):
+            await adapter.disconnect()
+        self.assertIsNone(adapter._arrival_gateway)
+        self.assertFalse(self.gateway.active)
+        adapter._reminder_worker.stop.assert_awaited_once()
+        adapter._space_agent_completion.stop.assert_awaited_once()
+        runner.cleanup.assert_awaited_once()
+        adapter._mark_disconnected.assert_called_once()
+
     async def test_text_rejected_before_post_is_retryable_but_an_unknown_post_is_not(self):
+        await self.reject_at_final_check("text", "limit")
+
+    async def test_image_submission_checks_pending_caption_after_final_ledger_read(self):
+        await self.reject_at_final_check("image", "limit")
+
+    async def test_image_route_revoked_during_final_ledger_read(self):
+        await self.reject_at_final_check("image", "route")
+
+    async def test_text_route_revoked_during_final_ledger_read(self):
+        await self.reject_at_final_check("text", "route")
+
+    async def reject_at_final_check(self, rejected, change):
         from test_arrival import CASE, Source, TOKEN, context
         source = Source()
         source.attachments = [service.sha(TOKEN.encode())]
         state = dict(context(card=True), target=self.target, conversation="building-1",
                      phase="formal", member={"hash": service.sha(b"synthetic-resident")})
         claims, outcomes = [], []
+        if rejected == "text" and change == "route":
+            state["parts"] = {"image": "sent"}
+        self.after_upload = Mock()
+        active = None
+        original_send = self.adapter.send_resident_arrival
+        async def send(*args):
+            nonlocal active
+            active = args[1]
+            if isinstance(self.receipt["msgUniqueIdentifier"], str):
+                self.receipt["msgUniqueIdentifier"] = "message-" + args[3]
+            return await original_send(*args)
+        self.adapter.send_resident_arrival = send
         def step(operation, **data):
             if operation == "context":
                 return state
             if operation == "prepare_formal":
                 return {"status": "ready", "proof_hash": "1"*64, "text": "欢迎 小禾"}
             if operation == "verify_formal":
+                # Only mutate after the outlet has requested its final commit.
+                if (data["part"] == active == rejected and "not_sent" not in outcomes
+                        and (active == "text" or self.after_upload.called)):
+                    if change == "route":
+                        with patch.dict(self.config, targets={str(uuid4()): self.targets[self.target]}):
+                            self.save()
+                    else:
+                        self.adapter.qiwe.max_reply_chars = 2
                 return {"verified": True}
             if operation == "begin":
                 attempt = str(uuid4())
@@ -633,14 +702,6 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
             outcomes.append(data["outcome"])
             state["parts"][data["part"]] = data["outcome"]
             return {"status": data["outcome"]}
-        deliver = self.sender.deliver
-        def send(target, part, content, attempt, digest, validate):
-            def verify():
-                validate()
-                if part == "text" and outcomes == ["sent"]:
-                    self.adapter.qiwe.max_reply_chars = 2
-            return deliver(target, part, content, attempt, digest, verify)
-        self.sender.deliver = send
         grant = Mock(return_value="erhua")
         grant.operator_route.return_value = None
         worker = service.ArrivalService(Mock(step=step), source, self.sender, self.root)
@@ -648,22 +709,25 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
             return await asyncio.to_thread(worker.process, CASE, grant)
         with self.assertRaisesRegex(service.ArrivalError, "channel_not_committed"):
             await run()
-        self.assertEqual(outcomes, ["sent", "not_sent"])
-        self.assertEqual((len(self.uploads), len(self.calls)), (1, 1))
+        prior = int(rejected == "text" and change == "limit")
+        self.assertEqual(outcomes, ["sent"] * prior + ["not_sent"])
+        self.assertEqual((len(self.uploads), len(self.calls)), (prior + int(rejected == "image"), prior))
+        self.assertEqual(claims[-1][0], rejected)
+        self.save()
         self.adapter.qiwe.max_reply_chars = 100
-        self.receipt["msgUniqueIdentifier"] = "second-message"
         self.assertEqual((await run())["status"], "complete")
-        self.assertEqual([part for part, _ in claims], ["image", "text", "text"])
-        self.assertEqual(outcomes, ["sent", "not_sent", "sent"])
-        self.assertEqual((len(self.uploads), len(self.calls)), (1, 2))
-        # A malformed response after post, even one resembling the local
-        # negative reply, does not prove rejection before submission.
-        state["parts"] = {"image":"sent"}
+        retry = ["image", "text"] if rejected == "image" else ["text"]
+        self.assertEqual([part for part, _ in claims], ["image"] * prior + [rejected] + retry)
+        self.assertEqual(outcomes, ["sent"] * prior + ["not_sent"] + ["sent"] * len(retry))
+        self.assertEqual(len(self.calls), prior + len(retry))
+        self.assertEqual(len(self.uploads), prior + 2 * int(rejected == "image"))
+        # A provider response cannot stand in for the outlet's pre-send rejection.
+        state["parts"] = {"image":"sent"} if rejected == "text" else {}
         self.receipt["msgUniqueIdentifier"] = {"not_sent": "provider-data"}
         self.assertEqual((await run())["status"], "unknown")
         self.assertEqual((await run())["status"], "unknown")
         self.assertEqual(outcomes[-1], "unknown")
-        self.assertEqual((len(self.uploads), len(self.calls)), (1, 3))
+        self.assertEqual(len(self.calls), prior + len(retry) + 1)
 
     async def test_wrong_profile_or_peer_blocks_even_before_upload(self):
         with patch.dict(os.environ, {"HERMES_HOME": str(self.root / "other")}):

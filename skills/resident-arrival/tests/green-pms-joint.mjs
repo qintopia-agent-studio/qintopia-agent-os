@@ -1,6 +1,7 @@
 // Run from the Green PMS checkout with its tsx loader. Both databases must be disposable.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { stopReceiverGroup } from "./receiver-group.mjs";
 import { randomUUID } from "node:crypto";
 import { realpath, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -48,25 +49,19 @@ async function verifyCluster(port, user, directory, db) {
 await verifyCluster(55442, "qintopia", "pms", "qintopia_joint_test");
 await verifyCluster(55443, "postgres", "agent");
 let pms, proxy, receiver, finished, spawnError, primaryFailure;
-let closed = false;
 const waitForReceiver = (ms) =>
   Promise.race([finished, delay(ms, "timeout", { ref: false })]);
 
 async function stopReceiver() {
-  // Cargo's test binary inherits stdout and can still be waiting for the
-  // replay marker after Cargo exits. Only signal the group created below.
-  if (!receiver?.pid || closed) return;
-  for (const signal of ["SIGTERM", "SIGKILL"]) {
-    try {
-      process.kill(-receiver.pid, signal);
-    } catch (error) {
-      if (error.code !== "ESRCH") throw error;
-    }
-    if ((await waitForReceiver(2000)) !== "timeout") return;
+  if (!receiver?.pid) return;
+  try {
+    await stopReceiverGroup(receiver.pid);
+    if ((await waitForReceiver(1000)) === "timeout")
+      throw Error("receiver streams did not close");
+  } finally {
+    receiver.stdout.destroy();
+    receiver.unref();
   }
-  receiver.stdout.destroy();
-  receiver.unref();
-  throw Error("receiver process group did not close");
 }
 try {
   pms = await preparePms();
@@ -119,10 +114,7 @@ try {
     receiver.once("error", (error) => {
       spawnError = error;
     });
-    receiver.once("close", (code) => {
-      closed = true;
-      resolve(code);
-    });
+    receiver.once("close", resolve);
   });
   function checkReceiver(stage) {
     if (spawnError) throw spawnError;

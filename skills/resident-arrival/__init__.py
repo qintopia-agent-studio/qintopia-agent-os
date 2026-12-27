@@ -175,7 +175,7 @@ class ArrivalGateway:
             return
         fields = {"target", "namespace", "chat", "part", "size", "attempt", "digest"}
         if header.get("part") == "image":
-            fields.add("media_checks")
+            fields.update(("media_checks", "paired_size", "paired_digest"))
             if header.get("media_checks") is not True:
                 raise PermissionError("media_checks_required")
         if set(header) != fields:
@@ -190,28 +190,50 @@ class ArrivalGateway:
         if sha256(data).hexdigest() != header["digest"] or (part == "image" and not data.startswith(b"\x89PNG\r\n\x1a\n")):
             raise ValueError("arrival_content_mismatch")
 
+        pending_text = b""
+        if part == "image":
+            count = header["paired_size"]
+            if type(count) is not int or not 0 <= count <= 32768:
+                raise ValueError("invalid_arrival_part")
+            pending_text = await reader.readexactly(count)
+            if sha256(pending_text).hexdigest() != header["paired_digest"]:
+                raise ValueError("arrival_content_mismatch")
+
         # One authorization can include several timed ledger, membership
         # and Feishu calls. Share the remaining window across the steps
         # without cutting any one of them off at a fraction of that limit.
         remaining = access.HOST_SECONDS - access.OUTLET_FRAME_SECONDS
         deadline.reschedule(asyncio.get_running_loop().time() + remaining)
 
+        refused = {"not_sent": attempt, "digest": header["digest"]}
+
         async def authorize(step="commit"):
             check_route()
             request = {"ready": attempt, "digest": header["digest"]}
+            if part == "image":
+                request["paired_digest"] = header["paired_digest"]
             if step != "commit":
                 request["media"] = step
             writer.write(json.dumps(request).encode() + b"\n")
             await writer.drain()
             if access.unique_json(await reader.readline()) != {step: attempt}:
                 raise PermissionError("arrival_not_committed")
-            check_route()
+            # Only a matching commit followed by a failed local check can
+            # prove non-submission. No transport or receipt errors reach here.
+            try:
+                check_route()
+                if pending_text:
+                    self.adapter.arrival_text_body(chat, pending_text)
+            except (OSError, KeyError, ValueError, TypeError):
+                if step == "commit":
+                    writer.write(json.dumps(refused).encode() + b"\n")
+                    await writer.drain()
+                raise
 
-        # Re-read the outlet policy after receiving a potentially slow body.
-        # The adapter must check it at each media transfer, before group commit.
+        # The adapter awaits the final check immediately before group submission.
         receipt = await self.adapter.send_resident_arrival(chat, part, data, attempt, self.hosts, check_route, authorize)
         if part == "text" and receipt is getattr(self.adapter, "ARRIVAL_TEXT_NOT_SUBMITTED", object()):
-            result = {"not_sent": attempt, "digest": header["digest"]}
+            result = refused
         else:
             result = {"attempt": attempt, "receipt": access.confirmed_receipt(receipt)}
         writer.write(json.dumps(result).encode() + b"\n")
