@@ -461,25 +461,62 @@ async fn begin(tx: &mut Transaction<'_, Postgres>, scope: &Scope, req: &Request)
     Ok(json!({"status":"started","attempt":attempt}))
 }
 
+// A channel acknowledgement proves at most one send. Serialize the
+// receipt across cases as well as phases, while keeping same-attempt
+// retries idempotent. A collision is audit evidence, not a second success.
+async fn receipt_outcome(
+    tx: &mut Transaction<'_, Postgres>,
+    scope: &Scope,
+    req: &Request,
+) -> Result<&'static str> {
+    let hash = match (req.outcome.as_deref(), req.receipt.as_deref()) {
+        (Some("sent"), Some(hash)) if sha(hash) => hash,
+        (Some("unknown"), None) => return Ok("unknown"),
+        (Some("not_sent"), None) => return Ok("not_sent"),
+        _ => return Err(anyhow!("invalid_request")),
+    };
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(format!(
+            "arrival-receipt/{}/{}/{hash}",
+            scope.tenant, req.profile
+        ))
+        .execute(&mut **tx)
+        .await?;
+    let reused: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM qintopia_agent_os.resident_arrival_parts p
+            JOIN qintopia_agent_os.resident_arrival_runs r ON r.case_id=p.case_id
+            JOIN qintopia_agent_os.work_items w ON w.id=r.work_item_id
+            WHERE p.status='sent' AND p.receipt_hash=$1 AND p.attempt_id IS DISTINCT FROM $2
+              AND p.profile=$3 AND w.payload->>'tenant_key'=$4
+            UNION ALL
+            SELECT 1 FROM qintopia_agent_os.welcome_actions a
+            JOIN qintopia_agent_os.work_items w ON w.id=a.work_item_id
+            WHERE a.phase='formal' AND a.status='succeeded' AND a.receipt_hash=$1
+              AND a.attempt_id IS DISTINCT FROM $2 AND w.target_agent=$3
+              AND a.foundation_basis ? 'arrival_destination' AND a.foundation_basis->>'tenant'=$4)",
+    )
+    .bind(hash)
+    .bind(req.attempt)
+    .bind(&req.profile)
+    .bind(&scope.tenant)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(if reused { "unknown" } else { "sent" })
+}
+
 async fn finish(tx: &mut Transaction<'_, Postgres>, scope: &Scope, req: &Request) -> Result<Value> {
     let case = req.case_ref.unwrap();
     let part = req
         .part
         .as_deref()
         .ok_or_else(|| anyhow!("invalid_request"))?;
-    let outcome = req
-        .outcome
-        .as_deref()
-        .filter(|v| matches!(*v, "sent" | "unknown" | "not_sent"))
-        .ok_or_else(|| anyhow!("invalid_request"))?;
     let row=sqlx::query("SELECT p.status,p.receipt_hash,r.work_item_id FROM qintopia_agent_os.resident_arrival_parts p
         JOIN qintopia_agent_os.resident_arrival_runs r ON r.case_id=p.case_id JOIN qintopia_agent_os.work_items w ON w.id=r.work_item_id
         WHERE p.case_id=$1 AND p.part=$2 AND p.attempt_id=$3 AND p.profile=$4 AND w.payload->>'tenant_key'=$5 FOR UPDATE OF p,r,w")
         .bind(case).bind(part).bind(req.attempt).bind(&req.profile).bind(&scope.tenant).fetch_optional(&mut **tx).await?
         .ok_or_else(||anyhow!("permission_denied"))?;
-    if outcome == "sent" {
-        ensure!(req.receipt.as_deref().is_some_and(sha), "invalid_request");
-    }
+    let outcome = receipt_outcome(tx, scope, req).await?;
     let status = if outcome == "not_sent" {
         "prepared"
     } else {

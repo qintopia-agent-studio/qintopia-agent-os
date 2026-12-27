@@ -179,7 +179,7 @@ async fn finish(
         f,
         n,
         json!({"operation":"finish","part":part,"attempt":started["attempt"],"outcome":outcome,
-        "receipt":if outcome=="sent" {json!(digest(b"simulated-receipt"))}else{Value::Null}}),
+        "receipt":if outcome=="sent" {json!(digest(started["attempt"].as_str().unwrap().as_bytes()))}else{Value::Null}}),
     )
     .await
 }
@@ -227,6 +227,7 @@ async fn resident_arrival_postgres_receipts_and_races() -> Result<()> {
     card(&f, 1, true).await?;
     assert_eq!(start(&f, 1, "image").await?["status"], "sent");
     scenarios::formal_receipts(&f).await?;
+    scenarios::conflicting_receipts().await?;
     takeover_tests::manual_history().await?;
     Ok(())
 }

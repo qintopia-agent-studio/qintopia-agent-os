@@ -122,6 +122,62 @@ pub(super) async fn formal_receipts(f: &Fixture) -> Result<()> {
     Ok(())
 }
 
+pub(super) async fn conflicting_receipts() -> Result<()> {
+    let f = configured(true).await?;
+    setting(&f, 0, "direct", &["image", "text"], None, 0).await?;
+    card(&f, 0, false).await?;
+    let preview = start(&f, 0, "image").await?;
+    let mut receipt = json!({"operation":"finish","part":"image","attempt":preview["attempt"],
+        "outcome":"sent","receipt":digest(b"same-channel-id")});
+    for _ in 0..2 {
+        assert_eq!(request(&f, 0, receipt.clone()).await?["status"], "sent");
+    }
+    let text = start(&f, 0, "text").await?;
+    finish(&f, 0, "text", &text, "sent").await?;
+    event(
+        &f,
+        0,
+        "pms.stay.checked_in",
+        "live",
+        StayState::InHouse,
+        None,
+    )
+    .await?;
+    let mut args = image_request(&f, 0).await?;
+    let formal = request(&f, 0, args.clone()).await?;
+    assert_eq!(formal["status"], "started");
+    assert_ne!(formal["attempt"], preview["attempt"]);
+    receipt["phase"] = json!("formal");
+    receipt["attempt"] = formal["attempt"].clone();
+    for _ in 0..2 {
+        assert_eq!(request(&f, 0, receipt.clone()).await?["status"], "unknown");
+    }
+    assert_eq!(context(&f, 0).await?["parts"], json!({"image":"unknown"}));
+    args["part"] = json!("text");
+    assert_eq!(request(&f, 0, args).await?["status"], "unknown");
+    let confirmed: i64 = sqlx::query_scalar("SELECT count(*) FROM qintopia_agent_os.resident_arrival_parts WHERE case_id=$1 AND status='sent'")
+       .bind(case(&f,0)).fetch_one(&f.welcome.pool).await?;
+    assert_eq!(confirmed, 2);
+
+    // Two different cases do not share a case lock. Concurrent finishes
+    // for one channel receipt must still result in a single confirmation.
+    let f = configured(true).await?;
+    let first = start(&f, 0, "text").await?;
+    let second = start(&f, 1, "text").await?;
+    let ack = |started: &Value| {
+        json!({"operation":"finish","part":"text",
+        "attempt":started["attempt"],"outcome":"sent","receipt":digest(b"concurrent-receipt")})
+    };
+    let (left, right) = tokio::join!(request(&f, 0, ack(&first)), request(&f, 1, ack(&second)));
+    let outcomes = [left?, right?];
+    for status in ["sent", "unknown"] {
+        assert_eq!(outcomes.iter().filter(|v| v["status"] == status).count(), 1);
+    }
+    assert_eq!(request(&f, 0, ack(&first)).await?, outcomes[0]);
+    assert_eq!(request(&f, 1, ack(&second)).await?, outcomes[1]);
+    Ok(())
+}
+
 async fn missing_public_alias() -> Result<()> {
     let f = configured(false).await?;
     setting(&f, 1, "direct", &["image", "text"], None, 0).await?;
@@ -890,6 +946,18 @@ async fn prepared_before_cutover() -> Result<()> {
         .bind(0_i64)
         .execute(pool)
         .await?;
+    // Hold the first reader's shared lock on the confirmed image while
+    // another connection resolves the same pair for a PMS reread.
+    let mut reader = pool.begin().await?;
+    sqlx::query("SELECT 1 FROM qintopia_agent_os.welcome_actions WHERE case_id=$1 AND phase='formal' AND part='image' FOR SHARE")
+        .bind(case_ref).fetch_one(&mut *reader).await?;
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        request(&f, 0, json!({"operation":"refresh_route","phase":"formal"})),
+    )
+    .await??;
+    assert_eq!(read["phase"], "formal");
+    reader.commit().await?;
     let mut text = image_request(&f, 0).await?;
     assert_eq!(request(&f, 0, text.clone()).await?["status"], "sent");
     text["part"] = json!("text");

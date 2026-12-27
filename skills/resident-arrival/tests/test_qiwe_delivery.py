@@ -58,6 +58,12 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((len(self.uploads), len(self.calls)), (1, 1))
 
     async def test_formal_check_after_cdn_can_span_multiple_valid_call_timeouts(self):
+        await self.formal_after_cdn(10)
+
+    async def test_final_check_can_outlast_one_pms_observation(self):
+        await self.formal_after_cdn(22)
+
+    async def formal_after_cdn(self, context_seconds):
         from test_arrival import CASE, Source, TOKEN, context
 
         loop = asyncio.get_running_loop()
@@ -67,8 +73,10 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
         state = dict(context(card=True), target=self.target, conversation="building-1",
                      phase="formal", member={"hash": service.sha(b"synthetic-resident")})
         elapsed = 0
+        observed = 0
         active = False
         calls = []
+        issued = {}
 
         def uploaded():
             nonlocal active
@@ -81,20 +89,32 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
                 elapsed += seconds
 
         def step(operation, **data):
-            nonlocal active
+            nonlocal active, observed
+            if operation == "refresh_route":
+                return state
+            if operation == "refresh":
+                if active:
+                    self.assertEqual(data["attempt"], issued["image"])
+                    self.assertEqual(data["basis_hash"],state["basis_hash"])
+                    delay("refresh", 5)
+                observed = elapsed
+                return {"refreshed": True, "basis_hash": state["basis_hash"]}
             if operation == "finish":
                 active = False
                 state["parts"][data["part"]] = data["outcome"]
                 return {"status": data["outcome"]}
             if operation == "begin":
                 state["parts"][data["part"]] = "sending"
-                return {"status": "started", "attempt": str(uuid4())}
-            delay(operation, 10)
+                issued[data["part"]] = str(uuid4())
+                return {"status": "started", "attempt": issued[data["part"]]}
+            delay(operation, context_seconds if operation == "context" else 10)
             if operation == "context":
                 return state
             if operation == "prepare_formal":
                 return {"status": "ready", "proof_hash": "1"*64, "text": "欢迎 小禾"}
             self.assertEqual(operation, "verify_formal")
+            if elapsed - observed > 60:
+                raise service.ArrivalError("pms_refresh_required")
             return {"verified": True}
 
         def timed(name, seconds, fn):
@@ -110,12 +130,15 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
         self.sender.member_observation = timed("members", 14, self.sender.member_observation)
         grant = Mock(return_value="erhua")
         grant.operator_route.return_value = None
-        worker = service.ArrivalService(Mock(step=step), source, self.sender, self.root)
+        worker = service.ArrivalService(Mock(step=step), source, self.sender, self.root, refresh_stale=True)
         with (patch.object(loop, "time", lambda: clock() + elapsed),
               patch.object(loop, "slow_callback_duration", 200)):
             result = await asyncio.to_thread(worker.process, CASE, grant)
-        self.assertEqual(calls, ["context", "members", "prepare_formal", "attachments", "row", "verify_formal"])
-        self.assertEqual((elapsed, result["status"]), (52, "complete"))
+        checks = ["context", "members", "prepare_formal", "attachments", "row", "verify_formal"]
+        if context_seconds == 22:
+            checks += ["refresh", "attachments", "row", "verify_formal"]
+        self.assertEqual(calls, checks)
+        self.assertEqual((elapsed, result["status"]), (87 if context_seconds == 22 else 52, "complete"))
         self.assertEqual((len(self.uploads), len(self.calls)), (1, 2))
 
     async def test_membership_requires_exact_account_and_room(self):

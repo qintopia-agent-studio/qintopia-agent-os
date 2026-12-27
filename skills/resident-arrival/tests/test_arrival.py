@@ -232,6 +232,19 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual([x[1] for x in self.sender.calls], ["image"])
         self.assertFalse(ledger.responses)
 
+    def test_conflicting_formal_image_receipt_stops_the_text(self):
+        state = dict(context(card=True), phase="formal")
+        sending = dict(state, parts={"image": "sending"})
+        ready = {"status": "ready", "proof_hash": "1"*64, "text": "欢迎 小禾"}
+        worker, ledger = self.service([("context", state), ("prepare_formal", ready), ("context", state),
+            ("begin", {"status": "started", "attempt": ATTEMPT}), ("context", sending),
+            ("prepare_formal", ready), ("verify_formal", {"verified": True}), ("finish", {"status": "unknown"})])
+        result = worker.process(CASE, self.grant)
+        self.assertEqual(result, {"phase": "formal", "status": "unknown", "parts": {"image": "unknown"}})
+        self.assertEqual([c[1] for c in self.sender.calls], ["image"])
+        self.assertEqual(ledger.calls[-1][1]["receipt"], digest(("simulated-receipt-" + ATTEMPT).encode()))
+        self.assertFalse(ledger.responses)
+
     def test_completed_or_unknown_never_calls_provider_again(self):
         for parts, expected in (({"text": "sent", "image": "sent"}, "complete"), ({"text": "sending"}, "unknown"), ({"image": "unknown"}, "unknown")):
             with self.subTest(parts=parts):

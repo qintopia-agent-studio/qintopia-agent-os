@@ -429,6 +429,19 @@ Worker、回环 HTTPS 代理、Sidecar、二花宿主、QiWe 出口和回执账�
 - 对每日新闻 `8b3382a9`
   再次在副本核对，共享文件 5 个，排房通过 41 项，QiWe 通过 433 项。受控目录使用实际绝对路径，另在断网 Linux 的三个 Python 版本通过排房及对端身份核验。
 
+### 分项回执、并发回查与补卡边界
+
+- 排房 `20261227203236-757927c7a6` 通过 5 个场景、47 项检查。原欢迎
+  `20261227203354-efacbfa5d3` 通过 16 个场景、86 项检查。两套共 133 项，无跳过。
+- 针对 `7a150591`
+  的自动评审，先在临时库复现正式图片误记送达和两个连接的读锁等待，再在模拟时钟下复现单次复核超过一分钟导致提交取消。
+- 按租户、二花账号和回执摘要串行核对。预告图片回执用于正式图片，后一次记为
+  `unknown`，原图文保持成功，正式文字不提交。同一次尝试重复结案保持原结果。两个不同住宿并发使用同一回执，仅一笔成功。
+- 原图已发、旧文字尚未领取且代次已变时，在一个连接持有原图共享锁，另一个连接可以完成回查。只对领取操作锁定图文和工作项。
+- 单次正式图片复核模拟用时 64 秒时，在原尝试下重新确认观测、飞书原行及附件，再校验有效成员和图文授权。累计模拟用时 87 秒，一次上传，图文各一笔回执。成员时效要求保留。
+- [二花工具说明](../../skills/resident-arrival/SKILL.md)补齐了预告补图截止条件。另核对执行计划和本次新增中文文档的模拟术语。未使用真实模型或外发。
+- 双库同一订单取得 4 条模拟回执。每日新闻副本中排房通过 43 项，QiWe 通过 433 项。三个断网 Linux 环境各通过 43 项排房及对端身份检查。
+
 ### 逐条核验
 
 | 原讨论                                                                                                                           | 结论及验收依据                                                                                                                                                    |
@@ -484,6 +497,11 @@ Worker、回环 HTTPS 代理、Sidecar、二花宿主、QiWe 出口和回执账�
 | [领取前观测过期](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068261654)                     | 仅原步骤明确因观测过期被拒时允许回查一次。核对原依据、成员、图文及授权，失败不领许可。                                                                            |
 | [手动调用先于投递超时](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068261659)               | 手动请求等待时间覆盖两个阶段，单次出口和后台等待时限不变。模拟慢速补图后正式欢迎完整结案。                                                                        |
 | [回执检查竞态](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068261666)                       | 双库代理登记延后时限定时间等候该笔事件，未用其他事件补足数量。                                                                                                    |
+| [重复回执被认作新送达](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068316754)               | 同次幂等，异次冲突保留结果不明，正式文字不提交。跨事项并发只确认一笔。                                                                                            |
+| [回查并发升级锁](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068316757)                     | 历史核验共享读取旧文字。跨代次模拟两个连接，原图共享锁未释放时另一个连接可完成回查。                                                                              |
+| [复核耗尽观测有效期](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068316758)                 | 末次校验超时只重核该段证据，回查绑定原尝试和依据。模拟超过 60 秒的复核仍取得有效图文回执。                                                                        |
+| [补卡截止条件缺失](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068316759)                   | 指引限定同一代次、有效预告直发权、正式投递未开始且无未决外发。                                                                                                    |
+| [模拟术语不一致](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818#discussion_r5068316761)                     | 已统一执行计划验收表的两处用词，复查本次新增行。                                                                                                                  |
 
 ## 本期范围及仍待接入的事项
 

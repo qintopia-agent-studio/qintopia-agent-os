@@ -424,12 +424,15 @@ class ArrivalService:
                         raise ArrivalError("source_changed")
                     return fresh
 
-                def verify():
+                def check_pair():
                     fresh = current_attempt()
                     if formal and self.prepare_formal(fresh, grant, source) != formal:
                         raise ArrivalError("source_changed")
                     if paired:
                         self.sender.check_text(fresh["target"], message)
+                    return fresh
+
+                def check_final(fresh):
                     if self.source(fresh, recheck=True) != source:
                         raise ArrivalError("source_changed")
                     # After the final remote read, bind this attempt to the
@@ -443,9 +446,9 @@ class ArrivalService:
                         current_attempt()
                     self.authorize(grant, fresh)
 
-                def validate():
+                def recheck_on_expiry(check, *args):
                     try:
-                        verify()
+                        return check(*args)
                     except ArrivalError as error:
                         if error.code != "pms_refresh_required" or not self.refresh_stale:
                             raise
@@ -454,9 +457,14 @@ class ArrivalService:
                                                      basis_hash=verified_basis, archive_selection=selection)
                         if refreshed.get("refreshed") is not True or refreshed.get("basis_hash") != verified_basis:
                             raise ArrivalError("source_changed")
-                        # Repeat all checks, including membership, original
-                        # attachment, consent and final approval. No loop.
-                        verify()
+                    return check(*args)
+
+                def validate():
+                    fresh = recheck_on_expiry(check_pair)
+                    # A slow check can itself outlast an observation. After
+                    # a late refresh repeat the attachment/consent read and
+                    # final approval, including the member freshness gate.
+                    recheck_on_expiry(check_final, fresh)
 
                 try:
                     validate()
@@ -477,6 +485,8 @@ class ArrivalService:
                     self.ledger.step("finish", **data, attempt=attempt, outcome="unknown")
                     return {"phase": phase, "status": "unknown", "parts": {**current["parts"], part: "unknown"}}
                 finished = self.ledger.step("finish", **data, attempt=attempt, outcome="sent", receipt=sha(receipt.encode()))
+                if finished.get("status") == "unknown":
+                    return {"phase": phase, "status": "unknown", "parts": {**current["parts"], part: "unknown"}}
                 if finished.get("status") != "sent":
                     raise ArrivalError("ledger_unavailable")
                 # Sent parts are terminal. Once this receipt completes a

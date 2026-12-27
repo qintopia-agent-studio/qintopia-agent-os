@@ -185,7 +185,7 @@ pub(super) async fn check_history(
             && row.get::<i64, _>("execution_epoch") < epoch
             && (row.get::<bool, _>("text_unclaimed")
                 || continuing_text
-                || untouched_legacy(tx, scope, case, row.get("target_id"), destination)
+                || untouched_legacy(tx, scope, case, row.get("target_id"), destination, false)
                     .await?
                     .iter()
                     .any(|(_, part)| part == "text"));
@@ -389,8 +389,16 @@ async fn untouched_legacy(
     case: Uuid,
     target: Uuid,
     destination: &Value,
+    claim: bool,
 ) -> Result<Vec<(Uuid, String)>> {
-    let rows = sqlx::query("SELECT a.work_item_id,a.part,a.foundation_basis ? 'arrival_destination' AS owned,
+    // Refresh readers already share the confirmed image. Only a claim
+    // needs the exclusive lock on both actions and their work items.
+    let lock = if claim {
+        "FOR UPDATE OF a,w"
+    } else {
+        "AND a.part='text' FOR SHARE OF a,w"
+    };
+    let rows = sqlx::query(&format!("SELECT a.work_item_id,a.part,a.foundation_basis ? 'arrival_destination' AS owned,
         a.status='prepared' AND a.fence=0 AND a.attempt_id IS NULL AND a.receipt_hash IS NULL
         AND a.execution_epoch<=$3 AND a.target_version=$4 AND a.foundation_basis->>'tenant'=$5
         AND w.requester_agent='anan' AND w.target_agent='erhua' AND w.work_item_type='welcome_delivery'
@@ -398,7 +406,7 @@ async fn untouched_legacy(
         AND w.idempotency_key=concat('welcome-v1/',a.case_id,'/formal/',a.target_id,'/',a.part)
         AND w.attempts=0 AND w.claimed_by IS NULL AND w.locked_at IS NULL AND w.claim_expires_at IS NULL AS untouched
         FROM qintopia_agent_os.welcome_actions a JOIN qintopia_agent_os.work_items w ON w.id=a.work_item_id
-        WHERE a.case_id=$1 AND a.target_id=$2 AND a.phase='formal' FOR UPDATE OF a,w")
+        WHERE a.case_id=$1 AND a.target_id=$2 AND a.phase='formal' {lock}"))
         .bind(case).bind(target).bind(destination["epoch"].as_i64())
         .bind(destination["target_version"].as_i64()).bind(&scope.tenant)
         .fetch_all(&mut **tx).await?;
@@ -474,7 +482,7 @@ pub(super) async fn begin(
         "awaiting_publish",
     )
     .await?;
-    let adopt = untouched_legacy(tx, scope, case, target, &current["destination"])
+    let adopt = untouched_legacy(tx, scope, case, target, &current["destination"], true)
         .await?
         .iter()
         .any(|(id, saved_part)| *id == work && saved_part == part);
@@ -543,20 +551,20 @@ pub(super) async fn finish(
     scope: &Scope,
     req: &Request,
 ) -> Result<Value> {
-    let (state, work_state) = match req.outcome.as_deref() {
-        Some("sent") if req.receipt.as_deref().is_some_and(super::sha) => {
-            ("succeeded", "completed")
-        }
-        Some("unknown") if req.receipt.is_none() => ("unknown", "awaiting_review"),
-        Some("not_sent") if req.receipt.is_none() => ("retryable", "awaiting_publish"),
-        _ => anyhow::bail!("invalid_request"),
-    };
     let row=sqlx::query("SELECT a.id,a.work_item_id,a.status,a.receipt_hash FROM qintopia_agent_os.welcome_actions a
         JOIN qintopia_agent_os.work_items w ON w.id=a.work_item_id
         WHERE a.case_id=$1 AND a.part=$2 AND a.attempt_id=$3 AND a.phase='formal' AND w.target_agent=$4
         AND a.foundation_basis->>'tenant'=$5 AND a.foundation_basis ? 'arrival_destination' FOR UPDATE OF a,w")
         .bind(req.case_ref).bind(req.part.as_deref()).bind(req.attempt).bind(&req.profile).bind(&scope.tenant)
         .fetch_optional(&mut **tx).await?.ok_or_else(||anyhow!("permission_denied"))?;
+    let outcome = super::receipt_outcome(tx, scope, req).await?;
+    let (state, work_state) = match outcome {
+        "sent" => ("succeeded", "completed"),
+        "unknown" => ("unknown", "awaiting_review"),
+        "not_sent" => ("retryable", "awaiting_publish"),
+        _ => anyhow::bail!("invalid_request"),
+    };
+    let receipt = req.receipt.as_deref().filter(|_| outcome == "sent");
     let work: Uuid = row.get("work_item_id");
     if row.get::<&str, _>("status") != state {
         ensure!(
@@ -564,17 +572,17 @@ pub(super) async fn finish(
             "permission_denied"
         );
         sqlx::query("UPDATE qintopia_agent_os.welcome_actions SET status=$2,receipt_hash=$3,version=version+1 WHERE id=$1")
-            .bind(row.get::<Uuid,_>("id")).bind(state).bind(&req.receipt).execute(&mut **tx).await?;
+            .bind(row.get::<Uuid,_>("id")).bind(state).bind(receipt).execute(&mut **tx).await?;
         sqlx::query("UPDATE qintopia_agent_os.work_items SET status=$2,claimed_by=NULL,locked_at=NULL,claim_expires_at=NULL WHERE id=$1")
             .bind(work).bind(work_state).execute(&mut **tx).await?;
         audit(tx,Some(work),"arrival_formal_result",None,json!({"attempt":req.attempt,"part":req.part,"status":state,"receipt_hash":req.receipt})).await?;
     } else {
         ensure!(
-            row.get::<Option<String>, _>("receipt_hash") == req.receipt,
+            row.get::<Option<&str>, _>("receipt_hash") == receipt,
             "permission_denied"
         );
     }
-    Ok(json!({"status":if state=="retryable" {"prepared"} else {req.outcome.as_deref().unwrap()}}))
+    Ok(json!({"status":if state=="retryable" {"prepared"} else {outcome}}))
 }
 
 #[cfg(test)]
