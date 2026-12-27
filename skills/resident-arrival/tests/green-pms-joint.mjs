@@ -47,7 +47,27 @@ async function verifyCluster(port, user, directory, db) {
 }
 await verifyCluster(55442, "qintopia", "pms", "qintopia_joint_test");
 await verifyCluster(55443, "postgres", "agent");
-let pms, proxy, receiver, finished;
+let pms, proxy, receiver, finished, spawnError;
+let closed = false;
+const waitForReceiver = (ms) =>
+  Promise.race([finished, delay(ms, "timeout", { ref: false })]);
+
+async function stopReceiver() {
+  // Cargo's test binary inherits stdout and can still be waiting for the
+  // replay marker after Cargo exits. Only signal the group created below.
+  if (!receiver?.pid || closed) return;
+  for (const signal of ["SIGTERM", "SIGKILL"]) {
+    try {
+      process.kill(-receiver.pid, signal);
+    } catch (error) {
+      if (error.code !== "ESRCH") throw error;
+    }
+    if ((await waitForReceiver(2000)) !== "timeout") return;
+  }
+  receiver.stdout.destroy();
+  receiver.unref();
+  throw Error("receiver process group did not close");
+}
 try {
   pms = await preparePms();
   await pms.startApi();
@@ -75,6 +95,7 @@ try {
     ],
     {
       cwd: agentRoot,
+      detached: true,
       env: {
         PATH: process.env.PATH,
         HOME: process.env.HOME,
@@ -94,11 +115,17 @@ try {
   receiver.stdout.on("data", (chunk) => {
     output += chunk;
   });
-  finished = new Promise((resolve, reject) => {
-    receiver.once("error", reject);
-    receiver.once("close", (code) => resolve(code));
+  finished = new Promise((resolve) => {
+    receiver.once("error", (error) => {
+      spawnError = error;
+    });
+    receiver.once("close", (code) => {
+      closed = true;
+      resolve(code);
+    });
   });
   function checkReceiver(stage) {
+    if (spawnError) throw spawnError;
     const reason = receiver.signalCode ?? receiver.exitCode;
     if (reason !== null)
       throw Error(`receiver exited (${reason}) before ${stage}\n${output}`);
@@ -198,7 +225,7 @@ try {
   // The receiver will only resume for the original inbox receipt UUID.
   await writeFile(path.join(temp, ack.receipt_id + ".replayed"), "", { flag: "wx" });
   assert.equal(
-    await finished,
+    await waitForReceiver(60000),
     0,
     `receiver stopped (${receiver.signalCode ?? receiver.exitCode})\n${output}`
   );
@@ -232,9 +259,5 @@ try {
     "PMS booking and check-in, signed delivery, signed duplicate acknowledged, independent Erhua readback and four unchanged simulated QiWe receipts passed"
   );
 } finally {
-  if (receiver && receiver.exitCode === null && receiver.signalCode === null)
-    receiver.kill();
-  await finished;
-  await pms?.close();
-  await proxy?.close();
+  await Promise.all([stopReceiver(), pms?.close(), proxy?.close()]);
 }

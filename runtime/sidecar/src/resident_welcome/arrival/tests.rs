@@ -85,7 +85,12 @@ async fn observed_event(
 }
 
 fn verification_fields(record: &str) -> Value {
-    json!({"name":"模拟登记名","nickname":format!("模拟{record}"),"phone":"13800138000","consent":true})
+    let mut fields = json!({"name":"模拟登记名","nickname":format!("模拟{record}"),"phone":"13800138000","consent":true});
+    if record == "recArrival1" {
+        fields["interests"] = json!("阅读。".repeat(500));
+        fields["occupation"] = json!("绘画。".repeat(500));
+    }
+    fields
 }
 
 fn application_hash(record: &str) -> String {
@@ -477,18 +482,21 @@ async fn run_journey(
             .output()
     });
     tokio::pin!(task);
+    use crate::resident_welcome::arrival::{fixture_frame, CONTROL_MAX, PRIVATE_MAX};
+    let mut long_steps = std::collections::HashSet::new();
     let output = loop {
         tokio::select! {
             result=&mut task => break result??,
             accepted=listener.accept()=> {
                 let (stream,_)=accepted?;
                 let (read,mut write)=stream.into_split();
-                let mut reader=BufReader::new(read).take(8193);
+                let mut reader=BufReader::new(read).take((PRIVATE_MAX+1) as u64);
                 let mut line=String::new();
                 use tokio::io::AsyncReadExt;
                 reader.read_line(&mut line).await?;
-                ensure!(line.len()<=8192,"fixture_frame_limit");
-                let value:Value=serde_json::from_str(&line)?;
+                let frame=line.strip_suffix('\n').ok_or_else(||anyhow::anyhow!("fixture_frame_limit"))?;
+                let value=fixture_frame(frame.as_bytes())?;
+                let long_step = (frame.len()>CONTROL_MAX).then(||value["operation"].as_str().unwrap().to_owned());
                 let result=if let Some(client)=joint.clone() {
                     // The ledger runs against the real admission policy in a disposable
                     // database. Only the local PMS fixture may supply the reread.
@@ -548,6 +556,9 @@ async fn run_journey(
                 } else {
                     fixture_request(&f.welcome.pool,&f.tenant,"synthetic",value).await
                 };
+                if result.is_ok() {
+                    if let Some(step) = long_step { long_steps.insert(step); }
+                }
                 let reply=match result { Ok(v)=>json!({"ok":true,"result":v}),Err(e)=>json!({"ok":false,"error":e.to_string()}) };
                 write.write_all(format!("{reply}\n").as_bytes()).await?;
             }
@@ -558,6 +569,14 @@ async fn run_journey(
         "Python arrival journey failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    if joint.is_none() {
+        for step in ["prepare_formal", "begin", "verify_formal"] {
+            ensure!(
+                long_steps.contains(step),
+                "missing long formal frame: {step}"
+            );
+        }
+    }
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 

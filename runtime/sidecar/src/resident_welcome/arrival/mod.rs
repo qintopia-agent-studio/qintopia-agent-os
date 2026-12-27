@@ -216,11 +216,23 @@ async fn host_request() -> Result<Value> {
     handle(&pool, &scope, &req).await
 }
 
+// Only the private host's intake projection can exceed the usual
+// control envelope. Ten bounded Feishu cells can be multi-byte UTF-8.
+pub(super) const CONTROL_MAX: usize = 8192;
+pub(super) const PRIVATE_MAX: usize = 128 * 1024;
+
+#[cfg(all(test, feature = "postgres-integration-tests"))]
+pub(super) fn fixture_frame(bytes: &[u8]) -> Result<Value> {
+    let value = super::protocol::parse_unique_bounded(bytes, PRIVATE_MAX)?;
+    if value.get("fixture").is_some() {
+        ensure!(bytes.len() <= CONTROL_MAX, "fixture_frame_limit");
+    } else {
+        read_request(bytes)?;
+    }
+    Ok(value)
+}
+
 fn read_request(input: impl Read) -> Result<Request> {
-    // Only the private host's intake projection can exceed the usual
-    // control envelope. Ten bounded Feishu cells can be multi-byte UTF-8.
-    const CONTROL_MAX: usize = 8192;
-    const PRIVATE_MAX: usize = 128 * 1024;
     let mut bytes = Vec::new();
     input
         .take((PRIVATE_MAX + 1) as u64)

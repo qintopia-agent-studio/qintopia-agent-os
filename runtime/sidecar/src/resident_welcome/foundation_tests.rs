@@ -1126,6 +1126,64 @@ async fn shared_profile_ledger_reuses_card_and_fences_parts_after_unknown() -> R
         );
     }
     let workflow_request = r.clone();
+    // Isolate a different archive cell so the normal cross-profile
+    // generation and publication assertions below still use their own card.
+    let mut old = r.clone();
+    old["resource"] = json!(super::digest(b"replacement photo field"));
+    let mut changed = old.clone();
+    old["work"] = call(old.clone()).await?["work"].clone();
+    old["digest"] = json!(super::digest(b"submitted PNG"));
+    old["operation"] = json!("register");
+    let original = call(old.clone()).await?["artifact"].clone();
+    old["operation"] = json!("begin_upload");
+    let issued = call(old.clone()).await?;
+    changed["material"] = json!(super::digest(b"new photo"));
+    changed["template"] = json!("new-template");
+    let recovered = call(changed.clone()).await?;
+    assert_eq!(recovered["work"], old["work"]);
+    assert_eq!(recovered["receipt_only"], true);
+    assert_eq!(recovered["attempt"], issued["attempt"]);
+    assert_eq!(recovered["receipt_material"], old["material"]);
+    assert_eq!(
+        recovered["receipt_template_hash"],
+        super::digest(b"fixture-v10")
+    );
+    old["attempt"] = issued["attempt"].clone();
+    old["operation"] = json!("finish_upload");
+    old["receipt_only"] = json!(true);
+    old["attachment"] = json!("submittedToken");
+    for (key, bad) in [
+        ("attempt", json!(Uuid::new_v4())),
+        ("work", json!(Uuid::new_v4())),
+        ("material", changed["material"].clone()),
+        ("template", changed["template"].clone()),
+        ("digest", json!(super::digest(b"other PNG"))),
+    ] {
+        let mut wrong = old.clone();
+        wrong[key] = bad;
+        assert!(call(wrong).await.is_err(), "{key}");
+    }
+    let done = call(old.clone()).await?;
+    assert_eq!(done["historical"], true);
+    assert_eq!(done["artifact"], original);
+    assert_eq!(call(old.clone()).await?, done);
+    let inactive:bool=sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM qintopia_agent_os.welcome_artifact_bindings WHERE artifact_id=$1")
+        .bind(id(&original)).fetch_one(pool).await?;
+    assert!(inactive);
+    old["operation"] = json!("begin_send");
+    old["artifact"] = original;
+    old["receipt_only"] = json!(false);
+    assert!(call(old).await.is_err());
+    let next = call(changed.clone()).await?;
+    assert_ne!(next["work"], recovered["work"]);
+    assert_eq!(
+        next["known_attachments"],
+        json!([super::digest(b"submittedToken")])
+    );
+    changed["work"] = next["work"].clone();
+    changed["digest"] = json!(super::digest(b"replacement PNG"));
+    changed["operation"] = json!("register");
+    assert_eq!(call(changed).await?["upload_status"], "prepared");
     let work = call(r.clone()).await?["work"].clone();
     r["profile"] = json!("other-agent");
     r["authorization"] = registered;

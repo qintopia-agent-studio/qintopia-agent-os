@@ -37,7 +37,7 @@ class DatabaseLedger:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(20)
             sock.connect(self.path)
-            sock.sendall(json.dumps(value).encode() + b"\n")
+            sock.sendall(json.dumps(value, ensure_ascii=False, allow_nan=False).encode() + b"\n")
             with sock.makefile("rb") as stream:
                 reply = json.loads(stream.readline(65537))
         if not reply["ok"]:
@@ -63,6 +63,9 @@ class Provider(FeishuWelcomeStore):
                               for token, size in self._field_files(record, self.card_field)]
         config = {"fields": {"nickname": "花名", "name": "姓名", "phone": "手机号码", "consent": "允许公开"},
                   "consent_value": True}
+        if record == "recArrival1":
+            fields.update({"兴趣": "阅读。" * 500, "职业": "绘画。" * 500})
+            config["fields"].update(interests="兴趣", occupation="职业")
         raw = {"code": 0, "data": {"record": {"record_id": record, "fields": fields}}}
         observed = self.intake.projection(raw, record, config, include_fields=include_fields)
         assert observed["field_hash"] == self.contexts[record]["field_hash"]

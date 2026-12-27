@@ -52,9 +52,15 @@ class ServiceTests(unittest.TestCase):
         self.assertFalse(self.provider.sends)
 
     def test_pre_upgrade_attempt_only_reconciles_the_submitted_original(self):
+        self.recover_submitted(internal=True)
+
+    def test_shared_attempt_after_photo_change_only_settles_the_submitted_original(self):
+        self.recover_submitted(internal=False)
+
+    def recover_submitted(self, internal):
         record = "recFixture"
         source = self.provider.read(record)
-        args = {"profile": "silaoshi", "record": record, "internal_only": True,
+        args = {"profile": "silaoshi", "record": record, "internal_only": internal,
                 "resource": source["resource_sha256"], "material": source["revision"],
                 "field_hash": source["intake_field_hash"], "template": "fixture-v1"}
         original = self.ledger.step
@@ -62,9 +68,10 @@ class ServiceTests(unittest.TestCase):
         receipts = []
         def step(operation, **data):
             if operation == "finish_upload":
-                receipts.append(data["attempt"])
-                if len(receipts) == 1:
+                if not receipts:
+                    receipts.append(claims[0])
                     raise TimeoutError
+                receipts.append(data["attempt"])
                 self.assertEqual(data["field_hash"], "1"*64)
                 self.assertEqual(data["material"], "1"*64)
                 self.assertEqual(data["template"], "fixture-v1")

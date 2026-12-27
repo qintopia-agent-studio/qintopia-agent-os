@@ -123,6 +123,30 @@ pub(super) async fn manual_history() -> Result<()> {
             assert_eq!(result?["phase"], "formal");
         }
     }
+    let replacement: Uuid = sqlx::query_scalar(
+        "INSERT INTO qintopia_agent_os.welcome_applications(source_instance,resource_ref,record_ref,person_id,revision,valid,consent_version,consent_active,field_hash)
+         SELECT source_instance,resource_ref,'recReplacement',person_id,1,true,1,true,$2
+         FROM qintopia_agent_os.welcome_applications WHERE id=$1 RETURNING id")
+        .bind(app).bind(application_hash("recReplacement")).fetch_one(pool).await?;
+    sqlx::query("UPDATE qintopia_agent_os.welcome_cases SET application_id=$2 WHERE id=$1")
+        .bind(case(&f, 0))
+        .bind(replacement)
+        .execute(pool)
+        .await?;
+    for status in ["sending", "unknown", "sent", "not_sent"] {
+        sqlx::query(state)
+            .bind(work)
+            .bind(json!({"status":status,"case_ref":case(&f,0)}))
+            .execute(pool)
+            .await?;
+        let result = context(&f, 0).await;
+        if status == "not_sent" {
+            assert_eq!(result?["destination"]["application"], json!(replacement));
+        } else {
+            assert_eq!(result.unwrap_err().to_string(), "arrival_phase_conflict");
+            assert_eq!(context(&f, 1).await?["phase"], "preview");
+        }
+    }
     Ok(())
 }
 

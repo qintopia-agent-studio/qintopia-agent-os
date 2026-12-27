@@ -229,7 +229,10 @@ pub(super) async fn check_manual_history(
              ON t.source_instance=b.source_instance AND t.property_id=b.property_id AND t.kind='building'
            CROSS JOIN (VALUES ('image'),('text')) p(part)
            JOIN qintopia_agent_os.work_items w ON w.idempotency_key=
-             concat('manual-welcome/',b.id,'/',$2::uuid,'/',t.id,'/',p.part)
+             concat('manual-welcome/',b.id,'/',
+               CASE WHEN w.metadata->'manual_welcome' ? 'case_ref'
+                 THEN split_part(w.idempotency_key,'/',3) ELSE $2::uuid::text END,
+               '/',t.id,'/',p.part)
            WHERE b.tenant_key=$1 AND current.id=$3 AND w.metadata ? 'manual_welcome'
         ), stays AS (
            SELECT c.id FROM qintopia_agent_os.welcome_cases c
@@ -316,6 +319,151 @@ async fn known_attachments(
             .bind(application).bind(resource)
             .bind(json!({"binding":scope.binding,"application":application,"resource":resource,"status":"registered"}))
             .fetch_all(&mut **tx).await.map_err(Into::into)
+}
+
+async fn register_attachment(
+    tx: &mut Transaction<'_, Postgres>,
+    work: Uuid,
+    artifact: Uuid,
+    uri: &str,
+) -> Result<()> {
+    let updated = sqlx::query(
+        "UPDATE qintopia_agent_os.welcome_upload_intents
+         SET status='registered',storage_ref=$2,updated_at=now()
+         WHERE artifact_id=$1 AND (storage_ref IS NULL OR storage_ref=$2)",
+    )
+    .bind(artifact)
+    .bind(uri)
+    .execute(&mut **tx)
+    .await?;
+    ensure!(updated.rows_affected() == 1, "artifact_conflict");
+    let updated = sqlx::query(
+        "UPDATE qintopia_agent_os.artifacts SET artifact_uri=$2
+         WHERE id=$1 AND (artifact_uri IS NULL OR artifact_uri=$2)",
+    )
+    .bind(artifact)
+    .bind(uri)
+    .execute(&mut **tx)
+    .await?;
+    ensure!(updated.rows_affected() == 1, "artifact_conflict");
+    sqlx::query(
+        "UPDATE qintopia_agent_os.work_items
+         SET status='completed',metadata=metadata-'shared_upload_claim' WHERE id=$1",
+    )
+    .bind(work)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+// Reconcile the old upload without reopening its card for this stay. A
+// changed key must not hide the original attempt from its issuing host.
+async fn shared_receipt(
+    tx: &mut Transaction<'_, Postgres>,
+    scope: &Scope,
+    req: &Request,
+    basis: &PgRow,
+    current: &str,
+) -> Result<Option<Value>> {
+    let open = req.operation == "open";
+    if !open && !req.receipt_only {
+        return Ok(None);
+    }
+    ensure!(
+        open || (req.operation == "finish_upload" && req.work.is_some() && req.attempt.is_some()),
+        "invalid_request"
+    );
+    let app: Uuid = basis.get("application_id");
+    let case: Uuid = basis.get("case_id");
+    let owner = json!({"tenant":scope.tenant,"binding":scope.binding,"profile":req.profile});
+    let row = sqlx::query(
+        "SELECT w.id,w.idempotency_key, ar.id AS artifact,ar.content_hash,
+              b.template_version, b.case_version,b.application_revision,
+              split_part(w.idempotency_key,'/',-2) AS material,
+              coalesce(w.metadata->'shared_upload_claim',w.metadata->'shared_upload_receipt') AS claim,
+              u.status,u.storage_ref
+         FROM qintopia_agent_os.welcome_artifact_bindings b
+         JOIN qintopia_agent_os.artifacts ar ON ar.id=b.artifact_id AND ar.artifact_type='welcome_card'
+         JOIN qintopia_agent_os.welcome_upload_intents u ON u.artifact_id=ar.id AND u.content_hash=ar.content_hash
+         JOIN qintopia_agent_os.work_items w ON w.id=ar.work_item_id AND w.work_item_type='welcome_card'
+              AND w.capability_key='resident_welcome.coordinate'
+         WHERE b.case_id=$1 AND b.application_id=$2 AND ar.metadata->>'shared_archive_resource'=$3
+           AND (($4 AND w.idempotency_key<>$5) OR (NOT $4 AND w.id=$6))
+           AND ((u.status='uploading' AND w.metadata->'shared_upload_claim' @> $7)
+             OR (NOT $4 AND u.status='registered' AND b.revoked_at IS NOT NULL
+                 AND w.metadata->'shared_upload_receipt' @> $7))
+         LIMIT 1 FOR UPDATE OF b,ar,u,w")
+        .bind(case).bind(app).bind(&req.resource).bind(open).bind(current).bind(req.work).bind(owner)
+        .fetch_optional(&mut **tx).await?;
+    let Some(row) = row else {
+        ensure!(open, "artifact_conflict");
+        return Ok(None);
+    };
+    let work: Uuid = row.get("id");
+    let old: &str = row.get("idempotency_key");
+    let template: &str = row.get("template_version");
+    let material: &str = row.get("material");
+    let hash: &str = row.get("content_hash");
+    let claim: Value = row.get("claim");
+    let attempt = claim["attempt"]
+        .as_str()
+        .and_then(|v| Uuid::parse_str(v).ok())
+        .ok_or_else(|| anyhow!("artifact_conflict"))?;
+    let version: i64 = row.get("case_version");
+    let revision: i64 = row.get("application_revision");
+    ensure!(
+        sha(material)
+            && sha(hash)
+            && old
+                == format!(
+                    "shared-welcome-card/{case}/{version}/{revision}/{template}/{material}/{}",
+                    req.resource
+                ),
+        "artifact_conflict"
+    );
+    if open {
+        check_pending_upload(tx, scope, app, req, old).await?;
+        return Ok(Some(
+            json!({"work":work,"attempt":attempt,"digest":hash,"upload_status":"uploading",
+            "receipt_only":true,"receipt_material":material,"receipt_template_hash":digest(template.as_bytes())}),
+        ));
+    }
+    ensure!(
+        req.attempt == Some(attempt)
+            && req.material == material
+            && req.template == template
+            && req.digest.as_deref() == Some(hash),
+        "artifact_conflict"
+    );
+    let artifact: Uuid = row.get("artifact");
+    let uri = storage_ref(
+        app,
+        artifact,
+        req.attachment
+            .as_deref()
+            .ok_or_else(|| anyhow!("artifact_conflict"))?,
+    )?;
+    if row.get::<&str, _>("status") == "registered" {
+        ensure!(
+            row.get::<Option<&str>, _>("storage_ref") == Some(&uri),
+            "artifact_conflict"
+        );
+    } else {
+        sqlx::query("UPDATE qintopia_agent_os.welcome_artifact_bindings SET revoked_at=coalesce(revoked_at,now()) WHERE artifact_id=$1")
+            .bind(artifact).execute(&mut **tx).await?;
+        sqlx::query("UPDATE qintopia_agent_os.work_items SET metadata=jsonb_set(metadata,'{shared_upload_receipt}',$2) WHERE id=$1")
+            .bind(work).bind(claim).execute(&mut **tx).await?;
+        register_attachment(tx, work, artifact, &uri).await?;
+        audit(
+            tx,
+            Some(work),
+            "shared_card_attachment_verified",
+            None,
+            json!({"artifact_ref":artifact,"profile":req.profile,"historical":true}),
+        )
+        .await?;
+    }
+    Ok(Some(json!({"artifact":artifact,"historical":true})))
 }
 
 async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
@@ -440,6 +588,10 @@ async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
         "shared-welcome-card/{case}/{version}/{revision}/{}/{}/{}",
         req.template, req.material, req.resource
     );
+    if let Some(result) = shared_receipt(&mut tx, scope, req, basis, &key).await? {
+        tx.commit().await?;
+        return Ok(result);
+    }
     check_pending_upload(&mut tx, scope, basis.get("application_id"), req, &key).await?;
     let work: Uuid = if req.operation == "open" {
         create_profile_work(
@@ -548,17 +700,7 @@ async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
                     .as_deref()
                     .ok_or_else(|| anyhow!("artifact_conflict"))?;
                 let uri = storage_ref(basis.get("application_id"), artifact, token)?;
-                let updated=sqlx::query("UPDATE qintopia_agent_os.welcome_upload_intents SET status='registered',storage_ref=$2,updated_at=now() WHERE artifact_id=$1 AND (storage_ref IS NULL OR storage_ref=$2)")
-                    .bind(artifact).bind(&uri).execute(&mut *tx).await?;
-                ensure!(updated.rows_affected() == 1, "artifact_conflict");
-                let updated = sqlx::query("UPDATE qintopia_agent_os.artifacts SET artifact_uri=$2 WHERE id=$1 AND (artifact_uri IS NULL OR artifact_uri=$2)").bind(artifact).bind(&uri).execute(&mut *tx).await?;
-                ensure!(updated.rows_affected() == 1, "artifact_conflict");
-                sqlx::query(
-                    "UPDATE qintopia_agent_os.work_items SET status='completed',metadata=metadata-'shared_upload_claim' WHERE id=$1",
-                )
-                .bind(work)
-                .execute(&mut *tx)
-                .await?;
+                register_attachment(&mut tx, work, artifact, &uri).await?;
                 if row.get::<&str, _>("upload_status") != "registered" {
                     audit(
                         &mut tx,

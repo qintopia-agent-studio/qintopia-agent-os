@@ -359,9 +359,9 @@ class WelcomeCardService:
         if (not found or (token_hash and hashlib.sha256(found.encode()).hexdigest() != token_hash)
                 or not downloaded.is_file() or png_hash(downloaded) != digest):
             raise WelcomeError("upload_unconfirmed")
-        # An internal upload receipt is evidence of an already verified
+        # An upload receipt is evidence of an already verified
         # attachment. Bind it to the issuing attempt, never a new approval.
-        attempt = opened.get("attempt") if args.get("internal_only") else None
+        attempt = opened.get("attempt") if args.get("internal_only") or receipt_only else None
         if not attempt:
             self.check_current(record, source, authorize)
         receipt = {"attempt": attempt} if attempt else {}
