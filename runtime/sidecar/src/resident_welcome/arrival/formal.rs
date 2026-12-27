@@ -319,10 +319,10 @@ async fn approved_pair(
         {
             Ok(basis) => pair[part] = basis,
             Err(err)
-                if req.operation == "verify_formal"
+                if matches!(req.operation.as_str(), "begin" | "verify_formal")
                     && err.to_string() == "current_target_membership_required" =>
             {
-                // Only a stale positive observation can be refreshed in flight.
+                // Only a stale positive observation can be refreshed before submission.
                 let link: Uuid = serde_json::from_value(current["member"]["link"].clone())?;
                 let stale: bool = sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_members

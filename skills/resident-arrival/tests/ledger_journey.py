@@ -139,6 +139,8 @@ def restarted_host(root, path, contexts, calls, ready):
                     await authorize(step)
                 receipt = await actual(chat, part, raw, attempt, hosts, check_route, after_callback)
                 assert provider.calls[-1]["params"]["toId"] == chat
+                if c == contexts[1] and part == "image" and first_claim:
+                    assert len(provider.queries) > first_claim[1]
                 if expired and c == contexts[0] and part == "image":
                     assert member_expired and attempt == uploaded_attempt
                 calls.append((c["target"], part, attempt))
@@ -150,9 +152,17 @@ def restarted_host(root, path, contexts, calls, ready):
             expired = False
             member_expired = False
             uploaded_attempt = None
+            first_claim = None
 
             def step(operation, **value):
-                nonlocal expired, member_expired
+                nonlocal expired, member_expired, first_claim
+                if (operation == "begin" and value["phase"] == "formal" and value["part"] == "image"
+                        and value["case_ref"] == contexts[1]["case_ref"]):
+                    if first_claim is None:
+                        first_claim = (value, len(provider.queries))
+                        original_step(fixture="expire", member=True, member_only=True, index=1)
+                    else:
+                        assert first_claim[0] == value and len(provider.queries) > first_claim[1]
                 if (not member_expired and operation == "verify_formal" and value["part"] == "image"
                         and value["case_ref"] == contexts[0]["case_ref"] and value["attempt"] == uploaded_attempt):
                     member_expired = True
@@ -411,6 +421,9 @@ def main():
                 config["profiles"]["erhua"]["formal_routes"] = dict(routes)
                 save()
                 tick(expected=3)
+                # The other building is still blocked. A member-only expiry
+                # must recover in this first round, not on a new scheduled run.
+                assert len(sender.calls) == 5, sender.calls[:]
                 tick(expected=3)
                 assert [c[:2] for c in sender.calls[3:]] == [(contexts[1]["target"], "image"), (contexts[1]["target"], "text")], sender.calls[:]
                 # Profile and operator are authorized, but the current group

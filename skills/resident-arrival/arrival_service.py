@@ -260,13 +260,19 @@ class ArrivalService:
             raise ArrivalError("card_readback_required")
         return content
 
+    def refreshable(self, error, formal):
+        return self.refresh_stale and (
+            error.code == "pms_refresh_required" or
+            (error.code == "member_refresh_required" and formal is not None and isinstance(self.sender, QiWeSender))
+        )
+
     def before_claim(self, grant, expected, action, *, source=None, formal=None):
         # Retry only an explicit rejection before a claim. A lost reply,
         # an issued attempt or an external send must never be replayed here.
         try:
             return action()
         except ArrivalError as error:
-            if not self.refresh_stale or error.code != "pms_refresh_required":
+            if not self.refreshable(error, formal):
                 raise
         phase = expected.get("phase", "preview")
         self.authorize(grant, expected)
@@ -464,9 +470,7 @@ class ArrivalService:
                     try:
                         check_final(fresh)
                     except ArrivalError as error:
-                        stale_member = (error.code == "member_refresh_required" and formal
-                                        and isinstance(self.sender, QiWeSender))
-                        if not self.refresh_stale or (error.code != "pms_refresh_required" and not stale_member):
+                        if not self.refreshable(error, formal):
                             raise
                         # Either observation can age while refreshing the other.
                         # Keep the original attempt and approved pair. Missing or

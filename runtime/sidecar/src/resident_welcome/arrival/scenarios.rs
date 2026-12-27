@@ -224,6 +224,69 @@ pub(super) async fn current_check_in() -> Result<()> {
     Ok(())
 }
 
+// Start with an actual retryable formal image. The reread can finish its
+// network phase, but must wait for this case before taking any write-side row locks.
+pub(super) async fn refresh_during_retry(f: &Fixture, mut wire: Value) -> Result<()> {
+    use crate::resident_welcome::arrival::{fixture_formal_begin, fixture_refresh};
+    let pool = &f.welcome.pool;
+    let case_ref = case(f, 0);
+    let mut args = image_request(f, 0).await?;
+    let started = request(f, 0, args.clone()).await?;
+    assert_eq!(started["status"], "started");
+    let stopped = request(
+        f,
+        0,
+        json!({"operation":"finish","phase":"formal","part":"image",
+        "attempt":started["attempt"],"outcome":"not_sent"}),
+    )
+    .await?;
+    assert_eq!(stopped["status"], "prepared");
+    let basis = request(f, 0, json!({"operation":"refresh_route","phase":"formal"})).await?;
+    let (read, observed) = std::sync::mpsc::channel();
+    let refresh = fixture_refresh(
+        pool,
+        &f.tenant,
+        "synthetic",
+        json!({"operation":"refresh","case_ref":case_ref,"profile":"erhua","phase":"formal","basis_hash":basis["basis_hash"]}),
+        move |_, _, _| {
+            wire["observed_at"] = json!(Utc::now());
+            read.send(())?;
+            Ok(wire)
+        },
+    );
+    tokio::pin!(refresh);
+    let mut claim = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(format!("resident-arrival/{case_ref}"))
+        .execute(&mut *claim)
+        .await?;
+    let wait = async {
+        loop {
+            let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_locks
+                WHERE locktype='advisory' AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))")
+                .fetch_one(&mut *claim).await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        early=&mut refresh=>anyhow::bail!("refresh did not wait for retry: {early:?}"),
+        waited=tokio::time::timeout(std::time::Duration::from_secs(4),wait)=>waited??,
+    };
+    observed.try_recv()?;
+    args["profile"] = json!("erhua");
+    args["case_ref"] = json!(case_ref);
+    let next = fixture_formal_begin(pool, &mut claim, &f.tenant, &args).await?;
+    assert_eq!(next["status"], "started");
+    assert_ne!(next["attempt"], started["attempt"]);
+    // Roll back the simulated claimant. The host will actually send later.
+    claim.rollback().await?;
+    assert_eq!(refresh.await?["refreshed"], true);
+    Ok(())
+}
+
 pub(super) async fn conflicting_receipts() -> Result<()> {
     let f = configured(true).await?;
     setting(&f, 0, "direct", &["image", "text"], None, 0).await?;

@@ -509,6 +509,9 @@ async fn run_journey(
                     let updated=sqlx::query("UPDATE qintopia_agent_os.welcome_source_versions SET projection=projection || $2,projection_hash=$3 WHERE source_instance=$1 AND property_id='fixture-property' AND aggregate_type='order' AND aggregate_id=$5 AND revision=$4::numeric")
                         .bind(source).bind(json!(snap)).bind(&snap.source_hash).bind(&snap.revision).bind(&snap.order).execute(&f.welcome.pool).await?;
                     ensure!(updated.rows_affected()==1,"fixture_revision");
+                    if n == 0 && snap.state == StayState::InHouse {
+                        scenarios::refresh_during_retry(f, wire).await?;
+                    }
                     read_roots.insert(case(f,n),value["root"].as_str().unwrap().to_owned()); Ok(json!({}))
                 } else if value["fixture"]=="check_in" {
                     let n=value["index"].as_u64().unwrap() as usize;
@@ -517,8 +520,10 @@ async fn run_journey(
                     Ok(json!({}))
                 } else if value["fixture"]=="expire" {
                     if value["member"]==true {
+                        let index = value["index"].as_u64().unwrap_or(0) as usize;
+                        ensure!(index < 2,"fixture_index");
                         let stale = sqlx::query("UPDATE qintopia_agent_os.welcome_members SET observed_at=clock_timestamp()-interval '2 minutes' WHERE target_id=$1 AND current")
-                            .bind(target(f,0)).execute(&f.welcome.pool).await?;
+                            .bind(target(f,index)).execute(&f.welcome.pool).await?;
                         ensure!(stale.rows_affected()>0,"missing_member_observation");
                     }
                     if value["member_only"] != true {

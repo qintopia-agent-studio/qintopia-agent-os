@@ -251,6 +251,15 @@ fn read_request(input: impl Read) -> Result<Request> {
     Ok(req)
 }
 
+async fn lock_case(tx: &mut Transaction<'_, Postgres>, req: &Request) -> Result<()> {
+    let case = req.case_ref.ok_or_else(|| anyhow!("invalid_request"))?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(format!("resident-arrival/{case}"))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
     ensure!(req.profile == "erhua", "permission_denied");
     ensure!(
@@ -295,11 +304,7 @@ async fn handle(pool: &PgPool, scope: &Scope, req: &Request) -> Result<Value> {
         tx.commit().await?;
         return Ok(json!({"cases":rows}));
     }
-    let case = req.case_ref.ok_or_else(|| anyhow!("invalid_request"))?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
-        .bind(format!("resident-arrival/{case}"))
-        .execute(&mut *tx)
-        .await?;
+    lock_case(&mut tx, req).await?;
     if matches!(
         req.operation.as_str(),
         "prepare_formal" | "verify_formal" | "begin"

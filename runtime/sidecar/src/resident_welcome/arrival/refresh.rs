@@ -48,6 +48,8 @@ where
     expected["business_date"] = json!(fresh.business_date);
     ensure!(serde_json::to_value(&fresh)? == expected, "source_changed");
     let mut tx = pool.begin().await?;
+    // Serialize with claims after the GET and before locking the order or its actions.
+    super::lock_case(&mut tx, req).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
         .bind(format!(
             "welcome-order/{}/{}/{}",
