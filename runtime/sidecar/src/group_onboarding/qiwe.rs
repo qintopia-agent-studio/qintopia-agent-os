@@ -152,6 +152,23 @@ impl Reader<'_> {
     }
 
     pub fn details(&mut self, requested: &[String]) -> Result<Vec<Option<Summary>>, Failure> {
+        self.rooms(requested, |room, ctx, id| summary(room, ctx, ctx.bound(id)))
+    }
+
+    /// Only compare the title of previously distinct groups. No member
+    /// fields are projected into the verification state.
+    pub fn names(&mut self, requested: &[String]) -> Result<Vec<Option<String>>, Failure> {
+        self.rooms(requested, |room, ctx, _| {
+            display_name(&room["roomName"], ctx.name_encoding)
+                .map(|name| super::query::name_key(&name))
+        })
+    }
+
+    fn rooms<T: Clone>(
+        &mut self,
+        requested: &[String],
+        project: impl Fn(&Value, &Context<'_>, &str) -> Option<T>,
+    ) -> Result<Vec<Option<T>>, Failure> {
         let data = self.request("/room/batchGetRoomDetail", json!({"roomIdList": requested}))?;
         let rows = data["roomList"].as_array().ok_or(Failure::Incomplete)?;
         // Never associate by position, name, aliases or the first row.
@@ -166,7 +183,7 @@ impl Reader<'_> {
             if !seen.insert(i) {
                 return Err(Failure::Incomplete);
             }
-            found[i] = summary(room, self.ctx, self.ctx.bound(&id));
+            found[i] = project(room, self.ctx, &id);
         }
         Ok(found)
     }

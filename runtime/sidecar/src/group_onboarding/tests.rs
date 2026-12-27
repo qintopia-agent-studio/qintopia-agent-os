@@ -136,6 +136,13 @@ fn select(page: &Page, index: usize) -> Selection {
     }
 }
 
+fn ready(result: Result<Verification, Error>) -> VerifiedTarget {
+    match result.unwrap() {
+        Verification::Ready(target) => target,
+        Verification::MoreNames => panic!("name checks not finished"),
+    }
+}
+
 fn initial(dir: &mut Directory, ctx: &Context<'_>) -> Page {
     let mut io = Script::single();
     let page = dir.search(ctx, Search::default(), &mut io).unwrap();
@@ -281,6 +288,7 @@ fn compound_filters_followup_and_ambiguous_names_never_select_by_name() {
         .unwrap();
     assert_eq!(more.groups.len(), 1);
     assert_eq!(more.groups[0].choice, page.groups[1].choice);
+    io.details(&["excluded"], vec![rows[4].clone()]);
     io.details(
         &["one", "two", "unknown", "internal", "early", "already"],
         [0, 1, 2, 3, 5, 6]
@@ -288,7 +296,7 @@ fn compound_filters_followup_and_ambiguous_names_never_select_by_name() {
             .map(|&i| rows[i].clone())
             .collect(),
     );
-    let target = dir.verify(&ctx, select(&more, 0), &mut io).unwrap();
+    let target = ready(dir.verify(&ctx, select(&more, 0), &mut io));
     assert_eq!(target.room_id, "two");
     assert_eq!(target.group.bound, Some(false));
 
@@ -993,8 +1001,12 @@ fn later_hidden_namesakes_retire_only_the_affected_choices() {
         ));
         older = select(&next, 0);
     }
+    io.details(
+        &["other"],
+        vec![json!({"roomId":"other","roomName":"雨巷"})],
+    );
     io.details(&["first", "second", "third"], peers);
-    assert_eq!(dir.verify(&ctx, older, &mut io).unwrap().room_id, "first");
+    assert_eq!(ready(dir.verify(&ctx, older, &mut io)).room_id, "first");
     io.complete();
 }
 
@@ -1154,18 +1166,137 @@ fn recheck_refreshes_namesakes_outside_the_current_filter() {
         assert!(page.groups[0].same_name);
         let unchanged = competitor.as_ref() == Some(&other);
         io.details(
+            &["unrelated"],
+            vec![json!({"roomId":"unrelated","roomName":"远山"})],
+        );
+        io.details(
             &["a", "b"],
             competitor.into_iter().chain([selected.clone()]).collect(),
         );
         let result = dir.verify(&ctx, select(&page, 0), &mut io);
         if unchanged {
-            assert_eq!(result.unwrap().room_id, "a");
+            assert_eq!(ready(result).room_id, "a");
         } else {
             assert!(matches!(result, Err(Error::VerificationFailed)));
             assert!(matches!(
                 dir.verify(&ctx, select(&page, 0), &mut io),
                 Err(Error::Stale)
             ));
+        }
+        io.complete();
+    }
+}
+
+#[test]
+fn a_previously_different_group_renaming_to_the_target_invalidates_the_choice() {
+    let src = source();
+    let bound = HashSet::new();
+    let known = known(&src, &bound);
+    let ctx = context(&known);
+    let mut dir = Directory::default();
+    let mut io = Script::default();
+    io.login();
+    io.created(0, &["a", "b"], None);
+    io.sessions(0, vec![], None);
+    io.details(&["a", "b"], vec![room("a", "书房"), room("b", "茶室")]);
+    let page = dir.search(&ctx, Search::default(), &mut io).unwrap();
+    assert!(!page.groups[0].same_name);
+    io.details(&["b"], vec![json!({"roomId":"b","roomName":"书房"})]);
+    assert!(matches!(
+        dir.verify(&ctx, select(&page, 0), &mut io),
+        Err(Error::VerificationFailed)
+    ));
+    assert!(matches!(
+        dir.verify(&ctx, select(&page, 0), &mut io),
+        Err(Error::Stale)
+    ));
+    io.complete();
+}
+
+#[test]
+fn a_large_selection_never_exposes_a_target_before_names_are_checked() {
+    let src = source();
+    let bound = HashSet::new();
+    let known = known(&src, &bound);
+    let ctx = context(&known);
+    let owned: Vec<_> = (1..=42).map(|i| i.to_string()).collect();
+    let ids: Vec<_> = owned.iter().map(String::as_str).collect();
+    let name = |id: &str| format!("街区{id}");
+    let names_only = |io: &mut Script, keys: &[&str]| {
+        for chunk in keys.chunks(10) {
+            io.details(
+                chunk,
+                chunk
+                    .iter()
+                    .rev()
+                    .map(|id| json!({"roomId":id,"roomName":name(id)}))
+                    .collect(),
+            );
+        }
+    };
+    for outcome in ["complete", "rename", "revoke", "replace"] {
+        let mut dir = Directory::default();
+        let mut io = Script::default();
+        io.login();
+        io.created(0, &ids, None);
+        io.sessions(0, vec![], None);
+        for chunk in ids.chunks(10) {
+            io.details(chunk, chunk.iter().map(|id| room(id, &name(id))).collect());
+        }
+        let first = dir.search(&ctx, Search::default(), &mut io).unwrap();
+        let page = dir
+            .search(
+                &ctx,
+                Search {
+                    snapshot: Some(first.snapshot),
+                    advance: true,
+                    ..Search::default()
+                },
+                &mut io,
+            )
+            .unwrap();
+        names_only(&mut io, &ids[1..41]);
+        assert!(matches!(
+            dir.verify(&ctx, select(&page, 0), &mut io),
+            Ok(Verification::MoreNames)
+        ));
+        io.complete();
+        match outcome {
+            "complete" => {
+                names_only(&mut io, &ids[41..]);
+                io.details(&["1"], vec![room("1", "街区1")]);
+                assert_eq!(
+                    ready(dir.verify(&ctx, select(&page, 0), &mut io)).room_id,
+                    "1"
+                );
+            }
+            "rename" => {
+                io.details(&["42"], vec![json!({"roomId":"42","roomName":"街区1"})]);
+                assert!(matches!(
+                    dir.verify(&ctx, select(&page, 0), &mut io),
+                    Err(Error::VerificationFailed)
+                ));
+            }
+            "revoke" => {
+                let changed = Context {
+                    revision: "changed",
+                    ..context(&known)
+                };
+                assert!(matches!(
+                    dir.verify(&changed, select(&page, 0), &mut io),
+                    Err(Error::Stale)
+                ));
+            }
+            "replace" => {
+                let mut distinct = ids[..41].to_vec();
+                distinct.remove(1);
+                names_only(&mut io, &distinct);
+                assert!(matches!(
+                    dir.verify(&ctx, select(&page, 1), &mut io),
+                    Ok(Verification::MoreNames)
+                ));
+            }
+            _ => unreachable!(),
         }
         io.complete();
     }
@@ -1200,9 +1331,7 @@ fn verification_budget_must_cover_every_known_namesake() {
     }
     let first = dir.search(&ctx, Search::default(), &mut io).unwrap();
     assert_eq!(
-        dir.verify(&ctx, select(&first, 9), &mut io)
-            .unwrap()
-            .room_id,
+        ready(dir.verify(&ctx, select(&first, 9), &mut io)).room_id,
         "10"
     );
     io.complete();
@@ -1496,10 +1625,13 @@ fn room_titles_follow_the_trusted_encoding_not_a_content_guess() {
     };
     let exact = dir.search(&ctx, search, &mut io).unwrap();
     assert_eq!(exact.groups.len(), 1);
+    io.details(
+        &["zeros"],
+        vec![json!({"roomId":"zeros","roomName":"AAAA"})],
+    );
     io.details(&["plain"], vec![room("plain", "YWJj")]);
     assert_eq!(
-        dir.verify(&ctx, select(&exact, 0), &mut io)
-            .unwrap()
+        ready(dir.verify(&ctx, select(&exact, 0), &mut io))
             .group
             .name,
         "YWJj"
@@ -1531,10 +1663,13 @@ fn room_titles_follow_the_trusted_encoding_not_a_content_guess() {
     assert_eq!(page.groups[0].group.name, "abc");
     assert_eq!(page.groups[1].group.name, "读书群");
     assert_eq!(page.coverage.unverified, 3);
+    io.details(
+        &["plain"],
+        vec![json!({"roomId":"plain","roomName":"YWJj"})],
+    );
     io.details(&["chinese"], vec![room("chinese", "6K+75Lmm576k")]);
     assert_eq!(
-        dir.verify(&encoded, select(&page, 1), &mut io)
-            .unwrap()
+        ready(dir.verify(&encoded, select(&page, 1), &mut io))
             .group
             .name,
         "读书群"

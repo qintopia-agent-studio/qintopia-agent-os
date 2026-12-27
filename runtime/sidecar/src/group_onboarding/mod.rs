@@ -35,7 +35,8 @@ pub struct Context<'a> {
     pub actor_hash: &'a str,
     pub source_hash: &'a str,
     pub owner: bool,
-    /// Cover identity, appointment, tool enablement and binding revisions.
+    /// Cover identity, appointment, tool enablement, binding revisions and
+    /// observed membership or name changes for this channel.
     pub revision: &'a str,
     pub guid: &'a str,
     pub receiver: &'a str,
@@ -101,6 +102,17 @@ pub enum Error {
 pub struct VerifiedTarget {
     pub room_id: String,
     pub group: Summary,
+}
+
+pub enum Verification {
+    /// Re-submit the same read-only selection. No target is available yet.
+    MoreNames,
+    Ready(VerifiedTarget),
+}
+
+struct NameProgress {
+    choice: Uuid,
+    checked: usize,
 }
 
 struct Candidate {
@@ -170,6 +182,7 @@ struct Snapshot {
     pending: VecDeque<String>,
     verified: Vec<Candidate>,
     presented: HashSet<Uuid>,
+    progress: Option<NameProgress>,
     coverage: Coverage,
 }
 
@@ -186,6 +199,7 @@ impl Snapshot {
             pending: VecDeque::new(),
             verified: Vec::new(),
             presented: HashSet::new(),
+            progress: None,
             coverage: Coverage::default(),
         }
     }
@@ -428,9 +442,32 @@ impl Directory {
         if scan.started.elapsed() >= TTL {
             return Err(Error::Stale);
         }
+        scan.progress = None;
         let page = scan.page(query, &names);
         self.active = Some(scan);
         Ok(page)
+    }
+
+    fn accept_batch(
+        &mut self,
+        reader: &mut Reader<'_>,
+        unchanged: Result<bool, Failure>,
+    ) -> Result<(), Error> {
+        if matches!(unchanged, Err(Failure::Account)) {
+            self.invalidate();
+            return Err(Error::AccountUnavailable);
+        }
+        self.check_account(reader)?;
+        if !matches!(unchanged, Ok(true))
+            || self
+                .active
+                .as_ref()
+                .is_none_or(|s| s.started.elapsed() >= TTL)
+        {
+            self.active = None;
+            return Err(Error::VerificationFailed);
+        }
+        Ok(())
     }
 
     pub fn verify(
@@ -438,8 +475,14 @@ impl Directory {
         ctx: &Context<'_>,
         selection: Selection,
         transport: &mut dyn ReadTransport,
-    ) -> Result<VerifiedTarget, Error> {
+    ) -> Result<Verification, Error> {
         self.authorize(ctx)?;
+        let checked = self
+            .active
+            .as_mut()
+            .and_then(|s| s.progress.take())
+            .filter(|p| p.choice == selection.choice)
+            .map_or(0, |p| p.checked);
         let scan = self
             .active
             .as_ref()
@@ -476,17 +519,43 @@ impl Directory {
             room_id: selected.room_id.clone(),
             group: selected.group.clone(),
         };
+        // Check for new collisions without copying the whole directory. A
+        // new search or a different choice discards the server-only offset.
+        let other_count = scan.verified.len() - checks.len();
+        let names: Vec<_> = scan
+            .verified
+            .iter()
+            .filter(|r| !r.group.same_name(&selected.group))
+            .skip(checked)
+            .take(BATCH_SIZE * BATCHES_PER_TURN)
+            .map(|r| (r.room_id.clone(), r.group.name_key.clone()))
+            .collect();
         let mut reader = Reader { ctx, transport };
         self.check_account(&mut reader)?;
+        for batch in names.chunks(BATCH_SIZE) {
+            let ids: Vec<_> = batch.iter().map(|(id, _)| id.clone()).collect();
+            let unchanged = reader.names(&ids).map(|current| {
+                current
+                    .iter()
+                    .zip(batch)
+                    .all(|(name, (_, key))| name.as_ref() == Some(key))
+            });
+            self.accept_batch(&mut reader, unchanged)?;
+        }
+        if checked + names.len() < other_count
+            || names.len().div_ceil(BATCH_SIZE) + checks.len().div_ceil(BATCH_SIZE)
+                > BATCHES_PER_TURN
+        {
+            self.active.as_mut().ok_or(Error::Stale)?.progress = Some(NameProgress {
+                choice: selection.choice,
+                checked: checked + names.len(),
+            });
+            return Ok(Verification::MoreNames);
+        }
         for batch in checks.chunks(BATCH_SIZE) {
             let ids: Vec<_> = batch.iter().map(|(id, ..)| id.clone()).collect();
-            let unchanged = match reader.details(&ids) {
-                Err(Failure::Account) => {
-                    self.invalidate();
-                    return Err(Error::AccountUnavailable);
-                }
-                Err(Failure::Incomplete) => false,
-                Ok(rooms) => rooms
+            let unchanged = reader.details(&ids).map(|rooms| {
+                rooms
                     .into_iter()
                     .zip(batch)
                     .all(|(fresh, (_, old, listed))| {
@@ -494,20 +563,11 @@ impl Directory {
                             listed.reconcile(&mut current);
                             current == *old
                         })
-                    }),
-            };
-            self.check_account(&mut reader)?;
-            if !unchanged
-                || self
-                    .active
-                    .as_ref()
-                    .is_none_or(|s| s.started.elapsed() >= TTL)
-            {
-                self.active = None;
-                return Err(Error::VerificationFailed);
-            }
+                    })
+            });
+            self.accept_batch(&mut reader, unchanged)?;
         }
-        Ok(target)
+        Ok(Verification::Ready(target))
     }
 }
 

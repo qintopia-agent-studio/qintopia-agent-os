@@ -497,6 +497,48 @@
           }
         },
         {
+          "id": "group-onboarding/renamed-peer",
+          "name": "其他群后来改成同名时停止选定",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/group_onboarding/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "group_onboarding::tests::a_previously_different_group_renaming_to_the_target_invalidates_the_choice",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": ["原本不同名群的名称复核和旧选项失效"],
+            "simulated": ["私聊权限上下文、模型参数和 QiWe 只读响应"]
+          }
+        },
+        {
+          "id": "group-onboarding/name-pages",
+          "name": "分批核对群名未完成不交回目标",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/group_onboarding/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "group_onboarding::tests::a_large_selection_never_exposes_a_target_before_names_are_checked",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 900,
+          "required": true,
+          "boundary": {
+            "real": ["分批读取上限、换目标、改名、权限变化和完整复核"],
+            "simulated": ["私聊权限上下文、模型参数和 QiWe 只读响应"]
+          }
+        },
+        {
           "id": "group-onboarding/new-namesake",
           "name": "补查出现同名群时只撤销相关旧选项",
           "aliases": [],
