@@ -28,6 +28,10 @@
 
 ### 全仓回归与本机隔离
 
+**最终结果**　提交 `ff0e93ff` 的 `pnpm check:pr:auto`
+复跑通过常规、Rust 和 PostgreSQL 三层。核对 5432 端口空闲后新建仅监听回环的 PostgreSQL
+18，断言数据库返回的实际数据目录与本次目录一致。26 项数据库专项、人员协作 179 项、欢迎与排房 30 项和控制面写入冒烟均通过，包含下文首次失败的用例。测试完成已关闭并清理该实例。
+
 首次 `pnpm check:pr:auto` 在排房用例 `resident_arrival_postgres_profile_journey`
 失败。预期撤权返回 `not_authorized`，实际为
 `host_result_unconfirmed`。核对[私有文件校验](../../skills/resident-welcome-card/profile_access.py)，用同一份临时模拟文件验证系统临时目录别名被拒绝，物理路径可以读取。仅为测试进程设置当前用户独占临时目录的物理路径，未修改权限或断言。
