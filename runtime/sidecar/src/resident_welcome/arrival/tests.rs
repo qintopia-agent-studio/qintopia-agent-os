@@ -521,8 +521,11 @@ async fn run_journey(
                             .bind(target(f,0)).execute(&f.welcome.pool).await?;
                         ensure!(stale.rows_affected()>0,"missing_member_observation");
                     }
-                    sqlx::query("UPDATE qintopia_agent_os.welcome_source_versions SET projection=jsonb_set(projection,'{observed_at}',to_jsonb(clock_timestamp()-interval '2 minutes')) WHERE source_instance=$1 AND aggregate_type='order' AND aggregate_id='synthetic-order-0'")
-                        .bind(f.seed["source"].as_str().unwrap()).execute(&f.welcome.pool).await?; Ok(json!({}))
+                    if value["member_only"] != true {
+                        sqlx::query("UPDATE qintopia_agent_os.welcome_source_versions SET projection=jsonb_set(projection,'{observed_at}',to_jsonb(clock_timestamp()-interval '2 minutes')) WHERE source_instance=$1 AND aggregate_type='order' AND aggregate_id='synthetic-order-0'")
+                            .bind(f.seed["source"].as_str().unwrap()).execute(&f.welcome.pool).await?;
+                    }
+                    Ok(json!({}))
                 } else if value["operation"]=="refresh" {
                     let root=read_roots[&id(&value["case_ref"])].clone();
                     crate::resident_welcome::arrival::fixture_refresh(&f.welcome.pool,&f.tenant,"synthetic",value,
@@ -771,7 +774,7 @@ async fn arrival_green_pms_booking() -> Result<()> {
         formal["card"]["artifact"] == json!(original) && formal["parts"] == json!({}),
         "unexpected_formal_state"
     );
-    let second = run_journey(&f, formal, Some(reader)).await?;
+    let second = run_journey(&f, formal.clone(), Some(reader.clone())).await?;
     assert_eq!(second["phase"], "formal");
     assert_eq!(second["target"], first["target"]);
     let count:i64=sqlx::query_scalar("SELECT count(DISTINCT attempt_id) FROM (
@@ -781,6 +784,57 @@ async fn arrival_green_pms_booking() -> Result<()> {
              AND status='succeeded' AND target_id=$3 AND receipt_hash IS NOT NULL AND (part='text' OR artifact_id=$2)
         ) delivered").bind(case).bind(original).bind(target(&f,0)).fetch_one(&store.pool).await?;
     assert_eq!(count, 4);
+    let ledger = || async {
+        sqlx::query_scalar::<_, Value>(
+            "SELECT jsonb_agg(to_jsonb(d) ORDER BY phase,part) FROM (
+           SELECT 'preview'::text AS phase, part, status, attempt_id, receipt_hash
+             FROM qintopia_agent_os.resident_arrival_parts WHERE case_id=$1
+           UNION ALL
+           SELECT phase, part, status, attempt_id, receipt_hash
+             FROM qintopia_agent_os.welcome_actions WHERE case_id=$1 AND phase='formal'
+        ) d",
+        )
+        .bind(case)
+        .fetch_one(&store.pool)
+        .await
+    };
+    let original_receipts = ledger().await?;
+    assert_eq!(original_receipts.as_array().unwrap().len(), 4);
+    let inbox: Uuid = sqlx::query_scalar(
+        "SELECT id FROM qintopia_agent_os.welcome_inbox
+        WHERE source_instance=$1 AND property_id=$2 AND envelope->>'aggregate_id'=$3
+        AND envelope->>'event_type'='pms.stay.checked_in' AND status='completed'",
+    )
+    .bind(source)
+    .bind(property)
+    .bind(&order)
+    .fetch_one(&store.pool)
+    .await?;
+    let ack = std::env::temp_dir().join(format!("{inbox}.replayed"));
     println!("ARRIVAL_JOINT_FOUR_RECEIPTS");
+    // Keep servicing the signed HTTP endpoint until the client has actually
+    // received the duplicate acknowledgement with this inbox ID.
+    let duplicate = async {
+        while !ack.is_file() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    tokio::select! {
+        result=&mut ingress=>return result,
+        result=tokio::time::timeout(std::time::Duration::from_secs(30),duplicate)=>result?,
+    };
+    assert!(
+        !store
+            .consume_for(source, property, reader.clone(), true)
+            .await?
+    );
+    let mut replay = formal;
+    replay["after_replay"] = json!(true);
+    assert_eq!(
+        run_journey(&f, replay, Some(reader)).await?,
+        json!({"empty_after_replay":true})
+    );
+    assert_eq!(ledger().await?, original_receipts);
+    println!("ARRIVAL_JOINT_REPLAY_UNCHANGED");
     Ok(())
 }

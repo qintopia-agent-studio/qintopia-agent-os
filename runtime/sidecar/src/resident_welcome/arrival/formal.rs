@@ -318,6 +318,24 @@ async fn approved_pair(
         .await
         {
             Ok(basis) => pair[part] = basis,
+            Err(err)
+                if req.operation == "verify_formal"
+                    && err.to_string() == "current_target_membership_required" =>
+            {
+                // Only a stale positive observation can be refreshed in flight.
+                let link: Uuid = serde_json::from_value(current["member"]["link"].clone())?;
+                let stale: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_members
+                     WHERE target_id=$1 AND identity_link_id=$2 AND current
+                     AND observed_at<clock_timestamp()-interval '60 seconds' FOR SHARE)",
+                )
+                .bind(target)
+                .bind(link)
+                .fetch_one(&mut **tx)
+                .await?;
+                ensure!(!stale, "member_refresh_required");
+                return Err(err);
+            }
             // Consume existing decisions only. A missing approval pauses both
             // parts without assigning a reviewer or contacting another profile.
             Err(err)

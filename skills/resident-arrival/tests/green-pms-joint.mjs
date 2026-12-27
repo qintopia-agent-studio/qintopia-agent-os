@@ -1,7 +1,8 @@
 // Run from the Green PMS checkout with its tsx loader. Both databases must be disposable.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { realpath, stat } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { realpath, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { connect } from "node:net";
 import path from "node:path";
@@ -15,7 +16,10 @@ const pg = require("pg");
 const { preparePms } = await import(
   pathToFileURL(path.join(pmsRoot, "tests/joint/pms-fixture.mjs"))
 );
-const { tlsProxy, until } = await import(
+const { eventSignature } = await import(
+  pathToFileURL(path.join(pmsRoot, "packages/db/src/integration-worker.ts"))
+);
+const { hash, tlsProxy, until } = await import(
   pathToFileURL(path.join(pmsRoot, "tests/joint/support.mjs"))
 );
 const temp = await realpath(process.env.ARRIVAL_JOINT_DIR);
@@ -121,11 +125,14 @@ try {
   assert.match(output, /ARRIVAL_JOINT_PREVIEW_READY/);
   const checkedIn = await pms.command("CHECK_IN", { orderId: receipt.result.orderId });
   await checkedIn.replay();
-  assert.equal(await finished, 0, output);
-  assert.match(output, /1 passed; 0 failed/);
+  await until(
+    () => output.includes("ARRIVAL_JOINT_FOUR_RECEIPTS") || receiver.exitCode !== null,
+    "timed out waiting for the first four receipts",
+    60000
+  );
   assert.match(output, /ARRIVAL_JOINT_FOUR_RECEIPTS/);
   const { rows } = await pms.owner.query(
-    "SELECT event_id, body::jsonb->>'event_type' AS kind FROM integration_published_events WHERE body::jsonb->>'aggregate_id'=$1 ORDER BY publish_seq",
+    "SELECT event_id, body, body::jsonb->>'event_type' AS kind FROM integration_published_events WHERE body::jsonb->>'aggregate_id'=$1 ORDER BY publish_seq",
     [receipt.result.orderId]
   );
   assert.deepEqual(
@@ -154,7 +161,41 @@ try {
     verifyDeliveries(records);
   }
   await awaitDeliveries(proxy.state.records);
-  // Replay only local observations. A delayed response must be awaited
+  // The command replay above exercises the PMS idempotency key. Independently
+  // redeliver the published check-in bytes to the still-running local receiver.
+  const body = rows[1].body;
+  const delivered = proxy.state.records.find(
+    (r) => r.eventId === checkIn && r.status === 202
+  );
+  assert.equal(hash(body), delivered.hash);
+  const sent = String(Math.floor(Date.now() / 1000));
+  const delivery = randomUUID();
+  assert.notEqual(delivery, delivered.deliveryId);
+  const response = await fetch("http://127.0.0.1:18872/api/v1/ingress/pms/events", {
+    method: "POST",
+    body,
+    redirect: "error",
+    signal: AbortSignal.timeout(6000),
+    headers: {
+      "content-type": "application/json",
+      "x-qt-key-id": "local-synthetic",
+      "x-qt-sent-at": sent,
+      "x-qt-delivery-id": delivery,
+      "x-qt-signature": eventSignature(body, sent, delivery, pms.signingKey),
+    },
+  });
+  assert.equal(response.status, 200);
+  const ack = await response.json();
+  assert.equal(ack.status, "duplicate");
+  assert.equal(ack.event_id, checkIn);
+  assert.match(ack.receipt_id, /^[0-9a-f-]{36}$/);
+  // The receiver will only resume for the original inbox receipt UUID.
+  await writeFile(path.join(temp, ack.receipt_id + ".replayed"), "", { flag: "wx" });
+  assert.equal(await finished, 0, output);
+  assert.match(output, /1 passed; 0 failed/);
+  assert.match(output, /ARRIVAL_JOINT_REPLAY_UNCHANGED/);
+
+  // A delayed response must be awaited
   // even when another event already has a 202.
   const delayed = proxy.state.records.map((r) =>
     r.eventId === checkIn ? { ...r, status: null } : r
@@ -178,7 +219,7 @@ try {
     });
   }
   console.log(
-    "PMS booking and check-in, signed delivery, independent Erhua readback and four simulated QiWe receipts passed"
+    "PMS booking and check-in, signed delivery, signed duplicate acknowledged, independent Erhua readback and four unchanged simulated QiWe receipts passed"
   );
 } finally {
   if (receiver && receiver.exitCode === null) receiver.kill();

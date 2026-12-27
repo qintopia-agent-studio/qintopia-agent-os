@@ -130,13 +130,17 @@ def restarted_host(root, path, contexts, calls, ready):
                     assert raw == PNG
                 provider.receipt = {"isSendSuccess": 1, "msgUniqueIdentifier": "receipt-" + attempt, "toId": chat}
                 async def after_callback(step="commit"):
+                    nonlocal uploaded_attempt
                     if part == "image" and step == "commit" and c == contexts[0]:
+                        uploaded_attempt = attempt
                         # The callback used up the remaining observation lifetime.
                         # No channel timeout and no replacement send attempt.
                         DatabaseLedger(path).step(fixture="expire")
                     await authorize(step)
                 receipt = await actual(chat, part, raw, attempt, hosts, check_route, after_callback)
                 assert provider.calls[-1]["params"]["toId"] == chat
+                if expired and c == contexts[0] and part == "image":
+                    assert member_expired and attempt == uploaded_attempt
                 calls.append((c["target"], part, attempt))
                 return receipt
 
@@ -144,9 +148,15 @@ def restarted_host(root, path, contexts, calls, ready):
             ledger = DatabaseLedger(path)
             original_step = ledger.step
             expired = False
+            member_expired = False
+            uploaded_attempt = None
 
             def step(operation, **value):
-                nonlocal expired
+                nonlocal expired, member_expired
+                if (not member_expired and operation == "verify_formal" and value["part"] == "image"
+                        and value["case_ref"] == contexts[0]["case_ref"] and value["attempt"] == uploaded_attempt):
+                    member_expired = True
+                    original_step(fixture="expire", member=True, member_only=True)
                 if (not expired and operation == "begin" and value["phase"] == "formal"
                         and value["part"] == "image" and value["case_ref"] == contexts[0]["case_ref"]):
                     # Preparation and file verification consumed the observation
@@ -196,6 +206,10 @@ async def joint_delivery(path, current):
 
             gateway.adapter.send_resident_arrival = record
             result = await asyncio.to_thread(host.once)
+            if current.get("after_replay"):
+                assert result == [] and not parts and not gateway.uploads and not gateway.calls
+                print(json.dumps({"empty_after_replay": True}))
+                return
             assert result == [{"case_ref": current["case_ref"], "status": "complete"}], result
             assert await asyncio.to_thread(host.once) == []
             assert len(gateway.calls) == len(parts) == 2 and parts[0] == ("image", PNG) and parts[1][0] == "text"
@@ -421,8 +435,8 @@ def main():
                 save()
                 source.reads.clear()
                 tick()
-                # Entry, pre-claim expiry and in-flight callback expiry.
-                assert source.reads == [('same', True)] * 3, source.reads
+                # Entry, pre-claim expiry, in-flight PMS expiry and member-only expiry.
+                assert source.reads == [('same', True)] * 4, source.reads
                 tick()
                 assert [c[:2] for c in sender.calls[6:]] == [(contexts[0]["target"], "image"), (contexts[0]["target"], "text")]
                 ledger.step(fixture="card", index=0, replace=True)

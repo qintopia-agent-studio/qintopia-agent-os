@@ -63,7 +63,19 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
     async def test_final_check_can_outlast_one_pms_observation(self):
         await self.formal_after_cdn(22)
 
-    async def formal_after_cdn(self, context_seconds):
+    async def test_member_expires_first_after_cdn(self):
+        await self.formal_after_cdn(10, member_first=True)
+
+    async def test_departure_before_member_refresh_stops_submission(self):
+        await self.formal_after_cdn(22, stop="left")
+
+    async def test_changed_approval_after_member_refresh_stops_submission(self):
+        await self.formal_after_cdn(22, stop="approval")
+
+    async def test_second_expiry_after_member_refresh_stops_submission(self):
+        await self.formal_after_cdn(22, stop="expired")
+
+    async def formal_after_cdn(self, context_seconds, member_first=False, stop=None):
         from test_arrival import CASE, Source, TOKEN, context
 
         loop = asyncio.get_running_loop()
@@ -74,6 +86,7 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
                      phase="formal", member={"hash": service.sha(b"synthetic-resident")})
         elapsed = 0
         observed = 0
+        member_at = None
         active = False
         calls = []
         issued = {}
@@ -83,8 +96,15 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
             active = True
 
         def delay(name, seconds):
-            nonlocal elapsed
+            nonlocal elapsed, member_at, observed
             if active:
+                if name == "members":
+                    member_at = elapsed  # The outlet timestamps before querying the room.
+                if member_first and "refresh" not in calls:
+                    if name == "prepare_formal":
+                        observed = elapsed  # A concurrent read updated PMS only.
+                    if name in ("row", "attachments"):
+                        seconds = 14
                 calls.append(name)
                 elapsed += seconds
 
@@ -97,6 +117,8 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(data["attempt"], issued["image"])
                     self.assertEqual(data["basis_hash"],state["basis_hash"])
                     delay("refresh", 5)
+                    if stop == "left":
+                        self.rooms = []
                 observed = elapsed
                 return {"refreshed": True, "basis_hash": state["basis_hash"]}
             if operation == "finish":
@@ -111,10 +133,15 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
             if operation == "context":
                 return state
             if operation == "prepare_formal":
-                return {"status": "ready", "proof_hash": "1"*64, "text": "欢迎 小禾"}
+                changed = stop == "approval" and "refresh" in calls
+                return {"status": "ready", "proof_hash": ("2" if changed else "1")*64, "text": "欢迎 小禾"}
             self.assertEqual(operation, "verify_formal")
+            if stop == "expired" and "refresh" in calls:
+                raise service.ArrivalError("member_refresh_required")
             if elapsed - observed > 60:
                 raise service.ArrivalError("pms_refresh_required")
+            if active and elapsed - member_at > 60:
+                raise service.ArrivalError("member_refresh_required")
             return {"verified": True}
 
         def timed(name, seconds, fn):
@@ -133,12 +160,20 @@ class QiWeDeliveryTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
         worker = service.ArrivalService(Mock(step=step), source, self.sender, self.root, refresh_stale=True)
         with (patch.object(loop, "time", lambda: clock() + elapsed),
               patch.object(loop, "slow_callback_duration", 200)):
+            if stop:
+                with self.assertRaisesRegex(service.ArrivalError, "channel_not_committed"):
+                    await asyncio.to_thread(worker.process, CASE, grant)
+                self.assertEqual(calls.count("refresh"), 1)
+                self.assertEqual((len(self.uploads), len(self.calls)), (1, 0))
+                self.assertEqual(state["parts"], {"image": "not_sent"})
+                return
             result = await asyncio.to_thread(worker.process, CASE, grant)
         checks = ["context", "members", "prepare_formal", "attachments", "row", "verify_formal"]
-        if context_seconds == 22:
-            checks += ["refresh", "attachments", "row", "verify_formal"]
+        if context_seconds == 22 or member_first:
+            checks += ["refresh", "members", "prepare_formal", "attachments", "row", "verify_formal"]
         self.assertEqual(calls, checks)
-        self.assertEqual((elapsed, result["status"]), (87 if context_seconds == 22 else 52, "complete"))
+        expected = 119 if member_first else (111 if context_seconds == 22 else 52)
+        self.assertEqual((elapsed, result["status"]), (expected, "complete"))
         self.assertEqual((len(self.uploads), len(self.calls)), (1, 2))
 
     async def test_membership_requires_exact_account_and_room(self):

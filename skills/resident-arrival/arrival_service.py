@@ -446,25 +446,35 @@ class ArrivalService:
                         current_attempt()
                     self.authorize(grant, fresh)
 
-                def recheck_on_expiry(check, *args):
+                def refresh_attempt():
+                    self.authorize(grant, current)
+                    refreshed = self.scoped_step(grant, "refresh", **data, attempt=attempt,
+                                                 basis_hash=verified_basis, archive_selection=selection)
+                    if refreshed.get("refreshed") is not True or refreshed.get("basis_hash") != verified_basis:
+                        raise ArrivalError("source_changed")
+
+                def validate():
                     try:
-                        return check(*args)
+                        fresh = check_pair()
                     except ArrivalError as error:
                         if error.code != "pms_refresh_required" or not self.refresh_stale:
                             raise
-                        self.authorize(grant, current)
-                        refreshed = self.scoped_step(grant, "refresh", **data, attempt=attempt,
-                                                     basis_hash=verified_basis, archive_selection=selection)
-                        if refreshed.get("refreshed") is not True or refreshed.get("basis_hash") != verified_basis:
+                        refresh_attempt()
+                        fresh = check_pair()
+                    try:
+                        check_final(fresh)
+                    except ArrivalError as error:
+                        stale_member = (error.code == "member_refresh_required" and formal
+                                        and isinstance(self.sender, QiWeSender))
+                        if not self.refresh_stale or (error.code != "pms_refresh_required" and not stale_member):
+                            raise
+                        # Either observation can age while refreshing the other.
+                        # Keep the original attempt and approved pair. Missing or
+                        # revoked membership never enters this bounded retry.
+                        refresh_attempt()
+                        if formal and self.prepare_formal(fresh, grant, source) != formal:
                             raise ArrivalError("source_changed")
-                    return check(*args)
-
-                def validate():
-                    fresh = recheck_on_expiry(check_pair)
-                    # A slow check can itself outlast an observation. After
-                    # a late refresh repeat the attachment/consent read and
-                    # final approval, including the member freshness gate.
-                    recheck_on_expiry(check_final, fresh)
+                        check_final(fresh)
 
                 try:
                     validate()

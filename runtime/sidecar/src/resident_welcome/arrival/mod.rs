@@ -130,6 +130,7 @@ pub async fn run() -> Result<()> {
                 | "card_version_ambiguous"
                 | "welcome_rule_required"
                 | "current_target_membership_required"
+                | "member_refresh_required"
                 | "arrival_phase_conflict"
                 | "source_changed"
                 | "part_order_required" => code.as_str(),
