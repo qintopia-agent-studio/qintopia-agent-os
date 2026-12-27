@@ -16,7 +16,8 @@ Claude Code. The collaboration model is intentionally git-first and CI-backed.
 8. Commit with a Conventional Commits message such as `feat: add weather skill` or
    `fix: resolve qintopia-tools skill path`.
 9. Update the current roadmap or package docs when future direction changes.
-10. Open a PR with validation results and production-boundary notes.
+10. Use the [review checklist](pr-agent-review.md#一轮处理完整问题) before pushing. Open
+    a PR with validation results and production-boundary notes.
 11. Before merge, read the complete Reviewer Guide, reviews, conversation comments, and
     inline threads for the latest head SHA; resolve or explicitly disposition every
     security and recommended review item.
@@ -36,6 +37,12 @@ requires it; individual local edits do not require a push. Reuse suitable checko
 under the worktree lifecycle rules. This cadence does not waive required checks or
 authorize merge, Release publication, deployment, or external messages. Test scope
 follows behavior risk and affected contracts, not a fixed time budget.
+
+Complete the PR template before opening the PR. Put evolving run details in the
+versioned test report so they travel with the fix. Update the PR description when scope,
+risks, validation or rollback instructions change. A push already requests a new review
+and CI run. Avoid editing the description just to repeat a commit SHA or a passing
+result.
 
 ## Programming Agent Read Order
 

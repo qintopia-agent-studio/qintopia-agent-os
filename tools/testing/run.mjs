@@ -3,7 +3,6 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   HarnessError,
-  repoRoot,
   testingRoot,
   venvPython,
   venvPath,
@@ -14,7 +13,6 @@ import {
   makeRunId,
   writeJson,
   safeEnvironment,
-  pythonEnvironment,
   runProcess,
   runCount,
   commandForScenario,
@@ -22,6 +20,7 @@ import {
   databaseSpec,
   startDatabase,
   migrateDatabase,
+  prepareTemplate,
   resetDatabase,
   stopDatabase,
   doctorChecks,
@@ -93,7 +92,7 @@ async function business(selected) {
     errors: [],
     started_at: new Date().toISOString(),
   };
-  let database = null;
+  let database;
   let exitCode = 0;
   fs.writeFileSync(path.join(runDir, ".env"), "# Empty local test environment\n");
   writeJson(path.join(runDir, "context.json"), { run_id: runId, run_dir: runDir });
@@ -101,10 +100,10 @@ async function business(selected) {
   try {
     if (!fs.existsSync(venvPython)) throw new HarnessError("Run pnpm test:setup first");
     await checked([venvPython, "-c", "import pytest,allure"], { display: false });
-    const needsPostgres = selected.some((x) =>
-      x.scenario.requires.includes("postgres")
-    );
-    if (needsPostgres) {
+    const postgresCount = selected.filter(({ scenario }) =>
+      scenario.requires.includes("postgres")
+    ).length;
+    if (postgresCount) {
       await checked(
         ["cargo", "build", "--locked", "--manifest-path", "runtime/sidecar/Cargo.toml"],
         { timeoutMs: 900000 }
@@ -112,19 +111,20 @@ async function business(selected) {
       database = databaseSpec(context);
       await startDatabase(database);
       await migrateDatabase(database, context);
+      if (postgresCount > 1) await prepareTemplate(database);
       context.databaseUrl = database.databaseUrl;
     }
+    let used = false;
     for (const { feature, scenario } of selected) {
       if (wasInterrupted()) throw new HarnessError("Interrupted", 130);
       console.log(
         `\n[${summary.results.length + 1}/${selected.length}] ${feature.name} · ${scenario.name}`
       );
-      if (
-        database &&
-        summary.results.some((r) => r.requires_postgres) &&
-        scenario.requires.includes("postgres")
-      )
-        await resetDatabase(database);
+      if (scenario.requires.includes("postgres")) {
+        if (used) await resetDatabase(database);
+        used = true;
+      }
+      if (wasInterrupted()) throw new HarnessError("Interrupted", 130);
       const junitFile = path.join(runDir, scenario.id.replaceAll("/", "-") + ".xml");
       const command = commandForScenario(feature, scenario, context, junitFile);
       const result = await runProcess(command.argv, {
@@ -170,7 +170,7 @@ async function business(selected) {
       else if (status === "failed") exitCode = Math.max(exitCode, 1);
       else if (status === "skipped" && scenario.required)
         exitCode = Math.max(exitCode, 2);
-      summary.results.push({
+      const record = {
         scenario_id: scenario.id,
         requires_postgres: scenario.requires.includes("postgres"),
         name: scenario.name,
@@ -178,41 +178,18 @@ async function business(selected) {
         counts,
         duration_ms: result.durationMs,
         boundary: scenario.boundary,
-      });
+      };
       console.log(
         `${status.toUpperCase()} ${scenario.name} (${counts.executed} executed, ${counts.skipped} skipped)`
       );
+      summary.results.push(record);
       writeSummary(context, summary);
     }
   } catch (error) {
-    exitCode = error.code === 130 ? 130 : 2;
+    exitCode = wasInterrupted() || error.code === 130 ? 130 : 2;
     summary.errors.push(error.message);
     console.error(error.message);
   } finally {
-    for (const { feature, scenario } of selected.filter(
-      (x) => !summary.results.some((r) => r.scenario_id === x.scenario.id)
-    )) {
-      createAllureResult({
-        feature,
-        scenario,
-        counts: { total: 0, executed: 0, skipped: 0, failed: 0 },
-        result: {
-          durationMs: 0,
-          code: null,
-          launchError: summary.errors.join("; ") || "Not executed",
-          stdout: "",
-          stderr: summary.errors.join("; ") || "Not executed",
-        },
-        runContext: context,
-      });
-      summary.results.push({
-        scenario_id: scenario.id,
-        name: scenario.name,
-        status: "broken",
-        reason: "Not executed",
-        counts: { total: 0, executed: 0, skipped: 0, failed: 0 },
-      });
-    }
     try {
       if (database) {
         const logs = await runProcess(
@@ -224,19 +201,59 @@ async function business(selected) {
           sanitizeText(logs.stdout + logs.stderr)
         );
       }
-      summary.cleanup = await stopDatabase(database);
+    } catch (error) {
+      summary.errors.push("PostgreSQL log: " + error.message);
+      if (exitCode !== 130) exitCode = 2;
+    }
+    try {
+      const cleanup = await stopDatabase(database);
+      summary.cleanup = cleanup;
       if (
-        summary.cleanup.error ||
-        (summary.cleanup.owned && summary.cleanup.downCode !== 0) ||
-        summary.cleanup.volumeRemoved === false
+        cleanup.error ||
+        (cleanup.owned && cleanup.downCode !== 0) ||
+        cleanup.volumeRemoved === false
       ) {
-        summary.errors.push(summary.cleanup.error || "Database cleanup incomplete");
+        summary.errors.push(cleanup.error || "Database cleanup incomplete");
         if (exitCode !== 130) exitCode = 2;
       }
     } catch (error) {
       summary.errors.push("Cleanup: " + error.message);
       if (exitCode !== 130) exitCode = 2;
     }
+    // Complete the inventory in catalog order, after database cleanup. An
+    // interrupted reset can leave the following test without a result.
+    const completed = new Map(
+      summary.results.map((record) => [record.scenario_id, record])
+    );
+    summary.results = selected.map(({ feature, scenario }) => {
+      if (completed.has(scenario.id)) return completed.get(scenario.id);
+      try {
+        createAllureResult({
+          feature,
+          scenario,
+          counts: { total: 0, executed: 0, skipped: 0, failed: 0 },
+          result: {
+            durationMs: 0,
+            code: null,
+            launchError: summary.errors.join("; ") || "Not executed",
+            stdout: "",
+            stderr: summary.errors.join("; ") || "Not executed",
+          },
+          runContext: context,
+        });
+      } catch (error) {
+        summary.errors.push("Unexecuted scenario report: " + error.message);
+      }
+      if (exitCode !== 130) exitCode = 2;
+      return {
+        scenario_id: scenario.id,
+        requires_postgres: scenario.requires.includes("postgres"),
+        name: scenario.name,
+        status: "broken",
+        reason: "Not executed",
+        counts: { total: 0, executed: 0, skipped: 0, failed: 0 },
+      };
+    });
     try {
       summary.report = await generateAllureReport(runDir);
     } catch (error) {

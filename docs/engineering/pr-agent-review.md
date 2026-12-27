@@ -59,7 +59,9 @@ private connection details. See the [model compatibility report][sol-report].
 Optional variables:
 
 - `PR_AGENT_CUSTOM_MODEL_MAX_TOKENS`: maximum model context size for custom or
-  gateway-routed models. Defaults to `32000` in the workflow.
+  gateway-routed models. Both the custom budget and the overall ceiling default to
+  160,000 tokens. Use a smaller repository override if the gateway rejects large input.
+  This is a budget, not proof that a provider accepted the request.
 
 The workflow uses the built-in `GITHUB_TOKEN` for repository comments and pull request
 review output. Do not add personal access tokens unless a future documented decision
@@ -79,7 +81,7 @@ Static headings from the tool may still appear in English.
 
 The workflow runs on:
 
-- pull request open, reopen, ready for review, review requested, and synchronize events;
+- pull request open and synchronize events;
 - PR comments that start with `/`, only when the commenter is an `OWNER`, `MEMBER`, or
   `COLLABORATOR`;
 - manual workflow dispatch.
@@ -96,8 +98,27 @@ must not replace the PR body.
 Release Please, which derives release entries from merged Conventional Commits and keeps
 the release PR current.
 
+Cancel obsolete automatic runs on the same PR. Slash commands and ignored comments have
+separate concurrency identities so that an issue comment cannot cancel the required pull
+request run. Known non-review commands such as `/ask` run independently. Publishers
+(including `/review` and `/improve`) and unknown commands share a per-PR FIFO queue. The
+automatic workflow can still cancel its own superseded revision. Manual commands cannot
+overwrite a newer automatic result from a simultaneous run. Release Please dispatch
+remains independent.
+
 The third-party PR-Agent Action is pinned to a full commit SHA. Upgrade it through a
 normal PR after reviewing the upstream release.
+
+## 一轮处理完整问题
+
+1. 推送前在本地运行
+   `node tools/ci/review-scope.mjs origin/master HEAD`，按清单检查整份差异、删除的入口和跨包契约。同时运行命令输出的重启影响预览。授权和撤销、消息回执、重复执行、并发、时钟和测试隔离各查一次，用例必须证明预期的拒绝原因。相同规则查全部调用方，集中修正、验证后再推送。
+2. 自动评审保留完整差异。单次输入放不下时启用评审器原生分批，最多三批，合并发现，每轮最多列出 15 条，保留安全、测试、需求检查和历史上下文。分批后仍需核对跨模块行为。
+3. 复审时追加上次核实后保留的
+   `revision`（基线 SHA、`..`、头提交 SHA，均用全长）。优先核对改动、调用方和旧讨论，再查完整清单。基线或历史不明、存在遗漏、公共契约变化时复核全部影响。CI 仍覆盖整个 PR。
+4. 将最新提交的 Reviewer Guide 保存到标准输入，给清单命令加
+   `--guide`。它只统计评审器明确报告的遗漏和裁剪，合并本轮正文及运行记录中已知路径。`headMatches`
+   只表示头提交相同。报告缺少基线，不能据此缩小审查清单。逐项补审，运行记录不完整、截短列表、缺报告、批次失败或版本不明时回到完整清单。以 GitHub 实际讨论状态为准。误报说明规格和证据，禁止批量自动关闭。合并前核对完整报告、所有讨论、最新提交和适用检查。无遗漏提示不能证明模型理解了每行代码。
 
 ## Merge Boundary
 

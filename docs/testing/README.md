@@ -73,6 +73,15 @@ allowlist。子命令失败会立即终止 smoke，不继续解析空 JSON。
 `cargo test`、Python `unittest`
 和 Node 检查继续保留；本地业务套件负责把长链路放在一个可重复入口中，不要求迁移所有旧测试。
 
+### 测试运行器的 PostgreSQL 专项
+
+调整重置或迁移选择时，在安装本地测试依赖、启动 Docker 后运行以下命令。此专项使用临时迁移和运行器专属容器，验证纯库内迁移、角色属性、不连接发布端的模拟订阅、物理复制槽和非事务迁移。只修改临时实例。与日常业务测试分开运行。
+
+```sh
+cargo build --locked --manifest-path runtime/sidecar/Cargo.toml
+node --test tools/testing/tests/postgres-reset.mjs
+```
+
 ## Codex 如何使用
 
 用户可以直接说“测试二花早报是否会重复发送”或“运行全部业务测试”。Codex 必须先按

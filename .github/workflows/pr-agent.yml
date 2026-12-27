@@ -17,8 +17,8 @@ on:
 
 concurrency:
   group:
-    ${{ github.workflow }}-${{ github.event.pull_request.number ||
-    github.event.issue.number || github.ref }}
+    ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number
+    || github.event.comment.id || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -30,6 +30,26 @@ permissions:
 jobs:
   pr-agent:
     name: PR-Agent review assistant
+    # Serialize writers of the same persistent guide. Unrelated comments
+    # cannot replace an automatic run, including while it waits to start.
+    concurrency:
+      # Commands unrelated to the guide run independently. Unknown commands
+      # stay serialized, as do /review, /improve and their aliases.
+      group: >-
+        ${{ github.event_name == 'issue_comment' &&
+        (startsWith(github.event.comment.body, '/ask') ||
+        startsWith(github.event.comment.body, '/describe') ||
+        startsWith(github.event.comment.body, '/update_changelog') ||
+        startsWith(github.event.comment.body, '/config') ||
+        startsWith(github.event.comment.body, '/settings') ||
+        startsWith(github.event.comment.body, '/help') ||
+        startsWith(github.event.comment.body, '/similar_issue') ||
+        startsWith(github.event.comment.body, '/add_docs') ||
+        startsWith(github.event.comment.body, '/generate_labels')) &&
+        format('pr-agent-command-{0}', github.event.comment.id) ||
+        format('review-publisher-{0}', github.event.pull_request.number ||
+        github.event.issue.number || github.ref) }}
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 10
     if: >
@@ -121,8 +141,10 @@ jobs:
           PR_AGENT_CONFIG_BRANCH: ${{ github.head_ref || github.ref_name }}
           config.model: ${{ vars.PR_AGENT_MODEL }}
           config.response_language: "zh-CN"
+          config.max_model_tokens:
+            ${{ vars.PR_AGENT_CUSTOM_MODEL_MAX_TOKENS || '160000' }}
           config.custom_model_max_tokens:
-            ${{ vars.PR_AGENT_CUSTOM_MODEL_MAX_TOKENS || '32000' }}
+            ${{ vars.PR_AGENT_CUSTOM_MODEL_MAX_TOKENS || '160000' }}
           github_action_config.auto_review: "true"
           github_action_config.auto_describe: "false"
           github_action_config.auto_improve: "false"
