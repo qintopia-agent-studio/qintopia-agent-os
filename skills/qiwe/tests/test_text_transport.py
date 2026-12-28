@@ -22,10 +22,12 @@ class TextTransportTests(unittest.TestCase):
             async def receive(request):
                 self.assertEqual(request.headers.get("Accept-Encoding"), "identity")
                 calls.append((request.path, (await request.json())["method"]))
-                if status == 503:
-                    # A known HTTP failure must not wait for the end of a chunked body.
+                if status in (503, 202):
+                    # Headers alone already rule out a usable receipt.
                     wait_for_client = release
-                    response = web.StreamResponse(status=503)
+                    response = web.StreamResponse(status=status)
+                    if status == 202:
+                        response.content_length = adapter_module.text_wire.MAX_RESPONSE_BYTES + 1
                     await response.prepare(request)
                     await wait_for_client.wait()
                     return response
@@ -87,7 +89,7 @@ class TextTransportTests(unittest.TestCase):
                     self.assertFalse(blocked.retryable)
                     self.assertEqual(calls, [])
                     adapter.qiwe.token = "simulated"
-                    for status in (307, 308, 503, 200, 201):
+                    for status in (307, 308, 503, 202, 200, 201):
                         calls.clear()
                         release = asyncio.Event()
                         try:

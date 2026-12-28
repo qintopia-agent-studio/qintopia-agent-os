@@ -88,9 +88,10 @@ QINTOPIA_QIWE_IMAGE_SEND_INTRO_TEXT_ENABLED=1
 ```
 
 This env var defaults to OFF. When enabled, the image-send worker sends the intro text
-first and only proceeds to the image if the text is confirmed delivered. The code is
-intentionally fail-closed: a failed intro aborts the entire send with
-`intro_text_send_failed` so the group never receives a bare image after a lost intro.
+first and only proceeds to the image once the text has a platform acceptance record. The
+worker skips the image for `intro_text_not_submitted` and `intro_text_send_unknown`.
+Neither outcome allows automatic replay. See the
+[receipt contract](../../../skills/qiwe/docs/text-delivery.md).
 
 The existing default intro texts are:
 
@@ -124,8 +125,9 @@ The existing default intro texts are:
    `run-qiwe-text-send-worker` smoke if available).
 2. In a non-production environment, set `QINTOPIA_QIWE_IMAGE_SEND_INTRO_TEXT_ENABLED=1`
    and run a dry-run of the daily report and morning brief send chains.
-3. Confirm the intro text is delivered before the image and that a failed intro rejects
-   the send rather than silently dropping the text.
+3. Verify that the simulated text acceptance precedes the image request and that an
+   unconfirmed intro blocks the image. Verify actual visibility separately after
+   approval.
 4. Update the production env to set `QINTOPIA_QIWE_IMAGE_SEND_INTRO_TEXT_ENABLED=1`.
 5. Observe the next real send for both daily report and morning brief.
 

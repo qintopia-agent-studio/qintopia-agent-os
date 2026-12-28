@@ -100,6 +100,9 @@ pnpm test:report
 
 ## 本地环境与已知总检查阻断
 
+macOS 同跑制品预检和入住预告时，可先在当前终端执行
+`export TMPDIR="$(cd "$TMPDIR" && pwd -P)"`，使用系统为当前用户建立的私有临时目录的真实路径。身份校验会拒绝符号链接，制品预检会拒绝可由其他用户写入的祖先目录。保留原目录权限。见[文字投递验证记录](../reports/2026-12-28-qiwe-text-p0.md)。
+
 在 macOS 运行前核对 Rust 1.96、项目指定 pnpm、Python 3.12 与 Allure 所需的 Java
 17 路径；系统 Python 3.9 不能替代 QiWe 测试所需的新版解释器。
 

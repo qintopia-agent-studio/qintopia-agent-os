@@ -27,17 +27,15 @@ use crate::bounded_http::{HttpClient, HttpResponse};
     feature = "qiwe-staging-adapter",
     feature = "qiwe-production-adapter"
 ))]
-use crate::qiwe_image_send_state::QiweUploadClaim;
+use crate::qiwe_image_send_state::UploadFailureDisposition;
+#[cfg(any(feature = "qiwe-staging-adapter", feature = "qiwe-production-adapter"))]
+use crate::qiwe_image_send_state::{CallbackClaimOutcome, QiweCallbackFileIdentity};
 #[cfg(any(
     test,
     feature = "qiwe-staging-adapter",
     feature = "qiwe-production-adapter"
 ))]
-use crate::qiwe_image_send_state::UploadFailureDisposition;
-#[cfg(any(feature = "qiwe-staging-adapter", feature = "qiwe-production-adapter"))]
-use crate::qiwe_image_send_state::{
-    CallbackClaimOutcome, QiweCallbackFileIdentity, SendFailureDisposition,
-};
+use crate::qiwe_image_send_state::{QiweUploadClaim, SendFailureDisposition};
 use crate::{config::Cli, db, qiwe_image_send_state, url_policy};
 use url::Url;
 
@@ -50,12 +48,6 @@ const ASYNC_UPLOAD_METHOD: &str = "/cloud/cdnUploadByUrlAsync";
 ))]
 const TEMPORARY_STORAGE_UPLOAD_METHOD: &str = "/cloud/cloudUpload";
 const SEND_IMAGE_METHOD: &str = "/msg/sendImage";
-#[cfg(any(
-    test,
-    feature = "qiwe-staging-adapter",
-    feature = "qiwe-production-adapter"
-))]
-const SEND_TEXT_METHOD: &str = "/msg/sendHyperText";
 /// Feature flag (default off) that prepends the work item's `message_text`
 /// chat intro before the image. Kept behind a flag so the no-confirm
 /// auto-publish send path only changes when explicitly enabled.
@@ -288,45 +280,6 @@ struct SendImageParams<'a> {
 struct ApiResponse<T> {
     code: i64,
     data: T,
-}
-
-/// Loose response shape for the chat intro text call. The text endpoint
-/// (`/msg/sendHyperText`) returns `code` + optional `msg`, unlike the typed
-/// image-send response, so we only need the success code here. Gated to the
-/// real adapter features (not `test`) so `--all-targets --no-default-features`
-/// test compilation does not treat it as dead code.
-#[cfg(any(feature = "qiwe-staging-adapter", feature = "qiwe-production-adapter"))]
-#[derive(Deserialize)]
-struct TextApiResponse {
-    code: Option<i64>,
-}
-
-#[cfg(any(
-    test,
-    feature = "qiwe-staging-adapter",
-    feature = "qiwe-production-adapter"
-))]
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SendTextParams<'a> {
-    guid: &'a str,
-    #[serde(rename = "toId")]
-    to_id: &'a str,
-    #[serde(rename = "isNoNeedRead")]
-    is_no_need_read: bool,
-    content: Vec<HyperTextSegment<'a>>,
-}
-
-#[cfg(any(
-    test,
-    feature = "qiwe-staging-adapter",
-    feature = "qiwe-production-adapter"
-))]
-#[derive(Serialize)]
-struct HyperTextSegment<'a> {
-    #[serde(rename = "type")]
-    segment_type: &'a str,
-    text: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -1223,50 +1176,50 @@ async fn run_enabled_callback_processor(
 
     // Optional chat intro: deliver the work item's `message_text` immediately
     // before the image, only when the feature flag is on and an intro exists.
-    // A failed/ambiguous intro must NOT block silently into a bare image, so
-    // any non-confirmed intro outcome aborts the whole send as `Rejected`
-    // (no external image call, not auto-retried).
+    // Stop before the image unless the intro is confirmed. Never replay an unknown intro.
     if intro_text_enabled() && !send_claim.message_text.is_empty() {
         // Fail closed on the dedupe probe: if we cannot confirm whether the
         // intro was already delivered (e.g. a transient DB error), abort this
         // send rather than risk re-sending a duplicate intro to the group.
         let already_sent = qiwe_image_send_state::intro_already_sent(&pool, work_item_id).await?;
         if !already_sent {
-            let intro_outcome = match build_send_text_request(
-                &config.guid,
-                &send_claim.target_group_id,
-                &send_claim.message_text,
-            ) {
-                Ok(text_body) => {
-                    let text_config = config.clone();
-                    let text_body = Zeroizing::new(text_body);
-                    let sent = tokio::task::spawn_blocking(move || {
-                        request_send_text_with(&text_config, &text_body, &HttpClient::production())
-                    })
-                    .await
-                    .unwrap_or(false);
-                    sent
+            let text_config = config.clone();
+            let group = send_claim.target_group_id.clone();
+            let intro = send_claim.message_text.clone();
+            let failure = tokio::task::spawn_blocking(move || {
+                if validate_intro_text(&text_config.guid, &group, &intro).is_err() {
+                    return Some(SendFailureDisposition::IntroNotSubmitted);
                 }
-                Err(_) => false,
-            };
-            if !intro_outcome {
-                qiwe_image_send_state::record_send_failure(
-                    &pool,
-                    &send_claim,
-                    SendFailureDisposition::Rejected,
-                )
-                .await?;
+                intro_failure(crate::qiwe_text_send::send_group_text(
+                    &text_config.api_url,
+                    &text_config.token,
+                    &text_config.guid,
+                    &group,
+                    &intro,
+                    &HttpClient::production(),
+                ))
+            })
+            .await
+            .unwrap_or(Some(SendFailureDisposition::IntroUnknown));
+            if let Some(disposition) = failure {
+                let unknown = disposition == SendFailureDisposition::IntroUnknown;
+                qiwe_image_send_state::record_send_failure(&pool, &send_claim, disposition).await?;
                 let mut report = callback_worker_report(
                     WorkerReportState {
                         success: false,
                         dry_run: false,
                         apply_requested: true,
                         phase: "callback",
-                        action_status: "intro_text_send_failed".to_string(),
+                        action_status: if unknown {
+                            "intro_text_send_unknown"
+                        } else {
+                            "intro_text_not_submitted"
+                        }
+                        .to_string(),
                         work_item_id: Some(work_item_id),
                         external_upload_requested: false,
                         callback_received: true,
-                        external_send_executed: Some(false),
+                        external_send_executed: (!unknown).then_some(false),
                     },
                     parsed.credential_shape,
                 );
@@ -1801,78 +1754,34 @@ fn parse_send_response_for_call(
     })
 }
 
-/// Build the `/msg/sendHyperText` body for the chat intro. Rejects control
-/// characters and over-long text so a malformed intro can never reach the
-/// provider; the caller treats a build error as a rejected (no external call)
-/// outcome and does not send the image either.
 #[cfg(any(
     test,
     feature = "qiwe-staging-adapter",
     feature = "qiwe-production-adapter"
 ))]
-fn build_send_text_request(
-    guid: &str,
-    target_group_id: &str,
-    message_text: &str,
-) -> Result<Vec<u8>> {
-    let guid = guid.trim();
-    let target_group_id = target_group_id.trim();
-    let message_text = message_text.trim();
-    if guid.is_empty() || target_group_id.is_empty() || message_text.is_empty() {
-        bail!("QiWe intro-text request requires guid, target_group_id, and message_text");
-    }
-    if message_text.chars().count() > MAX_INTRO_TEXT_CHARS {
-        bail!("QiWe intro-text exceeds the allowed length");
-    }
-    if contains_control(guid) || contains_control(target_group_id) || contains_control(message_text)
+fn validate_intro_text(guid: &str, target_group_id: &str, message_text: &str) -> Result<()> {
+    if [guid, target_group_id, message_text]
+        .iter()
+        .any(|v| v.trim().is_empty() || contains_control(v))
+        || message_text.chars().count() > MAX_INTRO_TEXT_CHARS
     {
-        bail!("QiWe intro-text request contains control characters");
+        bail!("invalid QiWe intro-text request");
     }
-    serde_json::to_vec(&ApiRequest {
-        method: SEND_TEXT_METHOD,
-        params: SendTextParams {
-            guid,
-            to_id: target_group_id,
-            is_no_need_read: false,
-            content: vec![HyperTextSegment {
-                segment_type: "text",
-                text: message_text,
-            }],
-        },
-    })
-    .context("serialize QiWe intro-text request")
+    Ok(())
 }
 
-/// Deliver the chat intro text. Returns `true` only on a confirmed business
-/// success; any HTTP error, non-success status, unparseable body, or non-zero
-/// business code returns `false` so the caller can abort the image send.
-/// Gated to the real adapter features (not `test`) so `--all-targets
-/// --no-default-features` test compilation does not treat it as dead code.
-#[cfg(any(feature = "qiwe-staging-adapter", feature = "qiwe-production-adapter"))]
-fn request_send_text_with(config: &AdapterConfig, body: &[u8], client: &HttpClient) -> bool {
-    let Ok(response) = client.request(
-        "POST",
-        &config.api_url,
-        &[
-            ("Content-Type", "application/json".to_string()),
-            ("Accept", "application/json".to_string()),
-            ("x-qiwei-token", config.token.clone()),
-        ],
-        body,
-        MAX_JSON_RESPONSE_BYTES,
-    ) else {
-        return false;
-    };
-    if !(200..300).contains(&response.status) {
-        return false;
+#[cfg(any(
+    test,
+    feature = "qiwe-staging-adapter",
+    feature = "qiwe-production-adapter"
+))]
+fn intro_failure(outcome: crate::qiwe_text_send::SendOutcome) -> Option<SendFailureDisposition> {
+    use crate::qiwe_text_send::SendOutcome;
+    match outcome {
+        SendOutcome::Sent { .. } => None,
+        SendOutcome::FailedBeforeSend { .. } => Some(SendFailureDisposition::IntroNotSubmitted),
+        SendOutcome::Ambiguous { .. } => Some(SendFailureDisposition::IntroUnknown),
     }
-    if response.body.len() > MAX_JSON_RESPONSE_BYTES {
-        return false;
-    }
-    let Ok(parsed) = serde_json::from_slice::<TextApiResponse>(&response.body) else {
-        return false;
-    };
-    matches!(parsed.code, Some(0) | Some(200))
 }
 
 fn read_callback_stdin() -> Result<Zeroizing<Vec<u8>>> {
@@ -3353,33 +3262,63 @@ mod tests {
     }
 
     #[test]
+    fn intro_requires_positive_evidence_before_the_image() {
+        let parse = |body: &[u8]| {
+            intro_failure(crate::qiwe_text_send::classify_send_response(
+                &HttpResponse {
+                    status: 200,
+                    headers: Default::default(),
+                    body: body.to_vec(),
+                },
+                "g",
+                "42",
+            ))
+        };
+        assert_eq!(parse(br#"{"code":0,"data":{"isSendSuccess":1}}"#), None);
+        for body in [
+            br#"{"code":0,"data":{"msgServerId":1}}"#.as_slice(),
+            br#"{"code":200}"#,
+            br#"{"code":0,"data":{"isSendSuccess":1,"toId":"41"}}"#,
+        ] {
+            assert_eq!(parse(body), Some(SendFailureDisposition::IntroUnknown));
+        }
+        assert_eq!(
+            intro_failure(crate::qiwe_text_send::SendOutcome::FailedBeforeSend {
+                failure_code: "not_sent"
+            }),
+            Some(SendFailureDisposition::IntroNotSubmitted)
+        );
+    }
+
+    #[test]
     fn intro_text_request_serializes_hyper_text_method() {
-        let body = build_send_text_request("guid-1", "group-1", "小满日报来啦")
-            .expect("serialize intro text request");
+        let body =
+            crate::qiwe_text_protocol::text_request("guid-1", "group-1", "小满日报来啦", true)
+                .expect("serialize intro text request");
         let value: Value = serde_json::from_slice(&body).expect("parse intro text request");
 
-        assert_eq!(value["method"], SEND_TEXT_METHOD);
+        assert_eq!(value["method"], "/msg/sendHyperText");
         assert_eq!(value["params"]["guid"], "guid-1");
         assert_eq!(value["params"]["toId"], "group-1");
-        assert_eq!(value["params"]["content"][0]["type"], "text");
+        assert_eq!(value["params"]["content"][0]["subtype"], 0);
         assert_eq!(value["params"]["content"][0]["text"], "小满日报来啦");
     }
 
     #[test]
     fn intro_text_request_rejects_invalid_or_oversized_text() {
         // Empty / blank fields are rejected before any external call.
-        assert!(build_send_text_request("", "group-1", "hi").is_err());
-        assert!(build_send_text_request("guid-1", "", "hi").is_err());
-        assert!(build_send_text_request("guid-1", "group-1", "   ").is_err());
+        assert!(validate_intro_text("", "group-1", "hi").is_err());
+        assert!(validate_intro_text("guid-1", "", "hi").is_err());
+        assert!(validate_intro_text("guid-1", "group-1", "   ").is_err());
         // Control characters are rejected.
-        assert!(build_send_text_request("guid-1", "group-1", "line\nbreak").is_err());
-        assert!(build_send_text_request("guid\n-1", "group-1", "hi").is_err());
+        assert!(validate_intro_text("guid-1", "group-1", "line\nbreak").is_err());
+        assert!(validate_intro_text("guid\n-1", "group-1", "hi").is_err());
         // Over-long intro text is rejected.
         let long_text = "长".repeat(MAX_INTRO_TEXT_CHARS + 1);
-        assert!(build_send_text_request("guid-1", "group-1", &long_text).is_err());
+        assert!(validate_intro_text("guid-1", "group-1", &long_text).is_err());
         // Exactly at the limit is allowed.
         let ok_text = "长".repeat(MAX_INTRO_TEXT_CHARS);
-        assert!(build_send_text_request("guid-1", "group-1", &ok_text).is_ok());
+        assert!(validate_intro_text("guid-1", "group-1", &ok_text).is_ok());
     }
 
     #[test]

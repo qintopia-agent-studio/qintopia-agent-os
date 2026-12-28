@@ -175,3 +175,43 @@ def unsubmitted_execution(result: Any) -> str | None:
     if raw == {"outcome": "not_submitted"} and getattr(result, "success", None) is False:
         return "blocked"
     return None
+
+
+
+def confirmed_cli_server_id(stdout: bytes | bytearray | str, target: str, profile: str) -> str | None:
+    """The two fixed-group Hermes jobs require the server receipt in addition to acceptance."""
+    if isinstance(stdout, bytearray):
+        stdout = bytes(stdout)
+    try:
+        reply = parse_strict_bounded_json(
+            stdout, max_bytes=MAX_RESPONSE_BYTES, max_depth=32, max_nodes=5_000,
+            max_string_bytes=16_384, max_key_bytes=256, parse_int=_parse_integer,
+        )
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(reply, dict) or reply.get("success") is not True:
+        return None
+    raw = reply.get("raw_response")
+    if not isinstance(raw, dict) or not _consistent(reply, "", target):
+        return None
+    item = raw.get("data")
+    if isinstance(item, list) and len(item) == 1:
+        item = item[0]
+    if not isinstance(item, dict):
+        return None
+    for row in (reply, raw, item):
+        expected = {"platform": "qiwe", "profile": profile, "target": f"qiwe:{target}"}
+        if any(key in row and row[key] != value for key, value in expected.items()):
+            return None
+    # The CLI has no independent account evidence. A returned guid is unverifiable here.
+    data = _confirmed_text_result(raw, "", target)
+    if data is None or not data.get("msgServerId"):
+        return None
+    if "msgServerId" in reply and _identifier(reply["msgServerId"]) != data["msgServerId"]:
+        return None
+    if reply.get("message_id") is not None and _identifier(reply["message_id"]) != data["msgServerId"]:
+        return None
+    if "msgUniqueIdentifier" in reply and (
+            "msgUniqueIdentifier" not in data or reply["msgUniqueIdentifier"] != data["msgUniqueIdentifier"]):
+        return None
+    return data["msgServerId"]

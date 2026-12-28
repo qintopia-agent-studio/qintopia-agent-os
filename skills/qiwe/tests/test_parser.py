@@ -105,7 +105,7 @@ class TextDeliveryContractTests(unittest.TestCase):
                 (200, [], raw.replace(b'"code":0', b'"code":1,"code":0'), False),
                 (200, [], raw + b" " * 65536, False),
             ):
-                response = MagicMock(status=status)
+                response = MagicMock(status=status, content_length=None)
                 response.headers.getall.return_value = encoding
                 response.content.iter_chunked.return_value.__aiter__.return_value = [payload[:7], payload[7:]]
                 with self.subTest(group=group, status=status, encoding=encoding), \
@@ -3741,6 +3741,33 @@ class QiWeParserTests(unittest.TestCase):
         self.assertIs(missing_purpose["success"], False)
         self.assertEqual(missing_purpose["error"], "purpose is required")
 
+    def test_human_handoff_only_confirms_consistent_receipt_once(self):
+        settings = {"QIWE_GUID": "g", "QIWE_SEND_ENABLED": "true", "QIWE_HUMAN_HANDOFF_ENABLED": "true",
+                    "QIWE_HUMAN_HANDOFF_GROUPS_JSON": json.dumps({"42": {"user_id": "88"}}),
+                    "QIWE_SPACE_TURN_POLICY_ENFORCEMENT_ENABLED": "0"}
+        args = {"message": "请协助确认", "purpose": "authoritative_source_required", "chat_id": "42"}
+        with patch.dict(os.environ, settings), patch.object(adapter_module, "AIOHTTP_AVAILABLE", True), \
+             patch.dict(_HUMAN_HANDOFF_TOOL_SEEN, {}, clear=True), \
+             patch.object(QiWeAdapter, "_post_qiwe_body") as post:
+            def invoke(**changes):
+                return json.loads(asyncio.run(_handle_qiwe_handoff_to_human({**args, **changes})))
+
+            self.assertEqual(invoke(guid="other")["outcome"], "not_submitted")
+            self.assertEqual(invoke(message=" 请协助确认")["outcome"], "not_submitted")
+            post.assert_not_called()
+            for target, expected in (("42", "accepted"), ("43", "unknown")):
+                post.return_value = SendResult(success=True, raw_response={"code": 0, "data": {
+                    "isSendSuccess": 1, "toId": target, "msgServerId": "731"}})
+                result = invoke(idempotency_key=target)
+                self.assertEqual(result["outcome"], expected)
+                self.assertEqual(result["success"], expected == "accepted")
+                self.assertFalse(result["retryable"])
+                self.assertNotIn("731", str(result))
+                duplicate = invoke(idempotency_key=target)
+                self.assertTrue(duplicate["duplicate"])
+                self.assertFalse(duplicate["success"])
+            self.assertEqual(post.await_count, 2)
+
     def test_human_handoff_tool_quotes_question_and_mentions_support(self) -> None:
         calls = []
 
@@ -3784,11 +3811,11 @@ class QiWeParserTests(unittest.TestCase):
             os.environ.update(old_env)
             _HUMAN_HANDOFF_TOOL_SEEN.clear()
 
-        self.assertIs(payload["success"], True)
-        self.assertEqual(payload["support_user_id"], "1688854741472532")
-        self.assertEqual(payload["support_display_name"], "秦托邦小客服")
-        self.assertEqual(payload["target_source"], "group_map")
-        self.assertEqual(payload["purpose"], "authoritative_source_required")
+        self.assertFalse(payload["success"])
+        self.assertEqual(payload["execution"], "simulated")
+        self.assertEqual(payload["outcome"], "not_submitted")
+        self.assertNotIn("support_user_id", payload)
+        self.assertNotIn("raw_response", payload)
         self.assertEqual(len(calls), 1)
         body = calls[0]
         self.assertEqual(body["method"], "/msg/sendHyperText")
@@ -3859,7 +3886,8 @@ class QiWeParserTests(unittest.TestCase):
             _HUMAN_HANDOFF_TOOL_SEEN.clear()
             _RECENT_QIWE_MESSAGE_REFS.clear()
 
-        self.assertIs(payload["success"], True)
+        self.assertFalse(payload["success"])
+        self.assertEqual(payload["execution"], "simulated")
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["params"]["reply"]["userId"], parsed.sender_id)
         self.assertEqual(calls[0]["params"]["reply"]["msgUniqueIdentifier"], parsed.message_id)
@@ -3895,7 +3923,8 @@ class QiWeParserTests(unittest.TestCase):
 
         self.assertIs(payload["success"], False)
         self.assertEqual(payload["error"], "no human handoff target configured for this group")
-        self.assertEqual(payload["chat_id"], "10733506388826175")
+        self.assertNotIn("chat_id", payload)
+        self.assertEqual(payload["outcome"], "not_submitted")
 
     def test_human_handoff_tool_requires_enabled_config(self) -> None:
         old_env = dict(os.environ)

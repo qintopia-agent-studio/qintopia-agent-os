@@ -23,6 +23,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import binding
 import state
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "skills/qiwe"))
+from text_delivery import confirmed_cli_server_id
+
 
 HERMES = "/usr/local/bin/hermes"
 TEMPLATES = Path(__file__).resolve().parents[2] / "skills/qintopia-tuya-sensors/references/alarm-messages.json"
@@ -93,6 +96,13 @@ def _collect(child, profile, target, *, deadline):
 
 
 def _receipt(profile, target, stdout, returncode):
+    if profile == "erhua" and target.startswith("qiwe:"):
+        if returncode != 0:
+            return "unknown", "unconfirmed-exit"
+        receipt = confirmed_cli_server_id(stdout, target[5:], profile)
+        if binding.message_id(profile, receipt):
+            return "accepted", receipt
+        return "unknown", "receipt-mismatch"
     try:
         reply = json.loads(stdout)
     except ValueError:
@@ -104,20 +114,6 @@ def _receipt(profile, target, stdout, returncode):
                 and reply.get("profile", profile) == profile and reply.get("target", target) == target
                 and binding.message_id(profile, reply.get("message_id"))):
             return "accepted", str(reply["message_id"])
-    elif profile == "erhua" and target.startswith("qiwe:"):
-        response = reply.get("raw_response")
-        if isinstance(response, dict) and type(response.get("code")) is int and response["code"] == 0:
-            data = response.get("data")
-            for envelope in (reply, response, data):
-                if not isinstance(envelope, dict):
-                    continue
-                for field, expected in (("platform", "qiwe"), ("profile", profile), ("target", target),
-                                        ("chat_id", target[5:]), ("chatId", target[5:]), ("toId", target[5:])):
-                    if field in envelope and str(envelope[field]) != expected:
-                        return "unknown", "receipt-mismatch"
-            if (isinstance(data, dict) and type(data.get("isSendSuccess")) is int and data["isSendSuccess"] == 1
-                    and binding.message_id(profile, data.get("msgServerId"))):
-                return "accepted", str(data["msgServerId"])
     return "unknown", "receipt-mismatch"
 
 

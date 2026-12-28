@@ -900,6 +900,41 @@ class ProfileDelivery(unittest.TestCase):
         self.push(check,offset=10)
         self.assertEqual(self.claim(offset=11)['kind'],'drill')
 
+    def test_qiwe_alarm_requires_consistent_cli_and_server_evidence(self):
+        target = self.targets["erhua"]
+        data = {"isSendSuccess": 1, "msgServerId": "123"}
+        raw = {"code": 0, "data": [data]}
+        reply = {"success": True, "raw_response": raw}
+        self.assertEqual(dispatch._receipt("erhua", target, bytearray(json.dumps(reply).encode()), 0),
+                         ("accepted", "123"))
+        self.assertEqual(dispatch._receipt("erhua", target, json.dumps(reply), 1)[0], "unknown")
+        for changed in ({**reply, "skipped": True}, {**reply, "duplicate": True},
+                        {**reply, "msgServerId": "999"}, {**reply, "message_id": "999"},
+                        {**reply, "msgUniqueIdentifier": "not-verified"},
+                        {**reply, "raw_response": {**raw, "data": [{**data, "roomId": "wrong"}]}},
+                        {**reply, "raw_response": {**raw, "data": [{"isSendSuccess": 1}]}}):
+            self.assertEqual(dispatch._receipt("erhua", target, json.dumps(changed), 0)[0], "unknown")
+        duplicate = json.dumps(reply).replace('"code": 0', '"code": 1, "code": 0')
+        self.assertEqual(dispatch._receipt("erhua", target, duplicate, 0)[0], "unknown")
+
+
+    def test_qiwe_ambiguous_receipt_survives_restart_without_replaying(self):
+        self.push(dp(CO, "alarm", self.now + 1), offset=2)
+        job = self.claim("erhua", 3)
+        child = MagicMock(returncode=0)
+        child.communicate.return_value = (json.dumps({
+            "success": True, "raw_response": {"code": 0, "data": {"msgServerId": 123}}}).encode(), b"")
+        launch = Mock(return_value=child)
+        self.assertEqual(dispatch.deliver(self.db, job, TEXT, resolve=self.resolve, launch=launch,
+                                         clock=lambda: self.now + 4), "unknown")
+        with closing(state.connect(self.path)) as reopened:
+            self.assertIsNone(state.claim(reopened, "erhua", self.now + 5))
+            self.assertIsNone(state.claim(reopened, "anan", self.now + 5))
+            self.assertEqual(reopened.execute("SELECT COUNT(*) FROM anan_once").fetchone()[0], 1)
+            row = reopened.execute("SELECT status, retry_at FROM deliveries WHERE profile='erhua'").fetchone()
+            self.assertEqual(tuple(row), ("unknown", None))
+        launch.assert_called_once()
+
     def test_receipt_rejects_wrong_protocol_types(self):
         for field, invalid in [('code', [False,0.0]), ('isSendSuccess',[True,1.0,'1']),
                                ('msgServerId',[True,{},[42],-1,0,'-4','private text',1.5])]:

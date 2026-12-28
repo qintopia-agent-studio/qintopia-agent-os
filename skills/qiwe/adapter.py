@@ -3653,6 +3653,9 @@ class QiWeAdapter(BasePlatformAdapter):
                     if any(value.strip().lower() != "identity"
                            for value in response.headers.getall("Content-Encoding", [])):
                         return unknown
+                    size = response.content_length
+                    if size is not None and size > text_wire.MAX_RESPONSE_BYTES:
+                        return unknown
                     raw = bytearray()
                     async for chunk in response.content.iter_chunked(8192):
                         if len(raw) + len(chunk) > text_wire.MAX_RESPONSE_BYTES:
@@ -4110,7 +4113,8 @@ QIWE_HANDOFF_TO_HUMAN_SCHEMA = {
         "support account for manual answer. Use only when Erhua cannot answer "
         "with an authoritative source or the question requires live operations "
         "confirmation. This is not for complaints, refunds, contracts, privacy, "
-        "or other high-risk workflows."
+        "or other high-risk workflows. Only accepted means platform acceptance. "
+        "Do not repeat an unknown result or claim the group saw it."
     ),
     "parameters": {
         "type": "object",
@@ -4139,7 +4143,6 @@ QIWE_HANDOFF_TO_HUMAN_SCHEMA = {
                 "type": "string",
                 "description": "Original QiWe msgUniqueIdentifier for the reply quote.",
             },
-            "guid": {"type": "string", "description": "Optional QiWe device guid override."},
             "idempotency_key": {
                 "type": "string",
                 "description": "Stable request key to prevent duplicate human handoff sends.",
@@ -4762,20 +4765,6 @@ def _is_voice_to_text_tool_duplicate(key: str, ttl_seconds: int) -> bool:
     return False
 
 
-def _is_human_handoff_tool_duplicate(key: str, ttl_seconds: int) -> bool:
-    if not key:
-        return False
-    now = time.time()
-    ttl = max(1, ttl_seconds)
-    expired = [item for item, seen_at in _HUMAN_HANDOFF_TOOL_SEEN.items() if now - seen_at > ttl]
-    for item in expired:
-        _HUMAN_HANDOFF_TOOL_SEEN.pop(item, None)
-    if key in _HUMAN_HANDOFF_TOOL_SEEN:
-        return True
-    _HUMAN_HANDOFF_TOOL_SEEN[key] = now
-    return False
-
-
 def _is_contact_request_tool_duplicate(key: str, ttl_seconds: int) -> bool:
     if not key:
         return False
@@ -5241,73 +5230,35 @@ async def _handle_qiwe_handoff_to_human(args: Dict[str, Any], **kwargs: Any) -> 
 
     target = _resolve_human_handoff_target(adapter.qiwe, chat_id)
     support_user_id = _text(target.get("user_id"))
-    support_display_name = _text(target.get("display_name"))
-    target_source = _text(target.get("source"))
     if not support_user_id:
         return _tool_error(
             "no human handoff target configured for this group",
             success=False,
-            retryable=False,
-            chat_id=chat_id,
+            retryable=False, execution="blocked", outcome="not_submitted", reason="missing_route",
         )
 
     resolved_args["support_user_id"] = support_user_id
     key = _human_handoff_tool_key(resolved_args)
-    if _is_human_handoff_tool_duplicate(key, adapter.qiwe.human_handoff_tool_dedupe_ttl_seconds):
-        return _tool_result(
-            success=True,
-            duplicate=True,
-            idempotency_key=key,
-            chat_id=chat_id,
-            support_user_id=support_user_id,
-            support_display_name=support_display_name,
-            target_source=target_source,
-            purpose=purpose,
-        )
-
-    reply_ref: Dict[str, Any] = {
+    if args.get("guid") and args["guid"] != adapter.qiwe.guid:
+        return _text_tool_result("/msg/sendHyperText", "blocked", "not_submitted", "account_mismatch")
+    if (message != args.get("message") or len(message) > adapter.qiwe.max_reply_chars
+            or chat_id != resolved_args.get("chat_id")):
+        return _text_tool_result("/msg/sendHyperText", "blocked", "not_submitted", "content_changed")
+    reply_ref = {
         "userId": original_sender_id,
         "timeStamp": resolved_args.get("original_timestamp"),
         "msgUniqueIdentifier": _text(resolved_args.get("original_msg_unique_identifier")),
         "msgData": {"content": original_content},
     }
-    body = adapter._build_send_body(
-        chat_id,
-        message,
-        sender_id="",
-        mention_user_ids=[support_user_id],
-        guid=_text(resolved_args.get("guid") or adapter.qiwe.guid),
-        is_group=True,
-        reply_ref=reply_ref,
-    )
-    result = await adapter._post_qiwe_body(body)
-    if result.success:
-        return _tool_result(
-            success=True,
-            duplicate=False,
-            method="/msg/sendHyperText",
-            chat_id=chat_id,
-            support_user_id=support_user_id,
-            support_display_name=support_display_name,
-            target_source=target_source,
-            original_sender_id=original_sender_id,
-            original_msg_unique_identifier=_text(resolved_args.get("original_msg_unique_identifier")),
-            idempotency_key=key,
-            purpose=purpose,
-            raw_response=result.raw_response,
+    try:
+        body = adapter._build_send_body(
+            chat_id, message, mention_user_ids=[support_user_id],
+            guid=adapter.qiwe.guid, is_group=True, reply_ref=reply_ref,
         )
-    return _tool_error(
-        result.error or "QiWe human handoff send failed",
-        success=False,
-        retryable=result.retryable,
-        chat_id=chat_id,
-        support_user_id=support_user_id,
-        support_display_name=support_display_name,
-        target_source=target_source,
-        idempotency_key=key,
-        purpose=purpose,
-        raw_response=result.raw_response,
-    )
+    except ValueError:
+        return _text_tool_result("/msg/sendHyperText", "blocked", "not_submitted", "invalid_request")
+    return await _submit_text_tool(adapter, body, key, _HUMAN_HANDOFF_TOOL_SEEN,
+                                   adapter.qiwe.human_handoff_tool_dedupe_ttl_seconds)
 
 
 async def _handle_qiwe_request_direct_contact(args: Dict[str, Any], **kwargs: Any) -> str:
