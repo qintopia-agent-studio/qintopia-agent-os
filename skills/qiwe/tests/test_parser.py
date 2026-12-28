@@ -96,6 +96,17 @@ class TextDeliveryContractTests(unittest.TestCase):
                     build_text_request("g", "42", "hi", group=True, reply={"msgData": {"content": bad}})
             self.assertIn("😀", json.dumps(build_text_request("g", "42", "😀", group=group), ensure_ascii=False))
 
+    def test_quote_cannot_change_after_build_or_collapse_object_keys(self):
+        from text_delivery import build_text_request
+
+        for nested in ({1: "甲", "1": "乙"}, {1: "甲"}, [{"key": float("nan")}]):
+            with self.assertRaises(ValueError):
+                build_text_request("g", "42", "hi", group=True, reply={"msgData": nested})
+        reply = {"msgData": {"content": "甲"}}
+        request = build_text_request("g", "42", "hi", group=True, reply=reply)
+        reply["msgData"]["content"] = "乙"
+        self.assertEqual(request["params"]["reply"]["msgData"]["content"], "甲")
+
     def test_preserve_approved_text_and_limit_response(self):
         from text_delivery import MAX_RESPONSE_BYTES, build_text_request, parse_text_response
 

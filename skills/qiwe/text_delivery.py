@@ -52,7 +52,12 @@ def build_text_request(
     # Validate the complete payload, including nested quote keys/values. Some encoders
     # would otherwise escape an unpaired surrogate and pass the failure to the channel.
     try:
-        json.dumps(params, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        encoded = json.dumps(params, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        if reply:
+            snapshot = parse_strict_bounded_json(encoded)
+            if snapshot != params:
+                raise ValueError("lossy QiWe quote")
+            params = snapshot
     except (ValueError, TypeError, RecursionError) as exc:
         raise ValueError("invalid QiWe wire payload") from exc
     return {"method": TEXT_METHODS[1 if group else 0], "params": params}
