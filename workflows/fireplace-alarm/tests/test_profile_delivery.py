@@ -157,6 +157,15 @@ class ProfileDelivery(unittest.TestCase):
                 self.assertTrue(all(0 <= ms <= 2000 for ms in elapsed.values()), elapsed)
                 print('simulated callback→channel (ms):', elapsed)
                 self.admin('unmount', 'anan', offset=500)
+                # Observe persistence before allowing the other receipt to return.
+                sql = """SELECT receipt FROM deliveries WHERE profile='erhua'
+                         AND status='accepted' AND launched_at<=completed_at"""
+                deadline = time.monotonic() + 2
+                while not self.db.execute(sql).fetchone() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual([r[0] for r in self.db.execute(sql)], ['123'])
+                self.assertEqual(self.tickets()[0]['phase'], 'creating')
+                self.assertFalse(release.is_set())
             finally:
                 stop.set()
                 release.set()

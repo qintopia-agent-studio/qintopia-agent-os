@@ -3376,6 +3376,9 @@ mod tests {
         assert_eq!(receipt.message_identifier, "message-1");
 
         for body in [
+            br#"{"code":1,"code":0,"data":{"isSendSuccess":1,"msgUniqueIdentifier":"message-1","seq":2,"timestamp":3}}"#.as_slice(),
+            br#"{"code":0,"data":{"isSendSuccess":0,"isSendSuccess":1,"msgUniqueIdentifier":"message-1","seq":2,"timestamp":3}}"#,
+            br#"{"code":0,"data":{"isSendSuccess":1,"msgUniqueIdentifier":"other","msgUniqueIdentifier":"message-1","seq":2,"timestamp":3}}"#,
             br#"not-json"#.as_slice(),
             br#"{"code":1,"data":{"isSendSuccess":0,"msgUniqueIdentifier":"message-1","seq":2,"timestamp":3}}"#,
             br#"{"code":0,"data":{"isSendSuccess":0,"msgUniqueIdentifier":"message-1","seq":2,"timestamp":3}}"#,

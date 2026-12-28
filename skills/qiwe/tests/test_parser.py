@@ -1284,6 +1284,62 @@ class QiWeParserTests(unittest.TestCase):
             self.assertEqual(partial.raw_response, {"location": {"code": 0}, "text": {"outcome": "unknown"}})
             self.assertEqual(submit.await_count, 2)
 
+    def test_location_caption_limit_is_checked_after_lookup_and_before_each_part(self):
+        async def exercise():
+            adapter = QiWeAdapter(type("Config", (), {"extra": {}})())
+            adapter.qiwe.send_enabled, adapter.qiwe.token = True, "simulated"
+            card = {"title": "位置", "latitude": 30, "longitude": 105}
+            ready, resume = asyncio.Event(), asyncio.Event()
+
+            async def lookup(*args, **kwargs):
+                ready.set()
+                await resume.wait()
+                return SendResult(success=True)
+
+            adapter.qiwe.max_reply_chars = 20
+            text = "字" * 20
+            with patch.object(adapter, "_post_qiwe_body") as submit, \
+                 patch.object(adapter, "_ensure_direct_recipient_sendable", side_effect=lookup):
+                submit.return_value = SendResult(success=True, raw_response={"code": 0})
+                pending = asyncio.create_task(adapter._send_location_bundle("42", text, card, is_group=False))
+                await asyncio.wait_for(ready.wait(), 2)
+                submit.assert_not_called()
+                adapter.qiwe.max_reply_chars = 19
+                resume.set()
+                blocked = await asyncio.wait_for(pending, 2)
+                self.assertEqual(blocked.error, "QiWe caption exceeds limit")
+                self.assertEqual(blocked.raw_response, {"outcome": "not_submitted"})
+                self.assertFalse(blocked.retryable)
+                adapter.qiwe.max_reply_chars = 20
+                over = await adapter._send_location_bundle("42", text + "字", card)
+                self.assertEqual(over.raw_response, {"outcome": "not_submitted"})
+                submit.assert_not_called()
+                for group in (True, False):
+                    submit.reset_mock()
+                    submit.side_effect = [SendResult(success=True, raw_response={"code": 0}),
+                                          SendResult(success=True, raw_response={"code": 0, "data": {"isSendSuccess": 1}})]
+                    ok = await adapter._send_location_bundle("42", text, card, is_group=group)
+                    self.assertTrue(ok.success)
+                    first, second = submit.await_args_list
+                    self.assertEqual(first.args[0]["method"], "/msg/sendLocation")
+                    content = second.args[0]["params"]["content"]
+                    self.assertEqual(content, [{"subtype": 0, "text": text}] if group else text)
+
+                async def submit_card(body):
+                    adapter.qiwe.max_reply_chars = 19
+                    return SendResult(success=True, raw_response={"code": 0})
+
+                submit.reset_mock()
+                submit.side_effect = submit_card
+                partial = await adapter._send_location_bundle("42", text, card)
+                self.assertFalse(partial.success)
+                self.assertFalse(partial.retryable)
+                self.assertEqual(partial.raw_response, {"location": {"code": 0}, "text": {"outcome": "not_submitted"}})
+                submit.assert_awaited_once()
+                self.assertEqual(submit.await_args.args[0]["method"], "/msg/sendLocation")
+
+        asyncio.run(exercise())
+
     def test_group_location_fallback_strips_duplicate_sender_display_name(self) -> None:
         class RecordingAdapter(QiWeAdapter):
             def __init__(self) -> None:

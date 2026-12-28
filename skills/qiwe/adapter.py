@@ -3574,6 +3574,10 @@ class QiWeAdapter(BasePlatformAdapter):
             # The existing text fallback is safe only before attempting the card.
             location_body = None
         text = _text(content) if location_body else self._location_text_fallback(content, location_card)
+        # A caption belongs to the card. Never silently clamp it to a different message.
+        if text and len(text) > self.qiwe.max_reply_chars:
+            return SendResult(success=False, error="QiWe caption exceeds limit", retryable=False,
+                              raw_response={"outcome": "not_submitted"})
         try:
             text_body = self._build_send_body(
                 chat_id, text, sender_id=sender_id, sender_display_names=sender_display_names,
@@ -3593,6 +3597,10 @@ class QiWeAdapter(BasePlatformAdapter):
             return SendResult(success=False, error="QiWe location acceptance unknown", retryable=False,
                               raw_response={"outcome": "unknown"})
         if text_body is not None:
+            if len(text) > self.qiwe.max_reply_chars:
+                return SendResult(success=False, error="QiWe caption exceeds limit", retryable=False,
+                                  raw_response={"location": location_result.raw_response,
+                                                "text": {"outcome": "not_submitted"}})
             text_result = await self._post_qiwe_body(text_body)
             return SendResult(
                 success=text_result.success,
