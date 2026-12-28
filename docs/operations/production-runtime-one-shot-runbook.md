@@ -157,10 +157,12 @@ The script validates the current release SHA and the fixed persistent env file, 
 when the exact `=1` line already exists, fails closed on duplicate or wrong values, and
 emits only sanitized runtime one-shot evidence. After it applies, restart
 `qintopia-message-sidecar.service` (or wait for the next release restart) so the sidecar
-re-reads the env. Verify on the next daily/morning brief that the caption text arrives
-before the image; if the intro-text send fails, the sidecar fails closed and skips the
-image (`intro_text_send_failed`), so confirm QiWe `sendHyperText` works in production
-first.
+re-reads the env. Verify receipt order on the next approved daily or morning brief. A
+confirmed QiWe text receipt means platform acceptance only. The worker skips the image
+for both `intro_text_not_submitted` and `intro_text_send_unknown`. Inspect the attempt,
+intro marker and callback evidence before any further action. Do not replay the callback
+or send again to check an uncertain result. Older releases report the combined failure
+as `intro_text_send_failed`.
 
 ### Xiaoman Daily Case Report Target-Group-ID Repair
 

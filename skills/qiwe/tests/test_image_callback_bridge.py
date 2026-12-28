@@ -77,6 +77,16 @@ def callback_report(**overrides):
 
 
 class QiWeImageCallbackBridgeTests(unittest.TestCase):
+    def test_stopped_intro_requires_bound_artifact_and_matching_execution(self):
+        for action, execution in (("intro_text_send_unknown", None), ("intro_text_not_submitted", False)):
+            report = callback_report(success=False, action_status=action, external_send_executed=execution)
+            image_callback_bridge._validate_report(report)
+            for fields in ({"success": True}, {"external_send_executed": True},
+                           {"external_send_executed": False if execution is None else None},
+                           {"work_item_id": None}, {"artifact_content_hash": None}):
+                with self.assertRaises(ValueError):
+                    image_callback_bridge._validate_report({**report, **fields})
+
     def make_processor(
         self,
         directory: Path,

@@ -87,6 +87,8 @@ ACTION_BOUNDARIES = {
     "image_send_completed": (True, True, True),
     "image_send_not_sent": (False, False, True),
     "image_send_ambiguous": (False, None, True),
+    "intro_text_send_unknown": (False, None, True),
+    "intro_text_not_submitted": (False, False, True),
     "callback_duplicate_sending": (True, None, False),
     "callback_duplicate_sent": (True, None, False),
     "callback_duplicate_failed": (True, None, False),
@@ -111,7 +113,9 @@ REPORT_KEYS = {
     "guardrails",
 }
 OPTIONAL_REPORT_KEYS = {"artifact_content_hash"}
-CONTENT_BOUND_ACTIONS = {"send_request_rejected", "image_send_completed"}
+CONTENT_BOUND_ACTIONS = {
+    "send_request_rejected", "image_send_completed", "intro_text_send_unknown", "intro_text_not_submitted",
+}
 
 
 @dataclass(frozen=True)

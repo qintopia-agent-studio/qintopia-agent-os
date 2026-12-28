@@ -105,7 +105,7 @@ class TextDeliveryContractTests(unittest.TestCase):
                 (200, [], raw.replace(b'"code":0', b'"code":1,"code":0'), False),
                 (200, [], raw + b" " * 65536, False),
             ):
-                response = MagicMock(status=status)
+                response = MagicMock(status=status, content_length=None)
                 response.headers.getall.return_value = encoding
                 response.content.iter_chunked.return_value.__aiter__.return_value = [payload[:7], payload[7:]]
                 with self.subTest(group=group, status=status, encoding=encoding), \
@@ -1283,6 +1283,70 @@ class QiWeParserTests(unittest.TestCase):
             self.assertFalse(partial.retryable)
             self.assertEqual(partial.raw_response, {"location": {"code": 0}, "text": {"outcome": "unknown"}})
             self.assertEqual(submit.await_count, 2)
+
+    def test_location_caption_limit_is_checked_after_lookup_and_before_each_part(self):
+        async def exercise():
+            adapter = QiWeAdapter(type("Config", (), {"extra": {}})())
+            adapter.qiwe.send_enabled, adapter.qiwe.token = True, "simulated"
+            card = {"title": "位置", "latitude": 30, "longitude": 105}
+            ready, resume = asyncio.Event(), asyncio.Event()
+
+            async def lookup(*args, **kwargs):
+                ready.set()
+                await resume.wait()
+                return SendResult(success=True)
+
+            adapter.qiwe.max_reply_chars = 20
+            text = "字" * 20
+            with patch.object(adapter, "_post_qiwe_body") as submit, \
+                 patch.object(adapter, "_ensure_direct_recipient_sendable", side_effect=lookup):
+                submit.return_value = SendResult(success=True, raw_response={"code": 0})
+                pending = asyncio.create_task(adapter._send_location_bundle("42", text, card, is_group=False))
+                await asyncio.wait_for(ready.wait(), 2)
+                submit.assert_not_called()
+                adapter.qiwe.max_reply_chars = 19
+                resume.set()
+                blocked = await asyncio.wait_for(pending, 2)
+                self.assertEqual(blocked.error, "QiWe caption exceeds limit")
+                self.assertEqual(blocked.raw_response, {"outcome": "not_submitted"})
+                self.assertFalse(blocked.retryable)
+                adapter.qiwe.max_reply_chars = 20
+                over = await adapter._send_location_bundle("42", text + "字", card)
+                self.assertEqual(over.raw_response, {"outcome": "not_submitted"})
+                submit.assert_not_called()
+                fallback = await adapter._send_location_bundle("42", "短", {"address": "长" * 40})
+                self.assertTrue(fallback.success)
+                submit.assert_awaited_once()
+                plain = submit.await_args.args[0]
+                self.assertEqual(plain["method"], "/msg/sendHyperText")
+                self.assertTrue(plain["params"]["content"][0]["text"].endswith("...(truncated)"))
+                for group in (True, False):
+                    submit.reset_mock()
+                    submit.side_effect = [SendResult(success=True, raw_response={"code": 0}),
+                                          SendResult(success=True, raw_response={"code": 0, "data": {"isSendSuccess": 1}})]
+                    ok = await adapter._send_location_bundle("42", text, card, is_group=group)
+                    self.assertTrue(ok.success)
+                    first, second = submit.await_args_list
+                    self.assertEqual(first.args[0]["method"], "/msg/sendLocation")
+                    content = second.args[0]["params"]["content"]
+                    self.assertEqual(content, [{"subtype": 0, "text": text}] if group else text)
+
+                for field, value in (("max_reply_chars", 19), ("guid", "other")):
+                    async def submit_card(body):
+                        setattr(adapter.qiwe, field, value)
+                        return SendResult(success=True, raw_response={"code": 0})
+
+                    adapter.qiwe.guid, adapter.qiwe.max_reply_chars = "g", 20
+                    submit.reset_mock()
+                    submit.side_effect = submit_card
+                    partial = await adapter._send_location_bundle("42", text, card)
+                    self.assertFalse(partial.success)
+                    self.assertFalse(partial.retryable)
+                    self.assertEqual(partial.raw_response, {"location": {"code": 0}, "text": {"outcome": "not_submitted"}})
+                    submit.assert_awaited_once()
+                    self.assertEqual(submit.await_args.args[0]["method"], "/msg/sendLocation")
+
+        asyncio.run(exercise())
 
     def test_group_location_fallback_strips_duplicate_sender_display_name(self) -> None:
         class RecordingAdapter(QiWeAdapter):
@@ -3741,6 +3805,33 @@ class QiWeParserTests(unittest.TestCase):
         self.assertIs(missing_purpose["success"], False)
         self.assertEqual(missing_purpose["error"], "purpose is required")
 
+    def test_human_handoff_only_confirms_consistent_receipt_once(self):
+        settings = {"QIWE_GUID": "g", "QIWE_SEND_ENABLED": "true", "QIWE_HUMAN_HANDOFF_ENABLED": "true",
+                    "QIWE_HUMAN_HANDOFF_GROUPS_JSON": json.dumps({"42": {"user_id": "88"}}),
+                    "QIWE_SPACE_TURN_POLICY_ENFORCEMENT_ENABLED": "0"}
+        args = {"message": "请协助确认", "purpose": "authoritative_source_required", "chat_id": "42"}
+        with patch.dict(os.environ, settings), patch.object(adapter_module, "AIOHTTP_AVAILABLE", True), \
+             patch.dict(_HUMAN_HANDOFF_TOOL_SEEN, {}, clear=True), \
+             patch.object(QiWeAdapter, "_post_qiwe_body") as post:
+            def invoke(**changes):
+                return json.loads(asyncio.run(_handle_qiwe_handoff_to_human({**args, **changes})))
+
+            self.assertEqual(invoke(guid="other")["outcome"], "not_submitted")
+            self.assertEqual(invoke(message=" 请协助确认")["outcome"], "not_submitted")
+            post.assert_not_called()
+            for target, expected in (("42", "accepted"), ("43", "unknown")):
+                post.return_value = SendResult(success=True, raw_response={"code": 0, "data": {
+                    "isSendSuccess": 1, "toId": target, "msgServerId": "731"}})
+                result = invoke(idempotency_key=target)
+                self.assertEqual(result["outcome"], expected)
+                self.assertEqual(result["success"], expected == "accepted")
+                self.assertFalse(result["retryable"])
+                self.assertNotIn("731", str(result))
+                duplicate = invoke(idempotency_key=target)
+                self.assertTrue(duplicate["duplicate"])
+                self.assertFalse(duplicate["success"])
+            self.assertEqual(post.await_count, 2)
+
     def test_human_handoff_tool_quotes_question_and_mentions_support(self) -> None:
         calls = []
 
@@ -3784,11 +3875,11 @@ class QiWeParserTests(unittest.TestCase):
             os.environ.update(old_env)
             _HUMAN_HANDOFF_TOOL_SEEN.clear()
 
-        self.assertIs(payload["success"], True)
-        self.assertEqual(payload["support_user_id"], "1688854741472532")
-        self.assertEqual(payload["support_display_name"], "秦托邦小客服")
-        self.assertEqual(payload["target_source"], "group_map")
-        self.assertEqual(payload["purpose"], "authoritative_source_required")
+        self.assertFalse(payload["success"])
+        self.assertEqual(payload["execution"], "simulated")
+        self.assertEqual(payload["outcome"], "not_submitted")
+        self.assertNotIn("support_user_id", payload)
+        self.assertNotIn("raw_response", payload)
         self.assertEqual(len(calls), 1)
         body = calls[0]
         self.assertEqual(body["method"], "/msg/sendHyperText")
@@ -3859,7 +3950,8 @@ class QiWeParserTests(unittest.TestCase):
             _HUMAN_HANDOFF_TOOL_SEEN.clear()
             _RECENT_QIWE_MESSAGE_REFS.clear()
 
-        self.assertIs(payload["success"], True)
+        self.assertFalse(payload["success"])
+        self.assertEqual(payload["execution"], "simulated")
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["params"]["reply"]["userId"], parsed.sender_id)
         self.assertEqual(calls[0]["params"]["reply"]["msgUniqueIdentifier"], parsed.message_id)
@@ -3895,35 +3987,33 @@ class QiWeParserTests(unittest.TestCase):
 
         self.assertIs(payload["success"], False)
         self.assertEqual(payload["error"], "no human handoff target configured for this group")
-        self.assertEqual(payload["chat_id"], "10733506388826175")
+        self.assertNotIn("chat_id", payload)
+        self.assertEqual(payload["outcome"], "not_submitted")
 
     def test_human_handoff_tool_requires_enabled_config(self) -> None:
-        old_env = dict(os.environ)
-        try:
-            os.environ["QIWE_TOKEN"] = "test-token"
-            os.environ["QIWE_SEND_ENABLED"] = "false"
-            os.environ.pop("QIWE_HUMAN_HANDOFF_ENABLED", None)
-            os.environ["QIWE_HUMAN_HANDOFF_USER_ID"] = "1688854741472532"
-            _HUMAN_HANDOFF_TOOL_SEEN.clear()
-
-            payload = json.loads(
-                asyncio.run(
-                    _handle_qiwe_handoff_to_human(
-                        {
-                            "chat_id": "10859791146538059",
-                            "message": "这个我现在不能确认具体情况哦，麻烦帮忙看下这个问题～",
-                            "purpose": "authoritative_source_required",
-                        }
-                    )
-                )
-            )
-        finally:
-            os.environ.clear()
-            os.environ.update(old_env)
-            _HUMAN_HANDOFF_TOOL_SEEN.clear()
-
-        self.assertIs(payload["success"], False)
-        self.assertEqual(payload["error"], "QiWe human handoff is disabled")
+        handoff = {"chat_id": "42", "message": "请帮忙核对", "purpose": "authoritative_source_required"}
+        direct = {"recipient_user_id": "73", "message": "通知", "purpose": "notice",
+                  "idempotency_key": "simulated-key"}
+        cases = (
+            (_handle_qiwe_handoff_to_human, handoff, "false", "disabled", "QiWe human handoff is disabled"),
+            (_handle_qiwe_handoff_to_human, handoff, "true", "transport_unavailable", "aiohttp is not installed"),
+            (_handle_qiwe_send_direct_message, direct, "true", "transport_unavailable", "aiohttp is not installed"),
+        )
+        for handler, args, enabled, reason, error in cases:
+            env = {"QIWE_SEND_ENABLED": enabled, "QIWE_HUMAN_HANDOFF_ENABLED": enabled,
+                   "QIWE_TOKEN": "simulated", "QIWE_HUMAN_HANDOFF_USER_ID": "88",
+                   "QIWE_SPACE_TURN_POLICY_ENFORCEMENT_ENABLED": "0"}
+            with self.subTest(handler=handler.__name__, reason=reason), patch.dict(os.environ, env, clear=True), \
+                 patch.object(adapter_module, "AIOHTTP_AVAILABLE", False), \
+                 patch.dict(_DIRECT_TOOL_SEEN, {}, clear=True), patch.dict(_HUMAN_HANDOFF_TOOL_SEEN, {}, clear=True), \
+                 patch.object(QiWeAdapter, "_post_qiwe_body") as post:
+                payload = json.loads(asyncio.run(handler(args)))
+                self.assertIs(payload["success"], False)
+                self.assertFalse(payload["retryable"])
+                self.assertEqual((payload["execution"], payload["outcome"]), ("blocked", "not_submitted"))
+                self.assertEqual((payload["reason"], payload["error"]), (reason, error))
+                post.assert_not_called()
+                self.assertFalse(_HUMAN_HANDOFF_TOOL_SEEN or _DIRECT_TOOL_SEEN)
 
     def test_direct_message_guard_suggests_contact_request_in_group_context(self) -> None:
         class GuardedAdapter(QiWeAdapter):
@@ -4126,6 +4216,51 @@ class QiWeParserTests(unittest.TestCase):
             self.assertNotIn("attempt-42", str(result))
             self.assertNotIn("target", str(result))
 
+    def test_direct_tool_rechecks_account_and_limit_after_contact_lookup(self):
+        args = {"recipient_user_id": "73", "message": "字" * 20, "purpose": "notice", "idempotency_key": "one"}
+        settings = {"QIWE_GUID": "g", "QIWE_SEND_ENABLED": "true", "QIWE_MAX_REPLY_CHARS": "20",
+                    "QIWE_SPACE_TURN_POLICY_ENFORCEMENT_ENABLED": "0"}
+        for field, value, reason in (("guid", "changed", "account_mismatch"),
+                                     ("max_reply_chars", 19, "content_changed"), ("guid", "g", "provider_confirmed")):
+            async def lookup(adapter, user_id, *, guid):
+                self.assertEqual((user_id, guid), ("73", "g"))
+                setattr(adapter.qiwe, field, value)
+                return SendResult(success=True)
+
+            with self.subTest(reason=reason), patch.dict(os.environ, settings, clear=True), \
+                 patch.object(adapter_module, "AIOHTTP_AVAILABLE", True), patch.dict(_DIRECT_TOOL_SEEN, {}, clear=True), \
+                 patch.object(QiWeAdapter, "_ensure_direct_recipient_sendable", lookup), \
+                 patch.object(QiWeAdapter, "_post_qiwe_body", return_value=SendResult(
+                     success=True, raw_response={"code": 0, "data": {"isSendSuccess": 1}})) as submit:
+                result = json.loads(asyncio.run(_handle_qiwe_send_direct_message(args)))
+                self.assertEqual(result["reason"], reason)
+                if reason == "provider_confirmed":
+                    self.assertEqual(result["outcome"], "accepted")
+                    submit.assert_awaited_once()
+                    params = submit.await_args.args[0]["params"]
+                    self.assertEqual((params["guid"], params["content"]), ("g", args["message"]))
+                else:
+                    self.assertEqual(result["outcome"], "not_submitted")
+                    submit.assert_not_called()
+                    self.assertFalse(_DIRECT_TOOL_SEEN)
+
+    def test_text_tool_reports_initial_denial_before_lookup_or_submission(self):
+        denied = {"error": "policy denied", "success": False, "authorized": False, "rule": "scope"}
+        for tool, target in (
+            (_handle_qiwe_send_direct_message, {"recipient_user_id": "73"}),
+            (_handle_qiwe_handoff_to_human, {"chat_id": "42"}),
+        ):
+            args = {**target, "message": "模拟通知", "purpose": "notice", "idempotency_key": "refused"}
+            with self.subTest(tool=tool.__name__), \
+                 patch.object(adapter_module, "_space_turn_authorization_error", return_value=json.dumps(denied)), \
+                 patch.object(QiWeAdapter, "_ensure_direct_recipient_sendable") as guard, \
+                 patch.object(QiWeAdapter, "_post_qiwe_body") as post:
+                result = json.loads(asyncio.run(tool(args)))
+                self.assertEqual(result, {**denied, "execution": "blocked", "outcome": "not_submitted",
+                                          "retryable": False})
+                guard.assert_not_called()
+                post.assert_not_called()
+
     def test_direct_tool_rechecks_policy_after_contact_lookup(self):
         args = {"recipient_user_id": "target", "message": "测试", "purpose": "notice",
                 "idempotency_key": "one-attempt"}
@@ -4150,7 +4285,8 @@ class QiWeParserTests(unittest.TestCase):
                  patch.object(QiWeAdapter, "_post_qiwe_body") as post:
                 result = json.loads(asyncio.run(_handle_qiwe_send_direct_message(args)))
                 guard.assert_awaited_once()
-                self.assertEqual(result, json.loads(denied))
+                self.assertEqual(result, {**json.loads(denied), "execution": "blocked", "outcome": "not_submitted",
+                                          "retryable": False})
                 self.assertFalse(_DIRECT_TOOL_SEEN)
                 post.assert_not_called()
 

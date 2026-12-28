@@ -112,6 +112,8 @@ pub enum CallbackClaimOutcome {
 pub enum SendFailureDisposition {
     Rejected,
     Ambiguous,
+    IntroNotSubmitted,
+    IntroUnknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1055,6 +1057,19 @@ pub async fn record_send_failure(
 ) -> Result<()> {
     let (status, failure_code, event_type, external_send_executed, external_send_outcome) =
         send_failure_state(disposition);
+    let mut audit = json!({
+        "callback_credentials_persisted": false,
+        "external_send_executed": external_send_executed,
+        "external_send_outcome": external_send_outcome,
+        "automatic_retry_allowed": false
+    });
+    if matches!(
+        disposition,
+        SendFailureDisposition::IntroNotSubmitted | SendFailureDisposition::IntroUnknown
+    ) {
+        audit["intro_text_outcome"] = json!(external_send_outcome);
+        audit["image_outcome"] = json!("not_submitted");
+    }
     let mut tx = pool
         .begin()
         .await
@@ -1077,12 +1092,7 @@ pub async fn record_send_failure(
     .bind(claim.attempt_id)
     .bind(status)
     .bind(failure_code)
-    .bind(json!({
-        "callback_credentials_persisted": false,
-        "external_send_executed": external_send_executed,
-        "external_send_outcome": external_send_outcome,
-        "automatic_retry_allowed": false
-    }))
+    .bind(&audit)
     .bind(&claim.claim_token)
     .execute(&mut *tx)
     .await
@@ -1114,20 +1124,15 @@ pub async fn record_send_failure(
     if work_item_updated.rows_affected() != 1 {
         bail!("QiWe work-item claim changed before send failure was recorded");
     }
+    audit["attempt_id"] = json!(claim.attempt_id);
+    audit["failure_code"] = json!(failure_code);
+    audit["send_executed"] = json!(external_send_executed);
     append_event(
         &mut tx,
         claim.work_item_id,
         Some(claim.generated_image_artifact_id),
         event_type,
-        json!({
-            "attempt_id": claim.attempt_id,
-            "failure_code": failure_code,
-            "callback_credentials_persisted": false,
-            "external_send_executed": external_send_executed,
-            "external_send_outcome": external_send_outcome,
-            "automatic_retry_allowed": false,
-            "send_executed": external_send_executed
-        }),
+        audit,
     )
     .await?;
     tx.commit().await.context("commit QiWe send failure")?;
@@ -1160,6 +1165,22 @@ fn send_failure_state(
     &'static str,
 ) {
     match disposition {
+        // Use the existing database failure-code vocabulary. The event and audit
+        // distinguish the stopped intro from an attempted image.
+        SendFailureDisposition::IntroUnknown => (
+            "ambiguous",
+            "send_outcome_ambiguous",
+            "qiwe_image_intro_text_unknown",
+            None,
+            "unknown",
+        ),
+        SendFailureDisposition::IntroNotSubmitted => (
+            "failed",
+            "send_rejected",
+            "qiwe_image_intro_text_not_submitted",
+            Some(false),
+            "not_submitted",
+        ),
         SendFailureDisposition::Rejected => (
             "failed",
             "send_rejected",
@@ -2078,13 +2099,13 @@ fn validate_jpeg_filename(filename: &str) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[cfg(feature = "postgres-integration-tests")]
     use crate::db;
 
     #[cfg(feature = "postgres-integration-tests")]
-    fn postgres_integration_database_url() -> String {
+    pub(crate) fn postgres_integration_database_url() -> String {
         assert_eq!(
             std::env::var("QINTOPIA_OPERATIONS_APPLY_SMOKE_ENABLE").as_deref(),
             Ok("1"),
@@ -2111,7 +2132,7 @@ mod tests {
     }
 
     #[cfg(feature = "postgres-integration-tests")]
-    async fn insert_send_ready_fixture(pool: &PgPool) -> (Uuid, Uuid, Uuid) {
+    pub(crate) async fn insert_send_ready_fixture(pool: &PgPool) -> (Uuid, Uuid, Uuid) {
         let image_work_item_id = Uuid::new_v4();
         let artifact_id = Uuid::new_v4();
         let group_work_item_id = Uuid::new_v4();
@@ -2479,7 +2500,7 @@ mod tests {
     }
 
     #[cfg(feature = "postgres-integration-tests")]
-    async fn delete_fixture(pool: &PgPool, image_id: Uuid, group_id: Uuid) {
+    pub(crate) async fn delete_fixture(pool: &PgPool, image_id: Uuid, group_id: Uuid) {
         sqlx::query(
             "DELETE FROM qintopia_agent_os.qiwe_image_send_attempts WHERE work_item_id = $1",
         )
@@ -3104,6 +3125,20 @@ mod tests {
 
     #[test]
     fn ambiguous_failure_audit_preserves_unknown_outcome() {
+        assert_eq!(
+            send_failure_state(SendFailureDisposition::IntroUnknown),
+            (
+                "ambiguous",
+                "send_outcome_ambiguous",
+                "qiwe_image_intro_text_unknown",
+                None,
+                "unknown"
+            )
+        );
+        assert_eq!(
+            send_failure_state(SendFailureDisposition::IntroNotSubmitted).4,
+            "not_submitted"
+        );
         let (status, code, event, executed, outcome) =
             send_failure_state(SendFailureDisposition::Ambiguous);
 
@@ -3263,6 +3298,62 @@ mod tests {
         assert!(invalid_identifier
             .to_string()
             .contains("QiWe provider message identifier"));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres-integration-tests")]
+    #[ignore = "requires guarded disposable qintopia_test PostgreSQL"]
+    async fn postgres_intro_failure_preserves_parts_and_fences_duplicate_callback() -> Result<()> {
+        let pool = db::connect(&postgres_integration_database_url(), 2).await?;
+        db::run_migrations(&pool).await?;
+        let groups = BTreeSet::from(["integration-group-id".to_string()]);
+        let hosts = BTreeSet::from(["media.example.test".to_string()]);
+        for (disposition, expected_status, intro, executed) in [
+            (
+                SendFailureDisposition::IntroUnknown,
+                "ambiguous",
+                "unknown",
+                None,
+            ),
+            (
+                SendFailureDisposition::IntroNotSubmitted,
+                "failed",
+                "not_submitted",
+                Some(false),
+            ),
+        ] {
+            let (image, _, work) = insert_send_ready_fixture(&pool).await;
+            let upload = claim_ready_work_item(&pool, Some(work), &groups, &hosts)
+                .await?
+                .expect("ready");
+            let request = Uuid::new_v4().to_string();
+            record_upload_acceptance(&pool, &upload, &request).await?;
+            let identity = integration_callback_file_identity();
+            let claim =
+                || claim_callback_for_send(&pool, &request, b"simulated callback", &identity);
+            let CallbackClaimOutcome::Ready(send) = claim().await? else {
+                panic!("fresh callback")
+            };
+            record_send_failure(&pool, &send, disposition).await?;
+            assert_eq!(
+                claim().await?,
+                CallbackClaimOutcome::Duplicate {
+                    status: expected_status.into()
+                }
+            );
+            let audit: serde_json::Value = sqlx::query_scalar("SELECT audit_metadata FROM qintopia_agent_os.qiwe_image_send_attempts WHERE id = $1")
+                .bind(send.attempt_id).fetch_one(&pool).await?;
+            assert_eq!(audit["intro_text_outcome"], intro);
+            assert_eq!(audit["image_outcome"], "not_submitted");
+            assert_eq!(audit["external_send_executed"], json!(executed));
+            assert_eq!(audit["automatic_retry_allowed"], false);
+            assert!(!intro_already_sent(&pool, work).await?);
+            assert!(claim_ready_work_item(&pool, Some(work), &groups, &hosts)
+                .await?
+                .is_none());
+            delete_fixture(&pool, image, work).await;
+        }
+        Ok(())
     }
 
     #[tokio::test]

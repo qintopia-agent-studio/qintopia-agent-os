@@ -468,6 +468,10 @@ class ResidentDeliveryTests(unittest.TestCase):
         }
         for body, receipt in (
             (ok, "71001"),
+            ({**ok, "chat_id": "other"}, None),
+            ({**ok, "raw_response": {"code": 0, "data": [{"isSendSuccess": 1, "msgServerId": 123}]}}, "123"),
+            ({**ok, "raw_response": {"code": 0, "data": {"isSendSuccess": 0, "msgServerId": 123}}}, None),
+            ({**ok, "raw_response": {"code": 0, "data": {"isSendSuccess": 1, "msgServerId": 123, "toId": "elsewhere"}}}, None),
             ({"success": True}, None),
             ({"success": True, "raw_response": {"dryRun": True}}, None),
         ):

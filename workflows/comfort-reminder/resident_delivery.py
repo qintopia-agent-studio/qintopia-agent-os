@@ -18,6 +18,9 @@ import ledger
 import rules
 import source
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "skills/qiwe"))
+from text_delivery import confirmed_cli_server_id
+
 PROFILE = Path.home() / ".hermes/profiles/erhua/.env"
 STATE = Path.home() / ".local/state/qintopia-agentos/erhua-comfort/ledger.sqlite3"
 ROOM_NAME = "秦托邦的小伙伴（新）"
@@ -110,24 +113,9 @@ def send(room, draft):
         timeout=25,
         check=False,
     )
-    reply = json.loads(result.stdout)
-    if not isinstance(reply, dict):
+    if result.returncode:
         return None
-    raw = reply.get("raw_response")
-    if not isinstance(raw, dict):
-        return None
-    data = raw.get("data")
-    if isinstance(data, dict) and data.get("isSendSuccess") == 0:
-        raise DeliveryRejected()
-    if result.returncode or reply.get("success") is not True or raw.get("code") != 0:
-        return None
-    if isinstance(data, dict) and data.get("isSendSuccess") == 1:
-        message_id = data.get("msgServerId")
-        if type(message_id) in (int, str) and re.fullmatch(
-            r"[1-9][0-9]*", str(message_id)
-        ):
-            return str(message_id)
-    return None
+    return confirmed_cli_server_id(result.stdout, room, "erhua")
 
 
 def reserve(db, tick, now, kinds):
