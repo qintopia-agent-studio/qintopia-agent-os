@@ -91,6 +91,7 @@ try:
     )
     from .sensor_history_reply import REPLY_TOOL, ChartReplies, PrivateChartTool, chart_digest, private_origin, reply_event
     from .passive_pipeline import PassiveEventPipeline, PassivePipelineConfig
+    from . import text_delivery as text_wire
     from .nats_capture import (
         QiWeNatsCaptureConfig,
         QiWeNatsPublisher,
@@ -125,6 +126,7 @@ except ImportError:  # pragma: no cover - local tests import adapter.py directly
         classify_async_image_callback,
     )
     from sensor_history_reply import REPLY_TOOL, ChartReplies, PrivateChartTool, chart_digest, private_origin, reply_event
+    import text_delivery as text_wire
     from nats_capture import (
         QiWeNatsCaptureConfig,
         QiWeNatsPublisher,
@@ -185,6 +187,7 @@ MENTION_BOUNDARY_PUNCT = ":：,，、。.!！?？~～…"
 INTERNAL_PROCESS_SKIP_REASON = "internal_process_message"
 _LOCATION_TOOL_SEEN: Dict[str, float] = {}
 _DIRECT_TOOL_SEEN: Dict[str, float] = {}
+_TEXT_TOOL_LOCK = threading.Lock()
 _RICH_MESSAGE_TOOL_SEEN: Dict[str, float] = {}
 _REVOKE_MESSAGE_TOOL_SEEN: Dict[str, float] = {}
 _VOICE_TO_TEXT_TOOL_SEEN: Dict[str, float] = {}
@@ -2128,7 +2131,7 @@ class QiWeAdapter(BasePlatformAdapter):
         self._runner = None
         self._seen_messages: Dict[str, float] = {}
         self._dispatch_tasks: set[asyncio.Task] = set()
-        self._contact_guard_cache: Dict[str, Tuple[float, QiWeContactGuardDecision]] = {}
+        self._contact_guard_cache: Dict[Tuple[str, str], Tuple[float, QiWeContactGuardDecision]] = {}
         self._room_guard_cache: Dict[Tuple[str, str], Tuple[float, bool]] = {}
         self._room_display_name_cache: Dict[Tuple[str, str], Tuple[float, str]] = {}
         self._sender_display_names: Dict[Tuple[str, str], str] = {}
@@ -2496,6 +2499,15 @@ class QiWeAdapter(BasePlatformAdapter):
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
         metadata = metadata or {}
+        try:
+            return await self._send_conversation_message(chat_id, content, metadata)
+        except text_wire.InvalidTextRequest:
+            # A location card may already have been submitted before the companion text.
+            bundled = isinstance(metadata.get("location_card") or metadata.get("qiwe_location_card"), dict)
+            return SendResult(success=False, error="invalid QiWe text request", retryable=False,
+                              raw_response={"outcome": "unknown" if bundled else "not_submitted"})
+
+    async def _send_conversation_message(self, chat_id: str, content: str, metadata: Dict[str, Any]) -> SendResult:
         if _is_no_reply_sentinel(content):
             logger.info("[qiwe] NO_REPLY sentinel skipped chat_id=%s", chat_id)
             return SendResult(success=True, raw_response={"skipped": "NO_REPLY"})
@@ -3434,45 +3446,21 @@ class QiWeAdapter(BasePlatformAdapter):
         reply_ref: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         reply = self._clamp_reply(content)
-        if not is_group:
-            body: Dict[str, Any] = {
-                "method": "/msg/sendText",
-                "params": {
-                    "guid": guid,
-                    "toId": str(chat_id),
-                    "content": reply,
-                    "isNoNeedRead": self.qiwe.is_no_need_read,
-                },
-            }
-            if not guid:
-                body["params"].pop("guid", None)
-            return body
-        body: Dict[str, Any] = {
-            "method": "/msg/sendHyperText",
-            "params": {
-                "guid": guid,
-                "toId": str(chat_id),
-                "isNoNeedRead": self.qiwe.is_no_need_read,
-                "content": [],
-            },
-        }
-        segments = body["params"]["content"]
-        if self.qiwe.mention_sender and sender_id:
-            segments.append({"subtype": 1, "text": str(sender_id)})
+        mentions = []
+        if is_group and self.qiwe.mention_sender and sender_id:
+            mentions.append(str(sender_id))
             reply = _strip_redundant_sender_prefix(reply, sender_id=sender_id, sender_display_names=sender_display_names)
             reply = f" {reply}"
-        for user_id in _dedupe_texts(mention_user_ids or []):
-            if user_id and user_id != sender_id:
-                segments.append({"subtype": 1, "text": str(user_id)})
-                if not reply.startswith((" ", "\n")):
-                    reply = f" {reply}"
-        segments.append({"subtype": 0, "text": reply})
-        reply_payload = _build_qiwe_reply_payload(reply_ref)
-        if reply_payload:
-            body["params"]["reply"] = reply_payload
-        if not guid:
-            body["params"].pop("guid", None)
-        return body
+        if is_group:
+            for user_id in _dedupe_texts(mention_user_ids or []):
+                if user_id and user_id != sender_id:
+                    mentions.append(str(user_id))
+                    if not reply.startswith((" ", "\n")):
+                        reply = f" {reply}"
+        return text_wire.build_text_request(
+            guid, str(chat_id), reply, group=is_group, no_need_read=self.qiwe.is_no_need_read,
+            mentions=tuple(mentions), reply=(_build_qiwe_reply_payload(reply_ref) or None) if is_group else None,
+        )
 
     def _build_location_body(self, chat_id: str, location_card: Dict[str, Any], *, guid: str = "") -> Dict[str, Any]:
         title = _text(location_card.get("title") or location_card.get("name"))
@@ -3654,12 +3642,47 @@ class QiWeAdapter(BasePlatformAdapter):
             return SendResult(success=True, raw_response={"dryRun": True})
         return await self._call_qiwe_api(str(body.get("method") or ""), body.get("params") if isinstance(body.get("params"), dict) else {})
 
+    async def _submit_text(self, body: Dict[str, Any]) -> SendResult:
+        params = body["params"]
+        try:
+            payload = json.dumps(body, ensure_ascii=False, allow_nan=False).encode()
+            timeout = ClientTimeout(total=15)
+        except (TypeError, ValueError):
+            return SendResult(success=False, error="QiWe text request unavailable", retryable=False,
+                              raw_response={"outcome": "not_submitted"})
+
+        # A lost acknowledgement is never a reason to repeat a POST.
+        unknown = SendResult(success=False, error="QiWe text acceptance unknown", retryable=False,
+                             raw_response={"outcome": "unknown"})
+        try:
+            async with ClientSession(timeout=timeout) as session:
+                async with session.post(
+                    self.qiwe.api_url,
+                    headers={"content-type": "application/json", "x-qiwei-token": self.qiwe.token},
+                    data=payload,
+                    allow_redirects=False,
+                ) as response:
+                    raw = bytearray()
+                    async for chunk in response.content.iter_chunked(8192):
+                        if len(raw) + len(chunk) > text_wire.MAX_RESPONSE_BYTES:
+                            return unknown
+                        raw.extend(chunk)
+                    data = text_wire.parse_text_response(
+                        response.status, bytes(raw), params.get("guid", ""), params["toId"],
+                    )
+        except Exception:
+            return unknown
+        if data is None:
+            return unknown
+        return SendResult(success=True, retryable=False, raw_response={"code": 0, "data": data})
+
     async def _call_qiwe_api(self, method: str, params: Dict[str, Any], *, require_send_enabled: bool = True) -> SendResult:
         if require_send_enabled and not self.qiwe.send_enabled:
             logger.info("[qiwe] send disabled method=%s toId=%s", method, params.get("toId"))
             return SendResult(success=True, raw_response={"dryRun": True})
         if not self.qiwe.token:
-            return SendResult(success=False, error="QIWE_TOKEN is not configured")
+            return SendResult(success=False, error="QIWE_TOKEN is not configured",
+                              raw_response={"outcome": "not_submitted"} if method in text_wire.TEXT_METHODS else None)
 
         body: Dict[str, Any] = {"method": method, "params": dict(params)}
         if self.qiwe.guid and not body["params"].get("guid"):
@@ -3667,6 +3690,8 @@ class QiWeAdapter(BasePlatformAdapter):
         if not body["params"].get("guid"):
             body["params"].pop("guid", None)
 
+        if method in text_wire.TEXT_METHODS:
+            return await self._submit_text(body)
         timeout = ClientTimeout(total=15)
         try:
             async with ClientSession(timeout=timeout) as session:
@@ -3702,13 +3727,13 @@ class QiWeAdapter(BasePlatformAdapter):
 
         now = time.time()
         ttl = max(1, self.qiwe.contact_guard_cache_ttl_seconds)
-        cached = self._contact_guard_cache.get(recipient)
+        cached = self._contact_guard_cache.get((guid or self.qiwe.guid, recipient))
         if cached and now - cached[0] <= ttl:
             return self._contact_guard_decision_to_send_result(cached[1], cached=True)
 
         decision = await self._lookup_direct_recipient_contact_status(recipient, guid=guid)
         if not decision.retryable:
-            self._contact_guard_cache[recipient] = (now, decision)
+            self._contact_guard_cache[(guid or self.qiwe.guid, recipient)] = (now, decision)
         return self._contact_guard_decision_to_send_result(decision, cached=False)
 
     def _contact_guard_decision_to_send_result(self, decision: QiWeContactGuardDecision, *, cached: bool) -> SendResult:
@@ -4032,8 +4057,9 @@ QIWE_SEND_DIRECT_MESSAGE_SCHEMA = {
         "Send an approved private QiWe text message to one user. This is a "
         "controlled direct-message tool for workflows such as complaint intake "
         "detail collection and approved follow-up; it is not a group send API. "
-        "If this returns a contactGuard failure for a group complaint follow-up, "
-        "the approved next channel action is qiwe_request_direct_contact."
+        "If the contact check suggests qiwe_request_direct_contact for the current group speaker, "
+        "only request contact with separate approval. Only outcome=accepted proves channel acceptance. "
+        "Never resend an unknown or duplicate result or claim visibility."
     ),
     "parameters": {
         "type": "object",
@@ -4046,7 +4072,6 @@ QIWE_SEND_DIRECT_MESSAGE_SCHEMA = {
                 "type": "string",
                 "description": "Approved private message body.",
             },
-            "guid": {"type": "string", "description": "Optional QiWe device guid override."},
             "idempotency_key": {
                 "type": "string",
                 "description": "Required stable key from the approved workflow for caller-side audit/dedupe.",
@@ -4678,20 +4703,6 @@ def _is_location_tool_duplicate(key: str, ttl_seconds: int) -> bool:
     return False
 
 
-def _is_direct_tool_duplicate(key: str, ttl_seconds: int) -> bool:
-    if not key:
-        return False
-    now = time.time()
-    ttl = max(1, ttl_seconds)
-    expired = [item for item, seen_at in _DIRECT_TOOL_SEEN.items() if now - seen_at > ttl]
-    for item in expired:
-        _DIRECT_TOOL_SEEN.pop(item, None)
-    if key in _DIRECT_TOOL_SEEN:
-        return True
-    _DIRECT_TOOL_SEEN[key] = now
-    return False
-
-
 def _is_rich_message_tool_duplicate(key: str, ttl_seconds: int) -> bool:
     if not key:
         return False
@@ -5053,6 +5064,55 @@ async def _handle_qiwe_voice_to_text(args: Dict[str, Any], **kwargs: Any) -> str
     )
 
 
+def _text_tool_result(method: str, execution: str, outcome: str, reason: str,
+                      *, has_reference: bool = False) -> str:
+    # Expose the evidence category only. Never echo provider fields, dedupe keys or recipient IDs.
+    return _tool_result(
+        success=outcome == "accepted", method=method,
+        conversation_type="direct" if method == "/msg/sendText" else "group",
+        execution=execution, outcome=outcome, reason=reason, has_reference=has_reference,
+        duplicate=execution == "duplicate", retryable=False,
+        next_action="verify_previous_attempt" if outcome == "unknown" else
+                    "report_acceptance" if outcome == "accepted" else "report_no_send",
+    )
+
+
+async def _submit_text_tool(adapter: QiWeAdapter, body: dict, key: str, seen: Dict[str, float], ttl: int) -> str:
+    method = body["method"]
+    params = body["params"]
+    # Reserve across concurrent tool runners. An in-flight attempt never ages out.
+    try:
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    except UnicodeError:
+        return _text_tool_result(method, "blocked", "not_submitted", "invalid_request")
+    with _TEXT_TOOL_LOCK:
+        now = time.monotonic()
+        for expired in [item for item, deadline in seen.items() if deadline <= now]:
+            del seen[expired]
+        if digest in seen:
+            return _text_tool_result(method, "duplicate", "unknown", "previous_result_not_verified")
+        seen[digest] = float("inf")
+    try:
+        result = await adapter._post_qiwe_body(body)
+    except Exception:
+        return _text_tool_result(method, "attempted", "unknown", "missing_or_inconsistent_evidence")
+    finally:
+        with _TEXT_TOOL_LOCK:
+            seen[digest] = time.monotonic() + max(1, ttl)
+    raw = result.raw_response
+    if isinstance(raw, dict) and raw.get("dryRun") is True:
+        return _text_tool_result(method, "simulated", "not_submitted", "sending_disabled")
+    if isinstance(raw, dict) and raw.get("skipped"):
+        return _text_tool_result(method, "skipped", "not_submitted", "skipped")
+    if isinstance(raw, dict) and raw.get("outcome") == "not_submitted":
+        return _text_tool_result(method, "blocked", "not_submitted", "request_unavailable")
+    data = text_wire.adapter_receipt(result, params["toId"], params.get("guid", ""))
+    if data is not None:
+        return _text_tool_result(method, "attempted", "accepted", "provider_confirmed",
+                                 has_reference=bool(data.get("msgServerId") or data.get("msgUniqueIdentifier")))
+    return _text_tool_result(method, "attempted", "unknown", "missing_or_inconsistent_evidence")
+
+
 async def _handle_qiwe_send_direct_message(args: Dict[str, Any], **kwargs: Any) -> str:
     recipient_user_id = _text(args.get("recipient_user_id") or args.get("chat_id"))
     authorization_error = await _space_turn_authorization_error(
@@ -5076,58 +5136,40 @@ async def _handle_qiwe_send_direct_message(args: Dict[str, Any], **kwargs: Any) 
     adapter = QiWeAdapter(type("Config", (), {"extra": {}})())
     if adapter.qiwe.send_enabled and not AIOHTTP_AVAILABLE:
         return _tool_error("aiohttp is not installed", success=False)
-    if _is_direct_tool_duplicate(idempotency_key, adapter.qiwe.direct_tool_dedupe_ttl_seconds):
-        return _tool_result(success=True, duplicate=True, idempotency_key=idempotency_key)
-    guard_result = await adapter._ensure_direct_recipient_sendable(
-        recipient_user_id,
-        guid=_text(args.get("guid") or adapter.qiwe.guid),
-    )
+    if args.get("guid") and args["guid"] != adapter.qiwe.guid:
+        return _text_tool_result("/msg/sendText", "blocked", "not_submitted", "account_mismatch")
+    if (recipient_user_id != (args.get("recipient_user_id") or args.get("chat_id"))
+            or message != args.get("message") or len(message) > adapter.qiwe.max_reply_chars):
+        return _text_tool_result("/msg/sendText", "blocked", "not_submitted", "content_changed")
+    guard_result = await adapter._ensure_direct_recipient_sendable(recipient_user_id, guid=adapter.qiwe.guid)
     if not guard_result.success:
-        raw_response = _first_mapping(guard_result.raw_response) if isinstance(guard_result.raw_response, dict) else {}
+        suggestion = None
         session_chat_id = _session_env("HERMES_SESSION_CHAT_ID")
         session_user_id = _session_env("HERMES_SESSION_USER_ID")
-        if session_chat_id and session_user_id and session_chat_id != session_user_id:
-            raw_response = dict(raw_response)
-            raw_response["suggestedNextTool"] = {
+        if (session_chat_id and session_user_id == recipient_user_id and session_chat_id != session_user_id
+                and not guard_result.retryable):
+            suggestion = {
                 "name": "qiwe_request_direct_contact",
                 "mode": "room_member",
-                "user_id": recipient_user_id,
-                "room_id": session_chat_id,
-                "purpose": purpose,
                 "requiresApproval": True,
                 "reason": "direct_recipient_not_normal_friend",
             }
         return _tool_error(
-            guard_result.error or "QiWe direct recipient is not sendable",
-            success=False,
-            retryable=guard_result.retryable,
-            raw_response=raw_response,
+            "QiWe direct recipient is not sendable", success=False, retryable=False,
+            execution="blocked", outcome="not_submitted", reason="contact_guard",
+            suggestedNextTool=suggestion,
         )
-    body = adapter._build_send_body(
-        recipient_user_id,
-        message,
-        sender_id="",
-        guid=_text(args.get("guid") or adapter.qiwe.guid),
-        is_group=False,
+    authorization_error = await _space_turn_authorization_error(
+        QIWE_SPACE_TURN_CAPABILITIES["direct_message"], current_speaker_target=recipient_user_id,
     )
-    result = await adapter._post_qiwe_body(body)
-    if result.success:
-        return _tool_result(
-            success=True,
-            recipient_user_id=recipient_user_id,
-            conversation_type="direct",
-            method="/msg/sendText",
-            idempotency_key=idempotency_key,
-            purpose=purpose,
-            duplicate=False,
-            raw_response=result.raw_response,
-        )
-    return _tool_error(
-        result.error or "QiWe direct message send failed",
-        success=False,
-        retryable=result.retryable,
-        raw_response=result.raw_response,
-    )
+    if authorization_error:
+        return authorization_error
+    try:
+        body = adapter._build_send_body(recipient_user_id, message, guid=adapter.qiwe.guid, is_group=False)
+    except ValueError:
+        return _text_tool_result("/msg/sendText", "blocked", "not_submitted", "invalid_request")
+    return await _submit_text_tool(adapter, body, idempotency_key, _DIRECT_TOOL_SEEN,
+                                   adapter.qiwe.direct_tool_dedupe_ttl_seconds)
 
 
 async def _handle_qiwe_handoff_to_human(args: Dict[str, Any], **kwargs: Any) -> str:

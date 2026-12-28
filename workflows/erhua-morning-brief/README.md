@@ -432,4 +432,7 @@ Paths below are repository-relative; Sidecar subsections use `runtime/sidecar/`.
   exact `approved-production-qiwe-text-send` phrase, and the reviewed production
   database URL hash before Postgres or QiWe network access. Do not reuse it as a generic
   text sender, do not bypass `run-group-message-send-worker` send-ready evidence, and
-  record ambiguous QiWe outcomes with `external_send_executed=null`.
+  record ambiguous QiWe outcomes with `external_send_executed=null`. The
+  [shared text contract](../../skills/qiwe/docs/text-delivery.md) applies to the first
+  response. A message ID alone cannot confirm acceptance. Do not follow redirects or
+  send again to resolve an uncertain attempt.

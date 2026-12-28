@@ -36,7 +36,7 @@ class ReminderProjectionTests(unittest.IsolatedAsyncioTestCase):
         mapping = FeishuActivityMapping(enabled=True, fields={"activity_id": "活动ID", AT: "活动前提醒时间", STATUS: "活动前提醒状态"},
                                         field_types={AT: "datetime"})
         self.service = ActivityService(self.repo, FeishuActivityWriter(mapping))
-        self.send = AsyncMock(return_value=SimpleNamespace(success=True, message_id="simulated-send"))
+        self.send = AsyncMock(return_value=SimpleNamespace(success=True, message_id="simulated-send", raw_response={"code": 0, "data": {"isSendSuccess": 1}}))
         self.worker = ReminderWorker(ReminderWorkerConfig(enabled=True, dry_run=False), self.service, self.send)
 
     def project(self):
@@ -61,6 +61,9 @@ class ReminderProjectionTests(unittest.IsolatedAsyncioTestCase):
         for i, response in enumerate([None, SimpleNamespace(success="false"), SimpleNamespace(success=True, dry_run=True),
                                       SimpleNamespace(success=True, raw_response={"dryRun": True}),
                                       SimpleNamespace(success=True, raw_response={"skipped": "NO_REPLY"}),
+                                      SimpleNamespace(success=True, message_id="only"),
+                                      SimpleNamespace(success=True, raw_response={"code": 0, "data":{"msgServerId": 123}}),
+                                      SimpleNamespace(success=True, raw_response={"code": 0, "data":{"isSendSuccess": 1, "toId":"other"}}),
                                       SimpleNamespace(success=True, raw_response={"code": 0}),
                                       SimpleNamespace(success=True, raw_response={"code": 0, "data": [{"isSendSuccess": 0}]}),
                                       TimeoutError("simulated lost response")]):

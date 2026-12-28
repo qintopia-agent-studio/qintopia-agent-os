@@ -94,7 +94,21 @@ Rust 旧普通分段为 `type=text`，Python 使用
 
 P0.2 在 [Python](../text_delivery.py) 与
 [Rust](../../../runtime/sidecar/src/qiwe_text_protocol.rs)
-实现纯请求构造和回执判定。Python 网关和 Rust 工作者尚未切换。两端分别运行
-`pnpm test:qiwe` 与
+实现纯请求构造和回执判定。两端分别运行 `pnpm test:qiwe` 与
 `cargo test --manifest-path runtime/sidecar/Cargo.toml qiwe_text_protocol::tests`
-回放同一批样例。先接入早报、群自动化和二花工具，最后迁移其他文字路径。使用既有测试验证异常、撤权、重启和回退。真实模型结合模拟渠道验证表达变化、工具选择、改口与受控执行。生产启用和收件验证单独记录。
+回放同一批样例。其他文字路径按各自的接入记录核对。使用既有测试验证异常、撤权、重启和回退。真实模型结合模拟渠道验证表达变化、工具选择、改口与受控执行。生产启用和收件验证单独记录。
+
+## P0.3 发送入口
+
+[二花网关](../adapter.py) 的群消息与私聊保留原目标校验、提及和引用。网关内部的
+`SendResult.success`
+仍可能表示模拟或跳过。只有 HTTP 状态、原始字节和回显通过判定后才产生可确认的文字回执。活动提醒核对群目标和受理标志，单独的编号不算成功。
+
+模型调用 `qiwe_send_direct_message`
+时仍由已有策略和联系人检查决定权限，查完联系人再查一次当前授权。不能用工具参数更换发送账号。只有
+`outcome=accepted` 可以向用户说平台已受理。`unknown` 要先核查，禁止重发。`not_submitted`
+只说明这次没有提交。模拟和重复均不报成功。工具仅在进程内为同一尝试保留并发预留和短时防重，不能据此推断重启后的结果，持久记录仍归业务。
+
+[早报](../../../runtime/sidecar/src/qiwe_text_send.rs) 和
+[群自动化](../../../runtime/sidecar/src/space_automation_execution.rs)
+复用同一个群文字发送函数，原有审批、目标、版本和账本各自生效。仅在能证明还未提交时记录发起前失败，响应不明记录为原流程的不确定状态。禁止为查证结果再发同一条。回退按原版本发布流程执行，保留在途记录和审核证据。

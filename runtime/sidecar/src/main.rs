@@ -88,7 +88,11 @@ mod poster_notification;
 pub mod qiwe_claimable_image_sources;
 mod qiwe_image_send;
 pub mod qiwe_image_send_state;
-#[cfg(test)]
+#[cfg(any(
+    test,
+    feature = "qiwe-staging-adapter",
+    feature = "qiwe-production-adapter"
+))]
 mod qiwe_text_protocol;
 mod qiwe_text_send;
 mod raw_archive;

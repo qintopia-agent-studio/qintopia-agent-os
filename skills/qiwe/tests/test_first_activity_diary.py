@@ -56,7 +56,7 @@ class FirstActivityDiaryTests(unittest.IsolatedAsyncioTestCase):
                      patch.object(service, "schedule_feishu_sync", side_effect=service.sync_feishu)):
             stub.start()
             self.addCleanup(stub.stop)
-        self.send = AsyncMock(return_value=SimpleNamespace(success=True, message_id="simulated-send"))
+        self.send = AsyncMock(return_value=SimpleNamespace(success=True, message_id="simulated-send", raw_response={"code": 0, "data": {"isSendSuccess": 1}}))
         self.worker = ReminderWorker(ReminderWorkerConfig(enabled=True, dry_run=False, allowed_groups=[GROUP]),
                                      service, self.send)
 
