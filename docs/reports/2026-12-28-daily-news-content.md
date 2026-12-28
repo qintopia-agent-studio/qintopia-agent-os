@@ -9,7 +9,7 @@
 | [供稿](../../runtime/sidecar/src/daily_news/provider.rs)   | 沿用聚合数据 850 列表格式和受限 HTTP 客户端    | 只连接本机回环，逐页复查，异常不启动编辑 |
 | [新闻筛选](../../runtime/sidecar/src/daily_news/editor.rs) | 原字段排除、时效、来源、标题和摘要去重         | 数字更正保留，来源定位不丢失             |
 | [编辑和成稿](../../skills/daily-news/README.md)            | 模拟编辑选择原文，程序复核全部下标、条数和预算 | 两种模板均可出稿，非法选择停止           |
-| [隔离测试](../../runtime/sidecar/src/daily_news/tests.rs)  | 原 12 个场景和 5 个新增场景                    | 每个精确选择器实际运行一次               |
+| [隔离测试](../../runtime/sidecar/src/daily_news/tests.rs)  | 原 12 个场景和 8 个新增场景                    | 每个精确选择器实际运行一次               |
 
 `main.rs` 只在 `cfg(test)`
 编译内容模块。没有生产供稿地址、凭据读取、模型接入、群路由、数据库连接或发送调用。模拟请求仅有供稿和编辑两种路径。校验请求数量及编辑输入字段，来源链接、群目标和管理身份不进入编辑请求。供稿文字和配置偏好属于内容输入，仍需避免填入私密信息。
@@ -46,6 +46,18 @@ samples 补充正常稿件、异常 HTTP、业务拒绝、重复键、格式变�
 首次原生测试受本机回环权限阻断 3 项，允许回环后原 12 项通过。首次统一运行
 `20261228060349-1c55a05b45` 缺少新工作树测试环境，没有计为通过。按测试指南执行
 `pnpm test:setup` 后复验。没有改测试执行器、CI 或门禁。
+
+## 首轮远端评审回归
+
+首版 080e49b2 的本地自动检查通过轻量、重型 Rust 和一次性 PostgreSQL 三层。首轮评审的三个新反例均在修改前失败，同组原 11 项通过。集中修复后统一专项
+`20261228062638-563c9611e1` 共 20 次通过，零失败、零跳过。两份稿件内容不变。
+
+- [quotations](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5070951311)
+  引语及括号内部标点不独立断句。保留后续否定，检查候选及成稿。无法确定句界时保留上下文，超长仍整句略过。
+- [corrections](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5070951320)
+  摘要数值参与编号、标题及链接去重。同批同编号只保留最新有效稿，时间相同且同标题取最后一条。不同编号允许编辑择一。覆盖原稿、转载、更正和跨期重读。
+- [url-bytes](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5070951326)
+  只解码参数名识别跟踪参数。其余查询参数按原始编码区分，来源展示保持完整。
 
 ## 模拟成稿
 

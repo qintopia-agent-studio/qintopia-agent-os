@@ -499,3 +499,118 @@ fn only_object_records_and_ordered_excerpts_are_valid() -> Result<()> {
     assert!(editor::select(&[array], &s, now(), day(), &HashSet::new()).is_err());
     Ok(())
 }
+
+#[test]
+fn quoted_claims_keep_their_qualification() -> Result<()> {
+    let s = Settings::default();
+    for claim in [
+        "“项目已经获批！”的说法不实。",
+        "消息（“项目已经获批！明天开工。”）未经证实。",
+        "“首批完成。二期呢？”仍有争议。",
+        "所谓「项目获批！」缺少依据。",
+        "“所谓‘已经完成’等说法！”不实。",
+        r#"The claim "Approved!" is false."#,
+        "The agency's claim 'Approved!' is false.",
+    ] {
+        let mut row = article(1);
+        row["summary"] = json!(format!("先看通报。{claim} 下一次公示在周五。"));
+        let choices = editor::select(&[row], &s, now(), day(), &HashSet::new())?;
+        assert_eq!(
+            json!(choices)[0]["sentences"],
+            json!(["先看通报。", claim, "下一次公示在周五。"])
+        );
+        let edition = editor::render(
+            None,
+            &s,
+            day(),
+            &choices,
+            json!({"items":[{"id":"n1","sentences":[1]}]}),
+        )?;
+        assert!(edition.text.contains(claim) && !edition.text.contains("下一次公示"));
+    }
+    Ok(())
+}
+
+#[test]
+fn corrections_survive_shared_headlines_ids_and_links() -> Result<()> {
+    let s = Settings::default();
+    let row = |id, quantity: &str| {
+        let mut r = article(id);
+        r["title"] = json!("市图书馆公布预约安排");
+        r["summary"] = json!(format!(
+            "本周起市图书馆开放预约，每天向公众提供 {quantity} 个名额，详情以当日预约界面为准。"
+        ));
+        r
+    };
+    let select =
+        |rows: &[Value], history: &HashSet<String>| editor::select(rows, &s, now(), day(), history);
+    let first = row(1, "120");
+    let choices = select(std::slice::from_ref(&first), &HashSet::new())?;
+    let original = editor::render(None, &s, day(), &choices, json!({"items":[pick(1)]}))?;
+    let history = original.keys.into_iter().collect();
+    assert!(select(&[row(2, "120")], &history).is_err());
+    for correction in ["102", "12.0", "-120", "+120", "-.5"] {
+        let mut newer = row(2, correction);
+        for same_url in [false, true] {
+            if same_url {
+                newer["url"] = first["url"].clone();
+            }
+            let batch = select(&[first.clone(), newer.clone()], &HashSet::new())?;
+            assert_eq!(batch.len(), 2);
+            let revised = select(std::slice::from_ref(&newer), &history)?;
+            let published = editor::render(None, &s, day(), &revised, json!({"items":[pick(2)]}))?;
+            assert!(published.text.contains(&format!(" {correction} 个名额")));
+            assert!(select(&[newer.clone()], &published.keys.into_iter().collect()).is_err());
+        }
+    }
+    let tied = select(&[first.clone(), row(1, "102")], &history)?;
+    assert_eq!(tied.len(), 1);
+    assert!(json!(tied)[0]["sentences"][0]
+        .as_str()
+        .unwrap()
+        .contains("102 个名额"));
+    let mut update = row(1, "102");
+    update["publish_date"] = json!("2026-12-28 07:16:00");
+    for batch in [
+        vec![first.clone(), update.clone()],
+        vec![update.clone(), first.clone()],
+    ] {
+        for previous in [&HashSet::new(), &history] {
+            let revised = select(&batch, previous)?;
+            assert_eq!(revised.len(), 1);
+            let edition = editor::render(None, &s, day(), &revised, json!({"items":[pick(1)]}))?;
+            assert!(edition.text.contains("102 个名额"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn article_query_bytes_survive_tracking_removal() -> Result<()> {
+    let s = Settings::default();
+    let row = |id, suffix: &str| {
+        let mut r = article(id);
+        r["url"] = json!(format!("https://example.invalid/news?{suffix}"));
+        r
+    };
+    let a = row(1, "utm_source=x&article=%B0%A1");
+    let b = row(2, "article=%B0%A2&%75tm_campaign=y");
+    let copy = row(3, "article=%B0%A1");
+    let second_copy = row(4, "article=%B0%A2");
+    let choices = editor::select(
+        &[a, b.clone(), copy.clone(), second_copy],
+        &s,
+        now(),
+        day(),
+        &HashSet::new(),
+    )?;
+    assert_eq!(json!(choices)[1]["id"], "n2");
+    assert_eq!(choices.len(), 2);
+    let edition = editor::render(None, &s, day(), &choices, json!({"items":[pick(1)]}))?;
+    assert!(edition.text.contains("utm_source=x&article=%B0%A1"));
+    let history = edition.keys.into_iter().collect();
+    let next = editor::select(&[copy, b], &s, now(), day(), &history)?;
+    assert_eq!(json!(next)[0]["id"], "n2");
+    assert_eq!(next.len(), 1);
+    Ok(())
+}

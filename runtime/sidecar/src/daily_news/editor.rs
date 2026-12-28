@@ -1,5 +1,4 @@
 use super::*;
-use anyhow::bail;
 use chrono::{NaiveDateTime, TimeZone};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -91,17 +90,49 @@ fn title_key(title: &str) -> Option<String> {
 // Keep the supplier's words intact. Only split ASCII punctuation before
 // whitespace or at the end, preserving decimals, domains and common initials.
 const CLOSERS: &[char] = &['”', '’', '"', '\'', ')', '）', '」', '』', ']'];
+// Punctuation in a quotation or parenthesis cannot end the surrounding
+// assertion. Keep ambiguous cases together instead of offering a fragment.
+fn sentence_marks(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut closing = Vec::new();
+    text.char_indices().filter_map(move |(i, c)| {
+        if matches!(c, '\'' | '’')
+            && text[..i].ends_with(|c: char| c.is_ascii_alphanumeric())
+            && text[i + c.len_utf8()..].starts_with(|c: char| c.is_ascii_alphanumeric())
+        {
+            return None;
+        }
+        if closing.last() == Some(&c) {
+            closing.pop();
+            return None;
+        }
+        match c {
+            '“' => closing.push('”'),
+            '‘' => closing.push('’'),
+            '「' => closing.push('」'),
+            '『' => closing.push('』'),
+            '《' => closing.push('》'),
+            '（' => closing.push('）'),
+            '(' => closing.push(')'),
+            '[' => closing.push(']'),
+            '【' => closing.push('】'),
+            '"' | '\'' => closing.push(c),
+            '。' | '！' | '？' | '.' | '!' | '?' if closing.is_empty() => {
+                return Some((i, &text[i..i + c.len_utf8()]))
+            }
+            _ => {}
+        }
+        None
+    })
+}
+
 fn sentences(summary: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut start = 0;
-    for (i, mark) in summary
-        .match_indices(['。', '！', '？', '.', '!', '?'])
-        .chain(std::iter::once((summary.len(), "")))
-    {
+    for (i, mark) in sentence_marks(summary).chain(std::iter::once((summary.len(), ""))) {
         if i < start {
             continue;
         }
-        let tail = summary[i + mark.len()..].trim_start_matches(CLOSERS);
+        let tail = &summary[i + mark.len()..];
         if mark.is_ascii() && !tail.is_empty() {
             if !tail.starts_with(char::is_whitespace) {
                 continue;
@@ -140,6 +171,22 @@ fn sentences(summary: &str) -> Vec<String> {
         start = end;
     }
     out
+}
+
+fn quantities(text: &str) -> String {
+    static NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[+-]?(?:\d+(?:[.,]\d+)*|\.\d+)[%‰]?").unwrap()
+    });
+    let normalized = compact(text)
+        .replace('＋', "+")
+        .replace(['－', '−'], "-")
+        .replace('．', ".")
+        .replace('％', "%");
+    NUMBER
+        .find_iter(&normalized)
+        .map(|m| m.as_str())
+        .collect::<Vec<_>>()
+        .join("|")
 }
 
 fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> Option<Candidate> {
@@ -216,19 +263,27 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
     let title = a.title.trim().to_owned();
     let norm = title_key(&title)?;
     // Ignore tracking parameters for article identity, keep the source link in the edition.
-    let parameters: Vec<_> = url
-        .query_pairs()
-        .filter(|(k, _)| !k.starts_with("utm_"))
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-    url.set_query(None);
-    if !parameters.is_empty() {
-        url.query_pairs_mut().extend_pairs(parameters);
+    if let Some(query) = url.query() {
+        let kept = query
+            .split('&')
+            .filter(|pair| {
+                let name = pair.split_once('=').map_or(*pair, |(k, _)| k);
+                !url::form_urlencoded::parse(name.as_bytes())
+                    .next()
+                    .is_some_and(|(k, _)| k.starts_with("utm_"))
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        url.set_query((!kept.is_empty()).then_some(&kept));
     }
+    // An identity match alone cannot suppress a change in reported quantities.
+    // Keep the same keys for edits to wording that leave the numbers unchanged.
+    let revision = quantities(&a.summary);
+    let identity = |kind, value: &str| key(kind, &format!("{value}\0{revision}"));
     let mut keys = vec![
-        key("id", &a.id),
-        key("title", &norm),
-        key("url", url.as_str()),
+        identity("id", &a.id),
+        identity("title", &norm),
+        identity("url", url.as_str()),
     ];
     // A syndicated story can change its ID, title and URL. Compare only
     // substantial, complete summaries. Keep punctuation, signs and numbers.
@@ -256,26 +311,33 @@ pub(super) fn select(
 ) -> Result<Vec<Candidate>> {
     s.validate()?;
     let mut seen = history.clone();
-    let mut candidates = vec![];
-    let mut valid = false;
+    // The editor addresses a story by supplier ID. Pick its latest version
+    // before consulting history so an older copy cannot resurface.
+    let mut candidates: Vec<Candidate> = vec![];
     for item in raw {
         let Some(a) = candidate(item, s, now, day) else {
             continue;
         };
-        valid = true;
+        if let Some(prior) = candidates.iter_mut().find(|c| c.id == a.id) {
+            // For a tie keep the last update of the same headline.
+            if a.published > prior.published
+                || (a.published == prior.published && a.title == prior.title)
+            {
+                *prior = a;
+            }
+        } else {
+            candidates.push(a);
+        }
+    }
+    ensure!(!candidates.is_empty(), "news_no_valid_candidates");
+    candidates.retain(|a| {
         if a.keys.iter().any(|k| seen.contains(k)) {
-            continue;
+            return false;
         }
         seen.extend(a.keys.iter().cloned());
-        candidates.push(a);
-    }
-    if candidates.is_empty() {
-        bail!(if valid {
-            "news_edition_duplicate"
-        } else {
-            "news_no_valid_candidates"
-        });
-    }
+        true
+    });
+    ensure!(!candidates.is_empty(), "news_edition_duplicate");
     Ok(candidates)
 }
 
