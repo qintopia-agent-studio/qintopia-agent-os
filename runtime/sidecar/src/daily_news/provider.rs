@@ -104,37 +104,20 @@ struct Client {
 // Only layout crosses the example boundary, never last issue's facts or URLs.
 fn layout(reference: &str) -> String {
     let mut out = String::new();
-    let mut text = false;
+    let mut mask = None;
     for ch in reference.chars() {
-        if matches!(
-            ch,
-            '\n' | ' '
-                | '\t'
-                | '•'
-                | '·'
-                | '—'
-                | '─'
-                | '|'
-                | '｜'
-                | '【'
-                | '】'
-                | '['
-                | ']'
-                | '。'
-                | '：'
-                | '*'
-                | '◆'
-                | '○'
-                | '●'
-                | '★'
-                | '▪'
-        ) {
-            text = false;
-            out.push(ch);
-        } else if !text {
-            out.push('□');
-            text = true;
+        // Preserve typography, never the value of an old number or word.
+        let next = if ch.is_numeric() {
+            Some('#')
+        } else if "\n \t•·—─|｜【】[]。：*◆○●★▪.-、)）".contains(ch) {
+            None
+        } else {
+            Some('□')
+        };
+        if next.is_none() || next != mask {
+            out.push(next.unwrap_or(ch));
         }
+        mask = next;
     }
     out
 }
@@ -186,7 +169,7 @@ impl Client {
             HttpClient::test_only_with_timeout(Timeout::from_secs(if preview { 5 } else { 30 }));
         let data = json!({"category":s.category,"preference":s.preference,"exclude":s.exclude,
             "limit":s.limit,"template":{"title":s.template.title,"instructions":s.template.instructions,
-            "reference":layout(&s.template.reference)},"candidates":items});
+            "reference":layout(&s.template.reference)},"exclusive":editor::exclusive(items),"candidates":items});
         let body = json!({"model":self.model,"messages":[{"role":"system","content":editor::RULES},
             {"role":"user","content":data.to_string()}],"response_format":{"type":"json_object"}});
         let auth = Zeroizing::new(format!("Bearer {}", self.model_key.as_str()));
@@ -510,7 +493,10 @@ mod tests {
                     let future=json!({"id":"later","title":"模拟明日科技报道",
                         "url":"https://example.invalid/later","publish_date":"2026-12-26 08:00:03",
                         "author_name":"模拟资讯社","summary":"稍后发布。"});
-                    let rows=if stage<pages {vec![json!({});20]} else {vec![article,future]};
+                    let mut conflict=article.clone();
+                    conflict["url"]=json!("https://example.invalid/alternate");
+                    conflict["title"]=json!("模拟小模型应用发布");
+                    let rows=if stage<pages {vec![json!({});20]} else {vec![article,future,conflict]};
                     json!({"error_code":0,"result":{"list":rows}})
                 }else{
                     assert!(head.starts_with("POST /chat/completions HTTP/1.1"));
@@ -522,7 +508,9 @@ mod tests {
                     let fields:Value=serde_json::from_str(payload["messages"][1]["content"].as_str().unwrap())?;
                     assert_eq!(fields, json!({"category":"ai","preference":"","exclude":[],"limit":15,
                         "template":Settings::default().template,
-                        "candidates":[{"id":"c1","title":"模拟大模型应用发布","summary":"本期包含 3 个案例。","published":"2026-12-26T00:00:01Z"}]}));
+                        "exclusive":[["c1","c2"]],
+                        "candidates":[{"id":"c1","title":"模拟大模型应用发布","summary":"本期包含 3 个案例。","published":"2026-12-26T00:00:01Z"},
+                        {"id":"c2","title":"模拟小模型应用发布","summary":"本期包含 3 个案例。","published":"2026-12-26T00:00:01Z"}]}));
                     assert!(!data.contains("sim-group") && !data.contains("sim-actor"));
                     assert_eq!(fields["candidates"][0]["id"],"c1");
                     assert_eq!(fields["limit"],15);
@@ -591,6 +579,10 @@ mod tests {
 
     #[test]
     fn source_paging_and_credentials_never_enter_catalog_or_plan() -> Result<()> {
+        assert_ne!(layout("1. 标题"), layout("- 标题"));
+        assert_eq!(layout("1. 标题"), layout("32. 旧闻"));
+        assert_eq!(layout("• 旧闻"), "• □");
+        assert_eq!(layout("  72. 标题\n- 地名"), "  #. □\n- □");
         let s = Settings::default();
         assert_eq!(
             form_body("sim&key", &s, 1).as_str(),
@@ -633,6 +625,14 @@ mod tests {
                         );
                         assert_eq!(data["template"]["instructions"], expected.instructions);
                         assert_eq!(data["template"]["reference"], layout(&expected.reference));
+                        if !expected.reference.is_empty() {
+                            let style = data["template"]["reference"].as_str().unwrap();
+                            assert!(
+                                style.contains("\n#. ")
+                                    && style.contains("\n- ")
+                                    && !style.contains("76")
+                            );
+                        }
                         assert!(body["tools"].is_null());
                     }
                     assert!(head.starts_with(if i == 0 {
@@ -725,7 +725,7 @@ mod tests {
             ),
             (
                 "反馈后",
-                json!({"template":{"title":"城市速读","reference":"昨日旧闻 99999\n◆ 旧闻 https://old.invalid","instructions":"文化放前面，用圆点，标题清楚就不加摘要，来源放每条下面。"}}),
+                json!({"template":{"title":"城市速读","reference":"昨日旧闻 99999\n76. 旧闻 https://old.invalid\n- 标题","instructions":"文化放前面，用圆点，标题清楚就不加摘要，来源放每条下面。"}}),
                 json!({"items":[{"id":"c2","bullet":"•"},{"id":"c1","bullet":"•","summary":bus}]}),
                 [1, 0],
             ),

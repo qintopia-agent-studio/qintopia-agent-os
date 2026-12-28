@@ -464,6 +464,28 @@ fn tied_revisions_are_addressed_independently() -> Result<()> {
 
 #[test]
 fn exact_repeats_and_source_evidence() -> Result<()> {
+    let mut newer = version(20, "开放预约。");
+    newer["id"] = json!("n2");
+    let mut prior = version(5, "旧版说明。");
+    prior["url"] = json!("https://example.invalid/moved");
+    for same in [true, false] {
+        let old = version(
+            10,
+            if same {
+                "开放预约。"
+            } else {
+                "不同内容。"
+            },
+        );
+        for batch in [[old.clone(), newer.clone()], [newer.clone(), old.clone()]] {
+            let c = choose(&batch, &HashSet::new())?;
+            assert_eq!(c.len(), 1);
+            assert_eq!(json!(c)[0]["summary"], newer["summary"]);
+            let h = output(&c, json!([pick(1)]))?.keys.into_iter().collect();
+            assert_eq!(choose(std::slice::from_ref(&prior), &h).is_err(), same);
+        }
+    }
+
     let first = version(10, "可在线预约。");
     let mut id = first.clone();
     id["id"] = json!("new");
@@ -652,6 +674,22 @@ fn historical_copy_is_not_a_restoration() -> Result<()> {
 
 #[test]
 fn numbers_belong_to_the_selected_record() -> Result<()> {
+    let choices = choose(
+        &[version(1, "首班 07:30，末班 23:00。名额 1,200 和 3,450。")],
+        &HashSet::new(),
+    )?;
+    for text in ["末班 23:00。", "首班 07:30。", "名额 1,200。"] {
+        assert!(output(&choices, json!([{"id":"c1","summary":text}]))?
+            .text
+            .contains(text));
+    }
+    for text in ["末班 23:30。", "名额 3,200。", "新增 450。"] {
+        assert!(
+            output(&choices, json!([{"id":"c1","summary":text}])).is_err(),
+            "{text}"
+        );
+    }
+
     let mut other = article(2);
     other["summary"] = json!("另有999项。");
     let c = choose(
