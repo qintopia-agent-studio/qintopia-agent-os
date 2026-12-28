@@ -437,6 +437,99 @@
         "id": "unconfirmed-denial",
         "http": 200,
         "body": "{\"code\":403}"
+      },
+      {
+        "id": "inner-code-only",
+        "http": 200,
+        "body": "{\"data\":{\"code\":0,\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "outer-flag-only",
+        "http": 200,
+        "body": "{\"code\":0,\"isSendSuccess\":1,\"data\":{}}"
+      },
+      {
+        "id": "http-199",
+        "http": 199,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "http-201",
+        "http": 201,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "http-299",
+        "http": 299,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "http-300",
+        "http": 300,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "http-302",
+        "http": 302,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "http-429",
+        "http": 429,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "utf8-key-limit",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"",
+        "repeat": "é",
+        "count": 128,
+        "tail": "\":0}"
+      },
+      {
+        "id": "utf8-key-over",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"",
+        "repeat": "é",
+        "count": 128,
+        "tail": "a\":0}"
+      },
+      {
+        "id": "utf8-string-limit",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"x\":\"",
+        "repeat": "é",
+        "count": 8192,
+        "tail": "\"}"
+      },
+      {
+        "id": "utf8-string-over",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"x\":\"",
+        "repeat": "é",
+        "count": 8192,
+        "tail": "a\"}"
+      },
+      {
+        "id": "bad-utf8",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"x\":\"",
+        "octets": [255],
+        "tail": "\"}"
+      },
+      {
+        "id": "bad-utf8-key",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"",
+        "octets": [192, 128],
+        "tail": "\":1}"
+      },
+      {
+        "id": "valid-utf8",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"x\":\"",
+        "octets": [195, 169],
+        "tail": "\"}"
       }
     ]
   },
@@ -679,6 +772,51 @@
     },
     "unconfirmed-denial": {
       "outcome": "unknown"
+    },
+    "inner-code-only": {
+      "outcome": "unknown"
+    },
+    "outer-flag-only": {
+      "outcome": "unknown"
+    },
+    "http-199": {
+      "outcome": "unknown"
+    },
+    "http-201": {
+      "outcome": "accepted"
+    },
+    "http-299": {
+      "outcome": "accepted"
+    },
+    "http-300": {
+      "outcome": "unknown"
+    },
+    "http-302": {
+      "outcome": "unknown"
+    },
+    "http-429": {
+      "outcome": "unknown"
+    },
+    "utf8-key-limit": {
+      "outcome": "accepted"
+    },
+    "utf8-key-over": {
+      "outcome": "unknown"
+    },
+    "utf8-string-limit": {
+      "outcome": "accepted"
+    },
+    "utf8-string-over": {
+      "outcome": "unknown"
+    },
+    "bad-utf8": {
+      "outcome": "unknown"
+    },
+    "bad-utf8-key": {
+      "outcome": "unknown"
+    },
+    "valid-utf8": {
+      "outcome": "accepted"
     }
   }
 }
