@@ -343,6 +343,90 @@
           }
         },
         {
+          "id": "daily-news/renumber",
+          "name": "换编号后保留标题明确更正",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::changing_supplier_identity_keeps_headline_corrections",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["换编号后保留标题明确更正"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/lineage",
+          "name": "跨编号和链接的旧稿不得重现",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::prior_source_identities_follow_only_included_stories",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["跨编号和链接的旧稿不得重现"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/quoted-units",
+          "name": "带英尺及英寸的引语完整性",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::quotes_include_units_and_their_context",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["带英尺及英寸的引语完整性"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/punctuation",
+          "name": "连续标点和空片段",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::terminal_runs_stay_with_their_sentence",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["连续标点和空片段"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
           "id": "daily-news/restore",
           "name": "多期更正恢复到曾经使用的数值",
           "aliases": [],

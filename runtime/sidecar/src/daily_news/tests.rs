@@ -773,6 +773,13 @@ fn same_second_revisions_do_not_depend_on_page_order() -> Result<()> {
     for rows in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
         assert!(one_version(&rows, &HashSet::new()).is_err());
     }
+    let mut renamed = b.clone();
+    renamed["title"] = json!("图书馆更正开放安排");
+    renamed["url"] = json!("https://example.invalid/new");
+    for rows in [[a.clone(), renamed.clone()], [renamed, a.clone()]] {
+        assert!(one_version(&rows, &HashSet::new()).is_err());
+        assert!(one_version(&rows, &history)?.text.contains("102 个名额"));
+    }
     history.extend(one_version(std::slice::from_ref(&b), &history)?.keys);
     assert!(one_version(&[a, b], &history).is_err());
     Ok(())
@@ -822,6 +829,14 @@ fn quoted_possessives_cannot_drop_a_denial() -> Result<()> {
     }
     for pair in [
         [
+            "The statement 'Yes' is false.",
+            "The researchers' report is due tomorrow.",
+        ],
+        [
+            "The statement ‘Yes’ is false.",
+            "The researchers’ report is due tomorrow.",
+        ],
+        [
             "The statement 'Safe' is false.",
             "The team's report is due tomorrow.",
         ],
@@ -843,5 +858,151 @@ fn quoted_possessives_cannot_drop_a_denial() -> Result<()> {
         let choices = editor::select(&[row], &s, now(), day(), &HashSet::new())?;
         assert_eq!(json!(choices)[0]["sentences"], json!(pair));
     }
+    Ok(())
+}
+
+#[test]
+fn changing_supplier_identity_keeps_headline_corrections() -> Result<()> {
+    let summary = "进馆时请出示预约凭证，并遵守现场秩序。预约记录可在开放日当天于个人中心查看。";
+    let s = Settings::default();
+    for (from, to) in [
+        ("120", "102"),
+        ("+5", "-5"),
+        ("1.5", "15"),
+        ("一百", "两百"),
+        ("超过5", "不足5"),
+        ("5米", "5千米"),
+    ] {
+        let mut old = version_row(1, summary);
+        old["title"] = json!(format!("图书馆开放 {from} 个名额"));
+        let history = one_version(std::slice::from_ref(&old), &HashSet::new())?
+            .keys
+            .into_iter()
+            .collect();
+        for link in [
+            "https://example.invalid/n/1",
+            "https://example.invalid/second",
+        ] {
+            let mut row = old.clone();
+            row["id"] = json!("n2");
+            row["url"] = json!(link);
+            assert!(editor::select(&[row.clone()], &s, now(), day(), &history).is_err());
+            for headline in [
+                format!("开放在即：图书馆提供 {from} 个名额"),
+                "预约说明有更新".to_owned(),
+            ] {
+                row["title"] = json!(headline);
+                assert!(editor::select(&[row.clone()], &s, now(), day(), &history).is_err());
+                let mut later = row.clone();
+                later["publish_date"] = json!("2026-12-28 07:02:00");
+                assert!(editor::select(&[later], &s, now(), day(), &history).is_err());
+            }
+            row["title"] = json!(format!("图书馆开放 {to} 个名额"));
+            let next = editor::select(&[row.clone()], &s, now(), day(), &history)?;
+            assert!(
+                editor::render(None, &s, day(), &next, json!({"items":[pick(2)]}))?
+                    .text
+                    .contains(to)
+            );
+            assert_eq!(
+                editor::select(&[old.clone(), row], &s, now(), day(), &HashSet::new())?.len(),
+                2
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn prior_source_identities_follow_only_included_stories() -> Result<()> {
+    let first = version_row(1, "开放 120 个名额。");
+    let mut second = version_row(2, "开放 102 个名额。");
+    second["id"] = json!("n2");
+    let mut last = version_row(3, "开放 90 个名额。");
+    last["id"] = json!("n2");
+    last["url"] = json!("https://example.invalid/new");
+    let s = Settings::default();
+    for batch in [
+        vec![first.clone(), second.clone(), last.clone()],
+        vec![last.clone(), second.clone(), first.clone()],
+        vec![second.clone(), first.clone(), last.clone()],
+    ] {
+        let mut batch = batch;
+        batch.push(article(9));
+        let selected = editor::select(&batch, &s, now(), day(), &HashSet::new())?;
+        assert_eq!(selected.len(), 2);
+        let chosen = editor::render(None, &s, day(), &selected, json!({"items":[pick(2)]}))?;
+        let skipped = editor::render(None, &s, day(), &selected, json!({"items":[pick(9)]}))?;
+        assert!(chosen.text.contains("90 个名额"));
+        let history = chosen.keys.into_iter().collect();
+        for item in [&first, &second, &last] {
+            assert!(
+                editor::select(std::slice::from_ref(item), &s, now(), day(), &history).is_err()
+            );
+        }
+        assert!(one_version(
+            std::slice::from_ref(&first),
+            &skipped.keys.into_iter().collect()
+        )
+        .is_ok());
+        assert!(one_version(&[version_row(4, "开放 180 个名额。")], &history).is_ok());
+    }
+    Ok(())
+}
+
+#[test]
+fn quotes_include_units_and_their_context() -> Result<()> {
+    for text in [
+        "The claim 'The wall is 6' tall. No reinforcement is needed' is false.",
+        r#"The claim "The wall is 6" thick. No reinforcement is needed" is false."#,
+        r#"The claim "The wall is 6' 2" tall. No work is needed" is false."#,
+        "The claim 'The researchers' team's report is final. It is closed' is false.",
+    ] {
+        let row = version_row(10, &format!("{text} Another report will follow."));
+        let s = Settings::default();
+        let c = editor::select(&[row], &s, now(), day(), &HashSet::new())?;
+        assert_eq!(
+            json!(c)[0]["sentences"],
+            json!([text, "Another report will follow."])
+        );
+        assert!(
+            editor::render(None, &s, day(), &c, json!({"items":[pick(1)]}))?
+                .text
+                .contains(text)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn terminal_runs_stay_with_their_sentence() -> Result<()> {
+    let s = Settings::default();
+    for (first, second) in [
+        ("项目真的获批了吗？！", "目前尚未获批。"),
+        ("项目获批了！？！", "仍在审核。"),
+        ("Is it ready?!", "No, not yet."),
+        ("项目获批了……？", "未获批。"),
+    ] {
+        let row = version_row(1, &format!("{first} {second}"));
+        let choices = editor::select(&[row], &s, now(), day(), &HashSet::new())?;
+        assert_eq!(json!(choices)[0]["sentences"], json!([first, second]));
+        let edition = editor::render(
+            None,
+            &s,
+            day(),
+            &choices,
+            json!({"items":[{"id":"n1","sentences":[1]}]}),
+        )?;
+        assert!(edition.text.contains(second));
+    }
+    let c = editor::select(
+        &[version_row(2, "？！。 !!! ...")],
+        &s,
+        now(),
+        day(),
+        &HashSet::new(),
+    )?;
+    assert_eq!(json!(c)[0]["sentences"], json!([]));
+    assert!(editor::render(None, &s, day(), &c, json!({"items":[pick(1)]})).is_err());
     Ok(())
 }

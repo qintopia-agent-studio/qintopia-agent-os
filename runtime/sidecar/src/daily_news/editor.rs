@@ -92,6 +92,37 @@ fn title_key(title: &str) -> Option<String> {
 // Keep the supplier's words intact. Only split ASCII punctuation before
 // whitespace or at the end, preserving decimals, domains and common initials.
 const CLOSERS: &[char] = &['”', '’', '"', '\'', ')', '）', '」', '』', ']'];
+
+fn another_closer(rest: &str, mark: char) -> bool {
+    for (i, ch) in rest.char_indices() {
+        if mark == '’' && ch == '‘' {
+            return false;
+        }
+        if ch != mark {
+            continue;
+        }
+        let before = &rest[..i];
+        let after = &rest[i + ch.len_utf8()..];
+        if before.ends_with(char::is_whitespace) {
+            return false;
+        }
+        if matches!(mark, '\'' | '’')
+            && before.ends_with(['s', 'S'])
+            && before.contains(['.', '?', '!'])
+            && after.starts_with(char::is_whitespace)
+            && after
+                .trim_start()
+                .starts_with(|c: char| c.is_ascii_lowercase())
+        {
+            continue;
+        }
+        if !after.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+            return true;
+        }
+    }
+    false
+}
+
 // Punctuation in a quotation or parenthesis cannot end the surrounding
 // assertion. Keep ambiguous cases together instead of offering a fragment.
 fn sentence_marks(text: &str) -> impl Iterator<Item = (usize, &str)> {
@@ -104,17 +135,13 @@ fn sentence_marks(text: &str) -> impl Iterator<Item = (usize, &str)> {
             return None;
         }
         if closing.last() == Some(&c) {
-            // A word-final apostrophe can be internal to a quote. When a
-            // second potential closer follows, keep the assertion together.
-            if matches!(c, '\'' | '’')
-                && text[..i].ends_with(['s', 'S'])
-                && text[i + c.len_utf8()..]
-                    .split_once(['‘', '’', '\''])
-                    .is_some_and(|(before, after)| {
-                        !before.ends_with(char::is_whitespace)
-                            && !after.starts_with(|ch: char| ch.is_ascii_alphanumeric())
-                    })
-            {
+            // A possessive or measurement inside a quoted assertion can
+            // use the same glyph as its closing quote. Ignore contractions
+            // while looking for a second closer within this passage.
+            let measurement =
+                matches!(c, '\'' | '"') && text[..i].ends_with(|x: char| x.is_ascii_digit());
+            let possessive = matches!(c, '\'' | '’') && text[..i].ends_with(['s', 'S']);
+            if (measurement || possessive) && another_closer(&text[i + c.len_utf8()..], c) {
                 return None;
             }
             closing.pop();
@@ -155,6 +182,11 @@ fn sentences(summary: &str) -> Vec<String> {
             continue;
         }
         let tail = &summary[i + mark.len()..];
+        // Keep punctuation runs together without consuming leading digits
+        // of a decimal in the next sentence.
+        if tail.starts_with(['。', '！', '？', '!', '?']) {
+            continue;
+        }
         if mark.is_ascii() && !tail.is_empty() {
             if !tail.starts_with(char::is_whitespace) {
                 continue;
@@ -184,7 +216,7 @@ fn sentences(summary: &str) -> Vec<String> {
         }
         let end = summary.len() - tail.len();
         let s = summary[start..end].trim();
-        if !s.is_empty() && s.chars().count() <= 160 {
+        if s.chars().any(char::is_alphanumeric) && s.chars().count() <= 160 {
             out.push(s.to_owned());
             if out.len() == 6 {
                 break;
@@ -212,6 +244,31 @@ fn numeric_context(text: &str) -> String {
         .replace('％', "%")
         .replace('／', "/")
         .replace('：', ":")
+}
+
+// A syndicator may renumber list entries. Retain quantitative claims
+// in the headline separately from these ordinal labels.
+fn headline_quantities(title: &str) -> Option<String> {
+    static QUANTITY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        let value = r"[\d零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟萬億]+";
+        // These are explicit quantitative operators. Other editorial
+        // wording is not evidence that the reported quantity changed.
+        let bound = r"(?:[<>≤≥≈]=?|不超过|不少于|至少|至多|超过|不足|低于|高于|大于|小于|约)?";
+        regex::Regex::new(&format!(
+            r"第{value}项|({bound}[正负+-]?[.]?{value}(?:[.,:、~至到点/+-]{value})*[%‰]?(?:[千毫微纳厘公]?米|公斤|千克|克|吨|元|人|个|小时|分钟|秒|°[CF])?)"
+        ))
+        .unwrap()
+    });
+    let title = numeric_context(title);
+    let values: Vec<_> = QUANTITY
+        .captures_iter(&title)
+        .filter_map(|m| m.get(1).map(|n| n.as_str()))
+        .collect();
+    (!values.is_empty()).then(|| key("quantities", &values.join("|")))
+}
+
+fn conflicting_claims(a: &Option<String>, b: &Option<String>) -> bool {
+    a.is_some() && b.is_some() && a != b
 }
 
 fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> Option<Candidate> {
@@ -302,15 +359,21 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
         url.set_query((!kept.is_empty()).then_some(&kept));
     }
     // An identity match alone cannot suppress a change in reported quantities.
-    // Keep the same keys for edits to wording that leave the numbers unchanged.
+    // Compare quantities in rewritten headlines, retaining the original
+    // numeric context in the body for corrections to ranges and limits.
     let summary_revision = numeric_context(&a.summary);
+    let headline = headline_quantities(&title);
     let revision = key(
         "numbers",
-        &format!("{}\0{summary_revision}", numeric_context(&title)),
+        &format!(
+            "{}\0{summary_revision}",
+            headline.as_deref().unwrap_or_default()
+        ),
     );
     let link = key("url", url.as_str());
     let revision = Revision {
         numbers: revision,
+        headline: headline.clone(),
         published,
     };
     let id = key("id", &a.id);
@@ -319,7 +382,7 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
         HistoryKey::Link {
             url: link.clone(),
             id,
-            summary: key("numbers", &summary_revision),
+            summary: key("claims", &summary_revision),
             revision,
         },
         HistoryKey::Title(key("title", &format!("{norm}\0{summary_revision}"))),
@@ -328,7 +391,7 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
     // substantial, complete summaries. Keep punctuation, signs and numbers.
     let summary = compact(&a.summary);
     if summary.chars().filter(|c| c.is_alphanumeric()).count() >= 32 {
-        keys.push(HistoryKey::Summary(key("summary", &summary)));
+        keys.push(HistoryKey::Summary(key("summary", &summary), headline));
     }
     let sentences = sentences(&a.summary);
     Some(Candidate {
@@ -351,6 +414,7 @@ fn duplicate(keys: &[HistoryKey], seen: &HashSet<HistoryKey>) -> bool {
     // seeing either version again is a duplicate, independent of hash order.
     let mut latest = None;
     let mut duplicate_version = false;
+    let mut reprint = false;
     for item in keys {
         for prior in seen {
             let (current, previous, alias) = match (item, prior) {
@@ -371,8 +435,14 @@ fn duplicate(keys: &[HistoryKey], seen: &HashSet<HistoryKey>) -> bool {
                 ) if url == old => (
                     a,
                     b,
-                    id != old_id && a.published == b.published && summary == old_summary,
+                    id != old_id
+                        && summary == old_summary
+                        && !conflicting_claims(&a.headline, &b.headline),
                 ),
+                (Summary(a, n), Summary(b, m)) if a == b && !conflicting_claims(n, m) => {
+                    reprint = true;
+                    continue;
+                }
                 _ => continue,
             };
             if previous.published > current.published {
@@ -391,7 +461,56 @@ fn duplicate(keys: &[HistoryKey], seen: &HashSet<HistoryKey>) -> bool {
     if latest.is_some() {
         return duplicate_version;
     }
-    keys.iter().any(|k| seen.contains(k))
+    reprint || keys.iter().any(|k| seen.contains(k))
+}
+
+// Follow IDs and canonical URLs across renumbering and moves. Only
+// selected stories carry this evidence into Edition; no old text is added.
+fn inherit_sources(a: &mut Candidate, edges: &[(String, String, DateTime<Utc>)]) -> bool {
+    use HistoryKey::*;
+    let mut origins = HashSet::from([key("id", &a.id), a.link.clone()]);
+    loop {
+        let count = origins.len();
+        for (id, url, at) in edges {
+            if origins.contains(id) || origins.contains(url) {
+                if *at > a.published {
+                    return false;
+                }
+                origins.insert(id.clone());
+                origins.insert(url.clone());
+            }
+        }
+        if origins.len() == count {
+            break;
+        }
+    }
+    let Some((summary, revision)) = a.keys.iter().find_map(|k| match k {
+        Link {
+            summary, revision, ..
+        } => Some((summary.clone(), revision.clone())),
+        _ => None,
+    }) else {
+        return false;
+    };
+    for (id, url, at) in edges {
+        if *at >= a.published || !origins.contains(id) {
+            continue;
+        }
+        for evidence in [
+            Id(id.clone(), revision.clone()),
+            Link {
+                id: id.clone(),
+                url: url.clone(),
+                summary: summary.clone(),
+                revision: revision.clone(),
+            },
+        ] {
+            if !a.keys.contains(&evidence) {
+                a.keys.push(evidence);
+            }
+        }
+    }
+    true
 }
 
 pub(super) fn select(
@@ -411,25 +530,27 @@ pub(super) fn select(
         .collect();
     ensure!(!valid.is_empty(), "news_no_valid_candidates");
     let mut candidates: Vec<Candidate> = vec![];
-    let mut newest = std::collections::HashMap::new();
-    for a in &valid {
-        for identity in [&a.id, &a.link] {
-            let latest = newest.entry(identity.clone()).or_insert(a.published);
-            *latest = (*latest).max(a.published);
-        }
-    }
+    let edges: std::collections::BTreeSet<_> = valid
+        .iter()
+        .flat_map(|a| a.keys.iter())
+        .chain(history)
+        .filter_map(|k| match k {
+            HistoryKey::Link {
+                id, url, revision, ..
+            } => Some((id.clone(), url.clone(), revision.published)),
+            _ => None,
+        })
+        .collect();
+    let edges: Vec<_> = edges.into_iter().collect();
     let mut ambiguous = HashSet::new();
-    for a in valid {
-        if a.published < newest[&a.id]
-            || a.published < newest[&a.link]
-            || duplicate(&a.keys, history)
-        {
+    for mut a in valid {
+        if !inherit_sources(&mut a, &edges) || duplicate(&a.keys, history) {
             continue;
         }
         if let Some(prior) = candidates.iter().find(|c| c.id == a.id) {
             // No ordering signal exists for two unseen versions with the
             // same second and supplier ID. Never let page order choose one.
-            if (a.title == prior.title || a.link == prior.link) && a.keys != prior.keys {
+            if !duplicate(&a.keys, &prior.keys.iter().cloned().collect()) {
                 ambiguous.insert(a.id);
             }
         } else {

@@ -9,7 +9,7 @@
 | [供稿](../../runtime/sidecar/src/daily_news/provider.rs)   | 沿用聚合数据 850 列表格式和受限 HTTP 客户端    | 只连接本机回环，逐页复查，异常不启动编辑 |
 | [新闻筛选](../../runtime/sidecar/src/daily_news/editor.rs) | 原字段排除、时效、来源、标题和摘要去重         | 数字更正保留，来源定位不丢失             |
 | [编辑和成稿](../../skills/daily-news/README.md)            | 模拟编辑选择原文，程序复核全部下标、条数和预算 | 两种模板均可出稿，非法选择停止           |
-| [隔离测试](../../runtime/sidecar/src/daily_news/tests.rs)  | 原 12 个场景和 15 个新增场景                   | 每个精确选择器实际运行一次               |
+| [隔离测试](../../runtime/sidecar/src/daily_news/tests.rs)  | 原 12 个场景和 19 个新增场景                   | 每个精确选择器实际运行一次               |
 
 `main.rs` 只在 `cfg(test)`
 编译内容模块。没有生产供稿地址、凭据读取、模型接入、群路由、数据库连接或发送调用。模拟请求仅有供稿和编辑两种路径。校验请求数量及编辑输入字段，来源链接、群目标和管理身份不进入编辑请求。供稿文字和配置偏好属于内容输入，仍需避免填入私密信息。
@@ -87,6 +87,24 @@ f5a00343 的四个新增反例在修复前均失败。补测发现引语后的�
   验证英文引语内部的所有格、外部否定及后续独立句子。不能保证准确解释全部非规范引号及自然语言歧义。
 - [ranges](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5071234301)
   保留数值上下文，区分枚举、范围、单位和限定条件。文字变化可能使带数字的稿件再次进入候选，仍需编辑判断事件是否重复。
+
+## 第四轮远端评审回归
+
+217d4e88 的四项新增反例修改前均失败。补充同一数字改写标题和改写时省略数字的转载对照后，发现初版误将改写当成更正。修复后专项
+`20261228073320-32b952ea8c` 的 31 个内容场景均执行一次，零失败、零跳过。
+
+- [renumber](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5071379506)
+  同链接换编号和换链接换编号时，标题有明确数值冲突的稿件可供编辑选择。条目序号不单独作为数量更正依据。
+- [lineage](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5071379513)
+  模拟同一稿件先换编号再换链接。只有实际被选入成稿的报道才保留已替代的来源依据，不写入落选报道。覆盖乱序、跨批重读和后续更新。
+- [quoted-units](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5071379516)
+  检查英尺、英寸、组合度量及所有格，不能将引语内的单位符号当作闭引号截断否定语。
+- [punctuation](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5071379524)
+  连续标点和句子一起保留。仅有标点的内容没有可摘编句子。
+
+再次独立复审发现，改写转载与原稿时间不同时仍可能被放行，且同秒又改链接和标题会按页序选择，后句的所有格可能影响前句闭引号。三个扩展用例修复前失败。补充单位和比较限定对照，保留原断言。
+`20261228073711-a2c49d427b`
+共 31 项通过，零失败、零跳过。来源判重依赖供稿编号和规范链接确实能标识报道，不能替代真实供稿质量验收。
 
 ## 模拟成稿
 
