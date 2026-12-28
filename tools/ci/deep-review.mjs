@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync, appendFileSync } from "node:fs";
 import { posix, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { changedFiles, git } from "./changed-paths.mjs";
+import { git } from "./changed-paths.mjs";
 import { scope } from "./review-scope.mjs";
 
 const lanes = [
@@ -46,13 +46,15 @@ export function eligible(event, repo) {
   );
 }
 
+const sourceFile = /\.(rs|py|m?js|ts|sql|md)$/;
+
 function permitted(file) {
   return (
     safeText(file) &&
     /^(runtime|workflows|skills|agents|mcp|registry|tools|docs\/(engineering|architecture|product))\//.test(
       file
     ) &&
-    /\.(rs|py|m?js|ts|sql|md)$/.test(file) &&
+    sourceFile.test(file) &&
     !/(^|\/)(\.|reports?\/|logs?\/|sessions?\/|transcripts?\/)|secret|credential|private[-_]key|\.env|[\p{Cc}\p{Cf}]/iu.test(
       file
     )
@@ -71,28 +73,46 @@ function safeText(text) {
   );
 }
 
-const networkModule =
-  /["'`](?:node:)?(?:https?|http2|net|tls|dgram|dns|undici|axios|node-fetch)(?:\/[^"'`\s]*)?["'`]|\b(?:from|import|use)\s+(?:requests|httpx|urllib|aiohttp|reqwest|http)\b/i;
+const networkEntry =
+  /["'`](?:node:)?(?:https?|http2|net|tls|dgram|dns|undici|axios|node-fetch)(?:\/[^"'`\s]*)?["'`]|\b(?:from|import|use)\s+(?:requests|httpx|urllib|aiohttp|reqwest|http)\b|\b(?:WebSocket|EventSource|XMLHttpRequest|WebTransport)\b/i;
+
+// Distinguish absent entries from unreadable ones. Keep directories too: a Git
+// pathspec for a file replaced by a directory would include its descendants.
+function inventory(revision) {
+  const tree = new Map();
+  for (const entry of git("ls-tree", "--full-tree", "-rzt", revision).split("\0")) {
+    if (!entry) continue;
+    const tab = entry.indexOf("\t");
+    if (tab < 0) throw Error("Invalid tree entry");
+    const blob = /^100(?:644|755) blob ([0-9a-f]{40})$/.exec(entry.slice(0, tab));
+    tree.set(entry.slice(tab + 1), blob?.[1] ?? null);
+  }
+  return tree;
+}
+
+function material(tree, path, maxBytes) {
+  if (!permitted(path)) return { reason: "路径不在允许范围" };
+  const oid = tree.get(path);
+  if (!oid) return { reason: "非普通文件" };
+  try {
+    const size = Number(git("cat-file", "-s", oid));
+    if (!Number.isSafeInteger(size) || size > maxBytes) return { reason: "文件超限" };
+    const text = git("cat-file", "blob", oid);
+    return safeText(text) ? { text } : { reason: "内容未通过筛查" };
+  } catch {
+    return { reason: "无法读取完整文件" };
+  }
+}
 
 // Keep the diff and its line ranges together; never validate a finding against an unseen file.
-function change(fork, head, path) {
-  // A hunk may contain a value whose assignment is outside the context window.
-  let network = false;
-  for (const revision of [fork, head]) {
-    const entry = git("--literal-pathspecs", "ls-tree", "-z", revision, "--", path);
-    if (!entry) continue;
-    const blob = /^100(?:644|755) blob ([0-9a-f]{40})\t/.exec(entry);
-    if (!blob || +git("cat-file", "-s", blob[1]) > 2_000_000) return;
-    const text = git("cat-file", "blob", blob[1]);
-    if (!safeText(text)) return;
-    network ||= networkModule.test(text);
-  }
+function change(fork, head, path, network) {
   const diff = git(
     "--literal-pathspecs",
     "diff",
     "--no-ext-diff",
     "--no-textconv",
     "--no-color",
+    "--no-relative",
     "--no-renames",
     "-U8",
     fork,
@@ -143,18 +163,6 @@ function specialtiesFor({ path, diff, network }) {
   )
     matches.add(2);
   return [...matches];
-}
-
-function source(revision, path) {
-  const ref = revision + ":" + path;
-  if (+git("cat-file", "-s", ref) > 160000) return;
-  const text = git("cat-file", "blob", ref);
-  if (text && safeText(text))
-    return {
-      path,
-      text,
-      ranges: [["new", 1, text.replace(/\n$/, "").split("\n").length]],
-    };
 }
 
 const instructions = ([name, , focus]) => `你是只读代码评审员，专项：${name}。${focus}
@@ -209,71 +217,57 @@ function references(head, main, gaps, name) {
   }
 }
 
-// The shared inventory deliberately splits renames. Rejoin them for screening only.
-function screenMoves(fork, head, changes, gaps) {
-  const fields = git(
-    "diff",
-    "--no-ext-diff",
-    "--no-textconv",
-    "--no-relative",
-    "--name-status",
-    "-z",
-    "--find-renames",
-    "--diff-filter=ADR",
-    fork,
-    head,
-    "--"
-  ).split("\0");
-  if (fields.pop() !== "") throw Error("Incomplete move inventory");
-  const allowed = new Set(changes.map((item) => item.path));
-  let unknownSource = false;
-  for (let i = 0; i < fields.length;) {
-    const status = fields[i++],
-      from = fields[i++];
-    if (!from) throw Error("Invalid move inventory");
-    if (status === "D") unknownSource ||= !allowed.has(from);
-    else if (status === "A") continue;
-    else if (/^R\d+$/.test(status)) {
-      const to = fields[i++];
-      if (!to) throw Error("Missing move destination");
-      // Similarity does not prove that the destination received all the content.
-      unknownSource ||= !allowed.has(from) || !allowed.has(to);
-    } else throw Error("Invalid move status");
-  }
-  if (unknownSource) {
-    gaps.push("无法确认删除或重命名材料的去向，全部文件需人工核对");
-    for (const path of allowed) gaps.push(`未发送：${path}`);
-    return [];
-  }
-  return changes;
-}
-
 export function prepare(base, head, limit) {
-  const { all, revision } = scope(base, head);
+  const { all, revision, base: baseSha, head: headSha } = scope(base, head);
   const code = all.filter((p) => !p.endsWith(".md"));
   if (!code.length) return;
-  const fork = git("merge-base", base, head).trim();
-  const gaps = [],
-    candidates = [];
-  for (const { path, regular } of changedFiles(fork, head)) {
-    if (!regular || !permitted(path)) {
-      gaps.push(`未发送：${safeText(path) ? path : "已隐藏敏感路径"}`);
-      continue;
-    }
-    try {
-      const item = change(fork, head, path);
-      if (item) {
-        candidates.push(item);
+  const fork = git("merge-base", baseSha, headSha).trim();
+  const before = inventory(fork),
+    after = inventory(headSha);
+  const changes = [],
+    gaps = [];
+  // Never let rejected paths reach either the temporary plan or a report.
+  const omitted = new Map();
+  const omit = (reason) => omitted.set(reason, (omitted.get(reason) ?? 0) + 1);
+  const finish = (requests) => ({
+    revision,
+    gaps: [...gaps, ...Array.from(omitted, ([reason, n]) => `${reason}：${n} 项`)],
+    requests,
+  });
+  // A source may move into any other edit, regardless of Git similarity scores.
+  const deletion = all.some((path) => !after.has(path));
+  let blocked = false;
+  for (const path of all) {
+    const old = before.has(path) ? material(before, path, 2_000_000) : {};
+    const current = after.has(path) ? material(after, path, 2_000_000) : {};
+    let reason = old.reason || current.reason;
+    if (!reason) {
+      if (before.get(path) && before.get(path) === after.get(path)) {
+        omit("仅元数据变化");
         continue;
       }
-    } catch {
-      /* Oversize or non-UTF-8 Git object. */
+      try {
+        const network =
+          networkEntry.test(old.text ?? "") || networkEntry.test(current.text ?? "");
+        const item = change(fork, headSha, path, network);
+        if (item) {
+          changes.push(item);
+          continue;
+        }
+      } catch {
+        // Git errors can contain private paths. Record only the fixed category.
+      }
+      reason = "差异未通过核验";
     }
-    gaps.push(`无法安全取材：${path}`);
+    omit(reason);
+    blocked ||= before.has(path) || deletion;
   }
-  const changes = screenMoves(fork, head, candidates, gaps);
+  if (blocked) {
+    gaps.push(`无法确认变更材料的去向，全部 ${all.length} 个文件需人工核对`);
+    return finish([]);
+  }
   if (
-    !gaps.length &&
+    !omitted.size &&
     new Set(code.map(packageOf)).size < 2 &&
     !code.some((p) => /^mcp\//.test(p)) &&
     !changes.some((item) => !item.path.endsWith(".md") && specialtiesFor(item).length)
@@ -299,17 +293,13 @@ export function prepare(base, head, limit) {
     const largest = available.indexOf(Math.max(...available));
     const index = preferred >= 0 && available[preferred] >= size ? preferred : largest;
     if (available[index] < size) {
-      gaps.push(`主审超限：${item.path}`);
+      omit("主审超限");
       continue;
     }
     groups[index].push(item);
     available[index] -= size;
   }
-  const tree = git("ls-tree", "-rz", head)
-    .split("\0")
-    .filter((entry) => /^100(644|755) blob /.test(entry))
-    .map((entry) => entry.slice(entry.indexOf("\t") + 1))
-    .filter(permitted);
+  const tree = [...after.keys()].filter((p) => sourceFile.test(p));
   const changed = new Set(all);
   const requests = [];
   for (const [i, primary] of groups.entries()) {
@@ -342,7 +332,7 @@ export function prepare(base, head, limit) {
             !/^(runtime|sidecar|tests|workflows|skills|README)$/.test(x)
         )
     );
-    const refs = references(head, main, gaps, name);
+    const refs = references(headSha, main, gaps, name);
     const linked = (path) =>
       refs.has(path) || path.split(/[/\.]/).some((x) => tokens.has(x));
     for (const item of changes)
@@ -351,7 +341,7 @@ export function prepare(base, head, limit) {
         (linked(item.path) || dirs.has(posix.dirname(item.path))) &&
         !add(related, item)
       )
-        gaps.push(`${name} 关联差异超限：${item.path}`);
+        omit(`${name} 关联差异超限`);
     // Read only regular Git blobs, never paths in a PR checkout. Include full modified files, not duplicate additions.
     const score = (p) => (main.some((f) => f.path === p) ? 0 : refs.has(p) ? 1 : 2);
     for (const path of [...tree].sort((a, b) => score(a) - score(b))) {
@@ -367,13 +357,17 @@ export function prepare(base, head, limit) {
         !(packages.has(packageOf(path)) && path === packageOf(path) + "/README.md")
       )
         continue;
-      try {
-        const item = left > 128 && source(head, path);
-        if (item && add(related, item)) continue;
-      } catch {
-        /* Report missing evidence, not its contents. */
-      }
-      gaps.push(`${name} 关联全文未纳入：${path}`);
+      const { text, reason } = left > 128 ? material(after, path, 160000) : {};
+      if (
+        text &&
+        add(related, {
+          path,
+          text,
+          ranges: [["new", 1, text.replace(/\n$/, "").split("\n").length]],
+        })
+      )
+        continue;
+      omit(`${name} 关联全文未纳入：${reason ?? "为空或超限"}`);
     }
     requests.push({
       name,
@@ -382,7 +376,7 @@ export function prepare(base, head, limit) {
       messages: [system, { role: "user", content: JSON.stringify({ main, related }) }],
     });
   }
-  return { revision, gaps, requests };
+  return finish(requests);
 }
 
 function validText(value) {

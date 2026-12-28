@@ -878,6 +878,8 @@ try {
     const root = process.cwd();
     const simulated = "sampleValueForReviewOnly";
     const assignment = ["API", "KEY"].join("_") + "=" + simulated;
+    const blockedPlans = [],
+      connections = [];
     let plan,
       base,
       head,
@@ -890,6 +892,8 @@ try {
       indexed,
       network,
       aliasOnly,
+      modifiedSource,
+      rejectedName,
       splitMove,
       networkWithRemoval;
     try {
@@ -948,13 +952,20 @@ try {
       );
       assert.equal(plan.requests.flatMap((r) => r.main).length, 5);
       assert.ok(plan.requests.every((r) => r.related.some((f) => f.text === "Rules")));
-      assert.ok(prepare(base, head, 12100).gaps.length >= 5);
+      const overBudget = prepare(base, head, 12100);
+      assert.deepEqual(overBudget.requests, []);
+      assert.deepEqual(overBudget.gaps, ["主审超限：5 项"]);
       fs.symlinkSync("worker.rs", "runtime/test/link.rs");
       fs.writeFileSync("runtime/test/secret.py", "excluded material");
       const prior = snapshot();
-      const excluded = prepare(base, prior, 160000);
-      assert.equal(excluded.gaps.length, 2);
+      const excluded = prepare(head, prior, 160000);
+      assert.deepEqual(
+        excluded.gaps.sort(),
+        ["路径不在允许范围：1 项", "非普通文件：1 项"].sort()
+      );
       assert.ok(!JSON.stringify(excluded.requests).includes("excluded material"));
+      // With a deletion, a rejected addition may also be the other side of a move.
+      blockedPlans.push(prepare(base, prior, 160000));
       for (const id of [1, 2, 3, 4])
         fs.writeFileSync(`runtime/test/worker${id}.rs`, "x".repeat(80000));
       const balanced = prepare(prior, snapshot(), 160000);
@@ -978,10 +989,12 @@ try {
       const beforeGeneric = snapshot();
       const filtered = prepare(withContext, beforeGeneric, 160000);
       assert.ok(filtered.requests.length > 0);
-      assert.ok(filtered.gaps.some((g) => g.includes("guide.md")));
-      assert.ok(filtered.gaps.some((g) => g.includes("README.md")));
-      assert.ok(!JSON.stringify(filtered.requests).includes(simulated));
-      assert.ok(!JSON.stringify(filtered.gaps).includes(simulated));
+      assert.ok(filtered.gaps.includes("内容未通过筛查：2 项"));
+      assert.ok(
+        filtered.gaps.some((g) => g.includes("关联全文未纳入：内容未通过筛查：1 项"))
+      );
+      for (const refused of [simulated, "guide.md", "split.md", "README.md"])
+        assert.ok(!JSON.stringify(filtered).includes(refused));
       fs.writeFileSync("skills/example/index.ts", "export const value = 1;\n");
       const generic = snapshot();
       assert.equal(prepare(beforeGeneric, generic, 160000), undefined);
@@ -1003,14 +1016,18 @@ try {
       const prefix = assignment.split("=")[0] + " = `\n" + "padding\n".repeat(15);
       fs.writeFileSync(distant, prefix + simulated + "`\n");
       const old = snapshot();
-      fs.writeFileSync(distant, prefix + simulated + "Changed`\n");
       fs.writeFileSync(
         "skills/example/command.ts",
         "if (has_access()) fetch('/example');\n"
       );
+      screened = prepare(old, snapshot(), 160000);
+      fs.writeFileSync(distant, prefix + simulated + "Changed`\n");
       const next = snapshot();
-      screened = prepare(old, next, 160000);
-      assert.ok(screened.gaps.some((g) => g.includes(distant)));
+      const unsafe = prepare(old, next, 160000);
+      assert.deepEqual(unsafe.requests, []);
+      assert.ok(unsafe.gaps.includes("内容未通过筛查：1 项"));
+      assert.ok(!JSON.stringify(unsafe).includes(distant));
+      blockedPlans.push(unsafe);
       mixed = screened.requests.find((r) =>
         r.main.some((m) => m.path.endsWith("command.ts"))
       );
@@ -1076,7 +1093,117 @@ try {
         "skills/example/index.ts",
         aliasSource + "  send(options);\n}\n"
       );
-      aliasOnly = prepare(imported, snapshot(), 160000);
+      const beforePath = snapshot();
+      aliasOnly = prepare(imported, beforePath, 160000);
+      const pathExample = "skills/example/transcripts/模拟私聊原话.md";
+      fs.mkdirSync(path.dirname(pathExample), { recursive: true });
+      fs.writeFileSync(pathExample, "mock");
+      fs.writeFileSync("skills/example/worker.ts", "export const retained = false;\n");
+      rejectedName = prepare(beforePath, snapshot(), 160000);
+      fs.writeFileSync("skills/example/index.ts", "export const neutral = true;\n");
+      const beforeSocket = snapshot();
+      let withSocket;
+      for (const kind of [
+        "WebSocket",
+        "EventSource",
+        "XMLHttpRequest",
+        "WebTransport",
+      ]) {
+        fs.writeFileSync("skills/example/index.ts", `new ${kind}(endpoint);\n`);
+        withSocket = snapshot();
+        connections.push(prepare(beforeSocket, withSocket, 160000));
+        const alias =
+          `const Open = globalThis.${kind};\nfunction run() {\n` +
+          "  // context\n".repeat(20);
+        fs.writeFileSync("skills/example/index.ts", alias + "}\n");
+        const declared = snapshot();
+        fs.writeFileSync(
+          "skills/example/index.ts",
+          alias + "  new Open(endpoint);\n}\n"
+        );
+        const invoked = prepare(declared, snapshot(), 160000);
+        assert.ok(!invoked.requests[0].main[0].diff.includes(kind));
+        connections.push(invoked);
+      }
+      fs.writeFileSync("skills/example/index.ts", "export const neutral = true;\n");
+      connections.push(prepare(withSocket, snapshot(), 160000));
+      fs.writeFileSync("skills/example/settings.ts", assignment);
+      fs.writeFileSync("skills/example/provider.ts", "export const label = '';\n");
+      const beforeMove = snapshot();
+      fs.writeFileSync("skills/example/settings.ts", "export const updated = true;\n");
+      fs.writeFileSync(
+        "skills/example/provider.ts",
+        `export const label = '${simulated}';\n`
+      );
+      const afterMove = snapshot();
+      assert.deepEqual(
+        execFileSync("git", ["diff", "--name-status", beforeMove, afterMove], {
+          encoding: "utf8",
+        })
+          .trim()
+          .split("\n")
+          .map((x) => x[0]),
+        ["M", "M"]
+      );
+      modifiedSource = prepare(beforeMove, afterMove, 160000);
+      assert.ok(modifiedSource.gaps.includes("内容未通过筛查：1 项"));
+      fs.writeFileSync(pathExample, "updated");
+      fs.writeFileSync("skills/example/worker.ts", "export const retained = true;\n");
+      const changedPrivate = snapshot();
+      blockedPlans.push(prepare(afterMove, changedPrivate, 160000));
+      fs.unlinkSync("runtime/test/link.rs");
+      fs.writeFileSync("runtime/test/link.rs", "regular file\n");
+      fs.writeFileSync("skills/example/worker.ts", "export const retained = false;\n");
+      const changedType = snapshot();
+      const typePlan = prepare(changedPrivate, changedType, 160000);
+      assert.ok(typePlan.gaps.includes("非普通文件：1 项"));
+      blockedPlans.push(typePlan);
+
+      // Mode changes carry no text hunk. Check both blobs, but keep independent coverage.
+      fs.mkdirSync("skills/limits");
+      fs.writeFileSync("skills/limits/entry.ts", "export const label = 1;\n");
+      fs.symlinkSync("entry.ts", "skills/limits/README.md");
+      fs.writeFileSync("skills/limits/test.ts", "x".repeat(160000));
+      fs.writeFileSync("skills/limits/tests.ts", "x".repeat(160001));
+      fs.writeFileSync("skills/limits/invalid.ts", Buffer.from([0xff]));
+      fs.writeFileSync("skills/limits/at.ts", "a".repeat(2_000_000));
+      fs.writeFileSync("skills/limits/over.ts", "b".repeat(2_000_001));
+      execFileSync("git", ["config", "--local", "core.filemode", "true"]);
+      const limits = snapshot();
+      fs.chmodSync("skills/limits/entry.ts", 0o755);
+      fs.writeFileSync("skills/limits/provider.ts", "fetch(endpoint);\n");
+      const modeHead = snapshot();
+      assert.match(
+        execFileSync("git", ["diff", "--summary", limits, modeHead], {
+          encoding: "utf8",
+        }),
+        /mode change 100644 => 100755 skills\/limits\/entry\.ts/
+      );
+      const mode = prepare(limits, modeHead, 160000);
+      assert.equal(mode.requests.length, 1);
+      assert.ok(mode.gaps.includes("仅元数据变化：1 项"));
+      assert.ok(mode.gaps.some((g) => g.includes("关联全文未纳入：非普通文件：1 项")));
+      assert.ok(mode.gaps.some((g) => g.includes("关联全文未纳入：文件超限：3 项")));
+      assert.ok(mode.gaps.some((g) => g.includes("关联全文未纳入：为空或超限：1 项")));
+      assert.ok(
+        mode.gaps.some((g) => g.includes("关联全文未纳入：无法读取完整文件：1 项"))
+      );
+      assert.doesNotMatch(JSON.stringify(mode), /README\.md|invalid\.ts|tests?\.ts/);
+      fs.writeFileSync("skills/limits/at.ts", "updated\n");
+      const atLimit = snapshot();
+      const large = prepare(limits, atLimit, 160000);
+      assert.equal(large.requests.length, 1);
+      assert.ok(large.gaps.includes("主审超限：1 项"));
+      fs.writeFileSync("skills/limits/over.ts", "updated\n");
+      const overLimit = snapshot();
+      const oversize = prepare(limits, overLimit, 160000);
+      assert.ok(oversize.gaps.includes("文件超限：1 项"));
+      blockedPlans.push(oversize);
+      fs.writeFileSync("skills/limits/invalid.ts", "updated\n");
+      fs.writeFileSync("skills/limits/provider.ts", "fetch(other);\n");
+      const unreadable = prepare(overLimit, snapshot(), 160000);
+      assert.ok(unreadable.gaps.includes("无法读取完整文件：1 项"));
+      blockedPlans.push(unreadable);
     } finally {
       process.chdir(root);
     }
@@ -1097,7 +1224,26 @@ try {
         ...overrides,
       });
     const bodies = [];
+    const privacyResult = await review(rejectedName, settings, async (_, options) => {
+      bodies.push(options.body);
+      return response({ checked: [], gaps: [], findings: [] });
+    });
+    const privacyOutput = render(privacyResult, [], head, "run");
+    assert.ok(bodies.length && privacyOutput.incomplete);
+    assert.deepEqual(rejectedName.gaps, [
+      "路径不在允许范围：1 项",
+      "执行与持久化 关联全文未纳入：内容未通过筛查：3 项",
+    ]);
+    assert.ok(bodies.some((body) => body.includes("retained")));
+    assert.doesNotMatch(
+      JSON.stringify([bodies, rejectedName, privacyResult, privacyOutput]),
+      /模拟私聊原话|\/config[0-2]\.ts|sampleValueForReviewOnly/
+    );
+    bodies.length = 0;
     for (const change of [
+      modifiedSource,
+      ...blockedPlans,
+      ...connections,
       splitMove,
       moved,
       rewritten,
@@ -1113,7 +1259,8 @@ try {
         requests.push(options.body);
         return response({ checked: [], gaps: [], findings: [] });
       });
-      if (change === network || change === networkWithRemoval || change === aliasOnly) {
+      if ([network, networkWithRemoval, aliasOnly, ...connections].includes(change)) {
+        assert.equal(requests.length, 1);
         const main = JSON.parse(JSON.parse(requests[0]).messages[1].content).main;
         if (change === aliasOnly) assert.doesNotMatch(main[0].diff, /node:https/);
         assert.deepEqual(
@@ -1128,9 +1275,14 @@ try {
       );
       if (change === indexed) {
         assert.ok(requests.some((body) => body.includes("retained")));
-        assert.equal(change.gaps.filter((g) => g.includes("/config")).length, 3);
+        assert.ok(change.gaps.includes("内容未通过筛查：3 项"));
+        assert.doesNotMatch(JSON.stringify(change), /\/config[0-2]\.ts/);
       } else {
         assert.equal(requests.length, 0);
+        assert.doesNotMatch(
+          JSON.stringify(change),
+          /模拟私聊原话|sampleValueForReviewOnly/
+        );
         assert.ok(change.gaps.some((g) => g.includes("人工核对")));
       }
     }
@@ -1307,11 +1459,18 @@ try {
         return Response.json({model:'gpt-6.3-astra',choices:[{finish_reason:'stop',message:{content:JSON.stringify({checked,findings:[],gaps:[]})}}]});
       };`
     );
-    for (const test of ["current", "failure", "stale", "docs"]) {
+    for (const test of ["current", "failure", "stale", "docs", "privacy", "blocked"]) {
       const temp = fs.mkdtempSync(path.join(scratch, "entry-"));
       const eventPath = path.join(temp, "event.json");
       const input = structuredClone(event);
       if (test === "docs") input.pull_request.head.sha = docsHead;
+      const fixture = { privacy: rejectedName, blocked: modifiedSource }[test];
+      if (fixture) {
+        const [from, to] = fixture.revision.split("..");
+        execFileSync("git", ["switch", "--detach", "-q", from], { cwd });
+        input.pull_request.base.sha = from;
+        input.pull_request.head.sha = to;
+      }
       fs.writeFileSync(eventPath, JSON.stringify(input));
       const result = spawnSync("bash", ["-e", "-c", runDeep.run], {
         cwd,
@@ -1344,7 +1503,8 @@ try {
         );
         continue;
       }
-      const ok = test === "current";
+      const ok = test === "current" || !!fixture;
+      const expectedCalls = fixture ? (test === "blocked" ? 0 : 1) : 4;
       assert.equal(result.status, ok ? 0 : 1, result.stderr);
       assert.deepEqual(
         fs.readFileSync(path.join(temp, "calls"), "utf8").trim().split("\n"),
@@ -1352,15 +1512,38 @@ try {
           "prepare",
           "current",
           "github",
-          ...(ok ? ["review", ...Array(4).fill("model")] : []),
+          ...(ok ? ["review", ...Array(expectedCalls).fill("model")] : []),
         ]
       );
       const resultFile = path.join(temp, "deep-51-1.json");
       assert.equal(fs.existsSync(resultFile), ok);
-      if (ok)
-        assert.ok(
-          !render(JSON.parse(fs.readFileSync(resultFile)), [], head, "run").incomplete
-        );
+      if (!ok) continue;
+      const stored = JSON.parse(fs.readFileSync(resultFile));
+      if (!fixture) {
+        assert.ok(!render(stored, [], head, "run").incomplete);
+        continue;
+      }
+      const output = [];
+      await assert.rejects(
+        publish(
+          stored,
+          input,
+          settings,
+          async (route, method, body) => {
+            if (method) return output.push(body);
+            return route === "pulls/7" ? input.pull_request : [];
+          },
+          (text) => output.push(text)
+        ),
+        /Partial deep review/
+      );
+      assert.equal(output.length, 2);
+      for (const text of output)
+        assert.match(text, test === "blocked" ? /人工核对/ : /路径不在允许范围：1 项/);
+      assert.doesNotMatch(
+        JSON.stringify([fs.readFileSync(resultFile + ".plan", "utf8"), stored, output]),
+        /模拟私聊原话|sampleValueForReviewOnly|skills\/example\/settings\.ts/
+      );
     }
     let sent = 0;
     const countSend = async () => {
