@@ -3643,6 +3643,8 @@ class QiWeAdapter(BasePlatformAdapter):
                     data=payload,
                     allow_redirects=False,
                 ) as response:
+                    if not 200 <= response.status < 300:
+                        return unknown
                     if any(value.strip().lower() != "identity"
                            for value in response.headers.getall("Content-Encoding", [])):
                         return unknown

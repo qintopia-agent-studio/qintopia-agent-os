@@ -1390,7 +1390,20 @@ mod tests {
             let url = Url::parse(&format!("http://{}/send", entry.local_addr().unwrap())).unwrap();
             let other = target.local_addr().unwrap();
             let server = std::thread::spawn(move || {
-                let (mut stream, _) = entry.accept().unwrap();
+                entry.set_nonblocking(true).unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match entry.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                && std::time::Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("expected initial QiWe request: {error}"),
+                    }
+                };
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();

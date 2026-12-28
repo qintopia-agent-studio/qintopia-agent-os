@@ -20,6 +20,13 @@ class TextTransportTests(unittest.TestCase):
             async def receive(request):
                 self.assertEqual(request.headers.get("Accept-Encoding"), "identity")
                 calls.append((request.path, (await request.json())["method"]))
+                if status == 503:
+                    # A known HTTP failure must not wait for the end of a chunked body.
+                    wait_for_client = release
+                    response = web.StreamResponse(status=503)
+                    await response.prepare(request)
+                    await wait_for_client.wait()
+                    return response
                 if status == 200:
                     import gzip
                     receipt = json.dumps({"code": 0, "data": {"isSendSuccess": 1}}).encode()
@@ -44,7 +51,11 @@ class TextTransportTests(unittest.TestCase):
                     body = adapter._build_send_body("42", "早安", guid="g", is_group=group)
                     for status in (307, 308, 503, 200, 201):
                         calls.clear()
-                        result = await adapter._post_qiwe_body(body)
+                        release = asyncio.Event()
+                        try:
+                            result = await asyncio.wait_for(adapter._post_qiwe_body(body), timeout=3)
+                        finally:
+                            release.set()
                         self.assertEqual(calls, [("/original", body["method"])])
                         self.assertIs(result.retryable, False)
                         if status == 201:
