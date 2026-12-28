@@ -542,8 +542,9 @@ fn corrections_survive_shared_headlines_ids_and_links() -> Result<()> {
         ));
         r
     };
-    let select =
-        |rows: &[Value], history: &HashSet<String>| editor::select(rows, &s, now(), day(), history);
+    let select = |rows: &[Value], history: &HashSet<HistoryKey>| {
+        editor::select(rows, &s, now(), day(), history)
+    };
     let first = row(1, "120");
     let choices = select(std::slice::from_ref(&first), &HashSet::new())?;
     let original = editor::render(None, &s, day(), &choices, json!({"items":[pick(1)]}))?;
@@ -612,5 +613,116 @@ fn article_query_bytes_survive_tracking_removal() -> Result<()> {
     let next = editor::select(&[copy, b], &s, now(), day(), &history)?;
     assert_eq!(json!(next)[0]["id"], "n2");
     assert_eq!(next.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn possessives_do_not_hide_english_sentences() -> Result<()> {
+    let s = Settings::default();
+    let second = "The team repeated the experiment using several independent instruments.";
+    let third = "Reviewers checked all the measurements against the published results.";
+    for first in [
+        "The researchers' measurements confirmed the initial result.",
+        "The researchers’ measurements confirmed the initial result.",
+        "The children's measurements confirmed the initial result.",
+        "The claim 'Approved!' is incorrect.",
+        "The claim ‘Approved!’ is incorrect.",
+        "The team recorded 6' 2\" for the maximum height.",
+    ] {
+        let mut row = article(1);
+        let summary = format!("{first} {second} {third}");
+        assert!(summary.chars().count() > 160);
+        row["summary"] = json!(summary);
+        let choices = editor::select(&[row], &s, now(), day(), &HashSet::new())?;
+        assert_eq!(
+            json!(choices)[0]["sentences"],
+            json!([first, second, third])
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn revised_headlines_and_chinese_numbers_survive_history() -> Result<()> {
+    let s = Settings::default();
+    for (field, before, after) in [
+        ("title", "120", "102"),
+        ("title", "+5%", "-5%"),
+        ("title", "1.5", "15"),
+        ("summary", "一百二十", "一百零二"),
+        ("summary", "负三点五", "正三点五"),
+        ("summary", "120", "102"),
+        ("title", "一百二十", "一百零二"),
+    ] {
+        for description in [
+            "详情以预约页面为准。",
+            "本周起市图书馆开放公共阅览室预约，未成年人需由家长陪同。详情以当日预约页面为准。",
+        ] {
+            let row = |n: &str, t: &str| {
+                let mut r = article(1);
+                r["title"] = json!("市图书馆公布预约安排");
+                r["summary"] = json!(description);
+                r["publish_date"] = json!(format!("2026-12-28 07:{t}:00"));
+                r[field] = json!(format!("图书馆开放 {n} 个预约名额"));
+                r
+            };
+            let old = row(before, "10");
+            let new = row(after, "15");
+            let c = editor::select(
+                std::slice::from_ref(&old),
+                &s,
+                now(),
+                day(),
+                &HashSet::new(),
+            )?;
+            let history = editor::render(None, &s, day(), &c, json!({"items":[pick(1)]}))?
+                .keys
+                .into_iter()
+                .collect();
+            for batch in [
+                vec![new.clone()],
+                vec![old.clone(), new.clone()],
+                vec![new.clone(), old.clone()],
+            ] {
+                let next = editor::select(&batch, &s, now(), day(), &history)?;
+                let edition = editor::render(None, &s, day(), &next, json!({"items":[pick(1)]}))?;
+                assert!(edition.text.contains(after));
+                let seen = edition.keys.into_iter().collect();
+                assert!(
+                    editor::select(&[old.clone(), new.clone()], &s, now(), day(), &seen).is_err()
+                );
+                assert!(
+                    editor::select(std::slice::from_ref(&old), &s, now(), day(), &seen).is_err()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_latest_source_version_supersedes_previous_ids() -> Result<()> {
+    let s = Settings::default();
+    let mut old = article(1);
+    old["title"] = json!("市图书馆公布预约安排");
+    old["summary"] = json!("开放 120 个名额。");
+    let mut new = old.clone();
+    new["id"] = json!("n2");
+    new["url"] = json!("https://example.invalid/n/1?utm_source=test");
+    new["summary"] = json!("开放 102 个名额。");
+    new["publish_date"] = json!("2026-12-28 07:20:00");
+    for batch in [
+        vec![old.clone(), new.clone()],
+        vec![new.clone(), old.clone()],
+    ] {
+        let next = editor::select(&batch, &s, now(), day(), &HashSet::new())?;
+        assert_eq!(next.len(), 1);
+        assert!(editor::render(None, &s, day(), &next, json!({"items":[pick(1)]})).is_err());
+        let edition = editor::render(None, &s, day(), &next, json!({"items":[pick(2)]}))?;
+        assert!(edition.text.contains("102 个名额"));
+        let history = edition.keys.into_iter().collect();
+        assert!(editor::select(&batch, &s, now(), day(), &history).is_err());
+        assert!(editor::select(std::slice::from_ref(&old), &s, now(), day(), &history).is_err());
+    }
     Ok(())
 }

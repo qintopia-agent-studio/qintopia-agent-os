@@ -9,7 +9,7 @@
 | [供稿](../../runtime/sidecar/src/daily_news/provider.rs)   | 沿用聚合数据 850 列表格式和受限 HTTP 客户端    | 只连接本机回环，逐页复查，异常不启动编辑 |
 | [新闻筛选](../../runtime/sidecar/src/daily_news/editor.rs) | 原字段排除、时效、来源、标题和摘要去重         | 数字更正保留，来源定位不丢失             |
 | [编辑和成稿](../../skills/daily-news/README.md)            | 模拟编辑选择原文，程序复核全部下标、条数和预算 | 两种模板均可出稿，非法选择停止           |
-| [隔离测试](../../runtime/sidecar/src/daily_news/tests.rs)  | 原 12 个场景和 8 个新增场景                    | 每个精确选择器实际运行一次               |
+| [隔离测试](../../runtime/sidecar/src/daily_news/tests.rs)  | 原 12 个场景和 11 个新增场景                   | 每个精确选择器实际运行一次               |
 
 `main.rs` 只在 `cfg(test)`
 编译内容模块。没有生产供稿地址、凭据读取、模型接入、群路由、数据库连接或发送调用。模拟请求仅有供稿和编辑两种路径。校验请求数量及编辑输入字段，来源链接、群目标和管理身份不进入编辑请求。供稿文字和配置偏好属于内容输入，仍需避免填入私密信息。
@@ -58,6 +58,20 @@ samples 补充正常稿件、异常 HTTP、业务拒绝、重复键、格式变�
   摘要数值参与编号、标题及链接去重。同批同编号只保留最新有效稿，时间相同且同标题取最后一条。不同编号允许编辑择一。覆盖原稿、转载、更正和跨期重读。
 - [url-bytes](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5070951326)
   只解码参数名识别跟踪参数。其余查询参数按原始编码区分，来源展示保持完整。
+
+## 第二轮远端评审回归
+
+41352408 上新增三项反例均失败，同组原 14 项通过。初次修正使 url-bytes 中同一发布时间、相同链接及摘要的换编号转载再次入选。统一同批及跨期判定，保留原断言。专项
+`20261228064933-d03974d6da` 共 23 次通过，零失败、零跳过。
+
+- [possessives](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5071086249)
+  修复新增引号判断对词尾撇号的误判，覆盖直弯撇号、成对单引号及长度单位。
+- [revisions](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5071086235)
+  数值依据同时取自标题和摘要。覆盖常见中文数字、正负和小数。保留长摘要转载判断。数字及断句规则不证明所有自然语言表达等价或事实属实。
+- [latest](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5071086242)
+  供稿编号或规范链接存在明确的新旧版本时，先排除过时版本，防止编辑选择旧稿。覆盖两种输入次序、历史重读、旧稿单独再次出现。
+
+P1 的 HistoryKey 仅表示内存中的来源、发布时间、数值及转载依据。P4 需要验证持久化往返和发布前复核采用相同判定，不能照搬旧版扁平字符串求交。未改数据库和执行入口。
 
 ## 模拟成稿
 

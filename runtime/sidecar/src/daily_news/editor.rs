@@ -34,7 +34,9 @@ pub(super) struct Candidate {
     #[serde(skip)]
     source: String,
     #[serde(skip)]
-    keys: Vec<String>,
+    keys: Vec<HistoryKey>,
+    #[serde(skip)]
+    link: String,
     #[serde(skip)]
     published: DateTime<Utc>,
 }
@@ -103,6 +105,13 @@ fn sentence_marks(text: &str) -> impl Iterator<Item = (usize, &str)> {
         }
         if closing.last() == Some(&c) {
             closing.pop();
+            return None;
+        }
+        // An apostrophe after a word (researchers') and an inch/foot
+        // mark after a number do not open a quotation.
+        if (c == '\'' && text[..i].ends_with(|ch: char| ch.is_ascii_alphanumeric()))
+            || (c == '"' && text[..i].ends_with(|ch: char| ch.is_ascii_digit()))
+        {
             return None;
         }
         match c {
@@ -175,7 +184,9 @@ fn sentences(summary: &str) -> Vec<String> {
 
 fn quantities(text: &str) -> String {
     static NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"[+-]?(?:\d+(?:[.,]\d+)*|\.\d+)[%‰]?").unwrap()
+        regex::Regex::new(
+            r"[正负+-]?(?:\d+(?:[.,]\d+)*|\.\d+|[零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟萬億]+)[%‰]?"
+        ).unwrap()
     });
     let normalized = compact(text)
         .replace('＋', "+")
@@ -278,18 +289,32 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
     }
     // An identity match alone cannot suppress a change in reported quantities.
     // Keep the same keys for edits to wording that leave the numbers unchanged.
-    let revision = quantities(&a.summary);
-    let identity = |kind, value: &str| key(kind, &format!("{value}\0{revision}"));
+    let summary_revision = quantities(&a.summary);
+    let revision = key(
+        "numbers",
+        &format!("{}\0{summary_revision}", quantities(&title)),
+    );
+    let link = key("url", url.as_str());
+    let revision = Revision {
+        numbers: revision,
+        published,
+    };
+    let id = key("id", &a.id);
     let mut keys = vec![
-        identity("id", &a.id),
-        identity("title", &norm),
-        identity("url", url.as_str()),
+        HistoryKey::Id(id.clone(), revision.clone()),
+        HistoryKey::Link {
+            url: link.clone(),
+            id,
+            summary: key("numbers", &summary_revision),
+            revision,
+        },
+        HistoryKey::Title(key("title", &format!("{norm}\0{summary_revision}"))),
     ];
     // A syndicated story can change its ID, title and URL. Compare only
     // substantial, complete summaries. Keep punctuation, signs and numbers.
     let summary = compact(&a.summary);
     if summary.chars().filter(|c| c.is_alphanumeric()).count() >= 32 {
-        keys.push(key("summary", &summary));
+        keys.push(HistoryKey::Summary(key("summary", &summary)));
     }
     let sentences = sentences(&a.summary);
     Some(Candidate {
@@ -298,8 +323,57 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
         sentences,
         source,
         keys,
+        link,
         published,
     })
+}
+
+// A newer publication on the same source supersedes older versions, even
+// if the newer one has already appeared. A different source can still
+// syndicate the complete summary under an unrelated headline.
+fn duplicate(keys: &[HistoryKey], seen: &HashSet<HistoryKey>) -> bool {
+    use HistoryKey::*;
+    let mut same_source = false;
+    let mut reprint = false;
+    for item in keys {
+        for prior in seen {
+            let (current, previous) = match (item, prior) {
+                (Id(id, a), Id(old, b)) if id == old => (a, b),
+                (
+                    Link {
+                        url,
+                        id,
+                        summary,
+                        revision: a,
+                    },
+                    Link {
+                        url: old,
+                        id: old_id,
+                        summary: old_summary,
+                        revision: b,
+                    },
+                ) if url == old => {
+                    // Changing an ID on the same publication, without an
+                    // updated summary, is a copy rather than a later version.
+                    if id != old_id && a.published == b.published && summary == old_summary {
+                        return true;
+                    }
+                    (a, b)
+                }
+                (Title(a), Title(b)) if a == b => return true,
+                (Summary(a), Summary(b)) if a == b => {
+                    reprint = true;
+                    continue;
+                }
+                _ => continue,
+            };
+            if current.published < previous.published || current.numbers == previous.numbers {
+                return true;
+            }
+            same_source = true;
+        }
+    }
+    reprint && !same_source
 }
 
 pub(super) fn select(
@@ -307,31 +381,40 @@ pub(super) fn select(
     s: &Settings,
     now: DateTime<Utc>,
     day: NaiveDate,
-    history: &HashSet<String>,
+    history: &HashSet<HistoryKey>,
 ) -> Result<Vec<Candidate>> {
     s.validate()?;
     let mut seen = history.clone();
-    // The editor addresses a story by supplier ID. Pick its latest version
-    // before consulting history so an older copy cannot resurface.
+    // At most two pages of 20. Compare both stable identities before
+    // filtering history or choosing one row for a repeated supplier ID.
+    let valid: Vec<_> = raw
+        .iter()
+        .filter_map(|r| candidate(r, s, now, day))
+        .collect();
+    ensure!(!valid.is_empty(), "news_no_valid_candidates");
     let mut candidates: Vec<Candidate> = vec![];
-    for item in raw {
-        let Some(a) = candidate(item, s, now, day) else {
+    let mut newest = std::collections::HashMap::new();
+    for a in &valid {
+        for identity in [&a.id, &a.link] {
+            let latest = newest.entry(identity.clone()).or_insert(a.published);
+            *latest = (*latest).max(a.published);
+        }
+    }
+    for a in valid {
+        if a.published < newest[&a.id] || a.published < newest[&a.link] {
             continue;
-        };
+        }
         if let Some(prior) = candidates.iter_mut().find(|c| c.id == a.id) {
-            // For a tie keep the last update of the same headline.
-            if a.published > prior.published
-                || (a.published == prior.published && a.title == prior.title)
-            {
+            // Same second and same ID: only a single choice can be addressed.
+            if a.title == prior.title || a.link == prior.link {
                 *prior = a;
             }
         } else {
             candidates.push(a);
         }
     }
-    ensure!(!candidates.is_empty(), "news_no_valid_candidates");
     candidates.retain(|a| {
-        if a.keys.iter().any(|k| seen.contains(k)) {
+        if duplicate(&a.keys, &seen) {
             return false;
         }
         seen.extend(a.keys.iter().cloned());

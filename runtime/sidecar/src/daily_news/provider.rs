@@ -204,7 +204,7 @@ async fn produce_with(
     s: Settings,
     clock: impl FnOnce() -> DateTime<Utc>,
     day: NaiveDate,
-    history: HashSet<String>,
+    history: HashSet<HistoryKey>,
     preview_chars: Option<usize>,
     gate: &mut impl RequestGate,
 ) -> Result<Edition> {

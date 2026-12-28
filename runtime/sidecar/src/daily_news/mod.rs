@@ -144,10 +144,30 @@ impl RequestEnd {
     }
 }
 
+// Content evidence only. A source can publish multiple dated revisions.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum HistoryKey {
+    Id(String, Revision),
+    Link {
+        url: String,
+        id: String,
+        summary: String,
+        revision: Revision,
+    },
+    Title(String),
+    Summary(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Revision {
+    numbers: String,
+    published: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Edition {
     pub text: String,
-    pub keys: Vec<String>,
+    pub keys: Vec<HistoryKey>,
     pub oldest: DateTime<Utc>,
 }
 
