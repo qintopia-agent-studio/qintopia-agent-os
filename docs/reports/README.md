@@ -1,5 +1,7 @@
 # Reports
 
+- [2026-12-28 QiWe 文字投递 P0 验证与边界](2026-12-28-qiwe-text-p0.md)
+
 - [2026-12-27 业务测试耗时与隔离](2026-12-27-business-runner.md)
 
 - [2026-12-26 PR-Agent 评审模型适配](2026-12-26-pr-agent-sol.md)

@@ -98,6 +98,14 @@ P0.2 在 [Python](../text_delivery.py) 与
 `cargo test --manifest-path runtime/sidecar/Cargo.toml qiwe_text_protocol::tests`
 回放同一批样例。其他文字路径按各自的接入记录核对。使用既有测试验证异常、撤权、重启和回退。真实模型结合模拟渠道验证表达变化、工具选择、改口与受控执行。生产启用和收件验证单独记录。
 
+## 验证环境
+
+`pnpm test:business -- --scenario qiwe/parser-contract`
+按已登记的边界模拟 HTTP 客户端，在没有 `aiohttp`
+的业务测试环境中也验证首个响应、单次提交、回执上限和连接错误。安装网关已有依赖 `aiohttp`
+后再运行 `pnpm test:qiwe`，检查 [回环传输](../tests/test_text_transport.py)
+和活动提醒回执落账。两项证据分别记录，未实际执行回环用例时不得计为通过。
+
 ## P0.3 发送入口
 
 [二花网关](../adapter.py) 的群消息与私聊保留原目标校验、提及和引用。网关内部的

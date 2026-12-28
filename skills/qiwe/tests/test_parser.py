@@ -8,7 +8,7 @@ import tempfile
 import time
 from types import ModuleType
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
@@ -83,54 +83,42 @@ class TextDeliveryContractTests(unittest.TestCase):
             post.assert_not_called()
             self.assertFalse(_DIRECT_TOOL_SEEN)
 
-    @unittest.skipUnless(adapter_module.AIOHTTP_AVAILABLE, "requires aiohttp for loopback transport")
     def test_text_client_does_not_replay_redirects(self):
-        async def run():
-            from aiohttp import web
-
-            calls = []
-            status = 307
-
-            async def receive(request):
-                self.assertEqual(request.headers.get("Accept-Encoding"), "identity")
-                calls.append((request.path, (await request.json())["method"]))
-                if status == 200:
-                    import gzip
-                    receipt = json.dumps({"code": 0, "data": {"isSendSuccess": 1}}).encode()
-                    return web.Response(body=gzip.compress(receipt), headers={"Content-Encoding": "gzip"})
-                return web.json_response(
-                    {"code": 0, "data": {"isSendSuccess": 1, "msgServerId": 7}},
-                    headers={"Location": "/other"}, status=status if request.path == "/original" else 200,
-                )
-
-            app = web.Application()
-            app.router.add_post("/original", receive)
-            app.router.add_post("/other", receive)
-            runner = web.AppRunner(app)
-            await runner.setup()
-            try:
-                site = web.TCPSite(runner, "127.0.0.1", 0)
-                await site.start()
-                url = f"http://127.0.0.1:{runner.addresses[0][1]}/original"
-                adapter = QiWeAdapter(type("Config", (), {"extra": {}})())
-                adapter.qiwe.api_url, adapter.qiwe.token, adapter.qiwe.send_enabled = url, "simulated", True
-                for group in (True, False):
-                    body = adapter._build_send_body("42", "早安", guid="g", is_group=group)
-                    for status in (307, 308, 503, 200, 201):
-                        calls.clear()
-                        result = await adapter._post_qiwe_body(body)
-                        self.assertEqual(calls, [("/original", body["method"])])
-                        self.assertIs(result.retryable, False)
-                        if status == 201:
-                            self.assertTrue(result.success)
-                            self.assertEqual(result.raw_response["data"]["msgServerId"], "7")
-                        else:
-                            self.assertFalse(result.success)
-                            self.assertEqual(result.raw_response, {"outcome": "unknown"})
-            finally:
-                await runner.cleanup()
-
-        asyncio.run(run())
+        # The registered parser scenario has a simulated network boundary.
+        # Also run test_text_transport.py with the actual client on loopback.
+        sender = QiWeAdapter(type("Config", (), {"extra": {}})())
+        sender.qiwe.api_url, sender.qiwe.send_enabled, sender.qiwe.token = "http://simulated.invalid", True, "simulated"
+        raw = b'{"code":0,"data":{"isSendSuccess":1,"msgServerId":7}}'
+        for group in (True, False):
+            body = sender._build_send_body("42", "早安", guid="g", is_group=group)
+            for status, encoding, payload, accepted in (
+                (307, [], raw, False), (308, [], raw, False), (503, [], raw, False),
+                (200, ["gzip"], raw, False), (201, ["identity"], raw, True),
+                (200, [], raw.replace(b'"code":0', b'"code":1,"code":0'), False),
+                (200, [], raw + b" " * 65536, False),
+            ):
+                response = MagicMock(status=status)
+                response.headers.getall.return_value = encoding
+                response.content.iter_chunked.return_value.__aiter__.return_value = [payload[:7], payload[7:]]
+                with self.subTest(group=group, status=status, encoding=encoding), \
+                     patch.object(adapter_module, "ClientTimeout"), \
+                     patch.object(adapter_module, "ClientSession") as session:
+                    post = MagicMock()
+                    session.return_value.__aenter__.return_value.post = post
+                    post.return_value.__aenter__.return_value = response
+                    result = asyncio.run(sender._post_qiwe_body(body))
+                    post.assert_called_once()
+                    self.assertEqual(post.call_args.args, (sender.qiwe.api_url,))
+                    self.assertEqual(json.loads(post.call_args.kwargs["data"]), body)
+                    self.assertIs(post.call_args.kwargs["allow_redirects"], False)
+                    self.assertEqual(post.call_args.kwargs["headers"]["Accept-Encoding"], "identity")
+                    self.assertIs(session.call_args.kwargs["auto_decompress"], False)
+                    self.assertFalse(result.retryable)
+                    self.assertIs(result.success, accepted)
+                    if accepted:
+                        self.assertEqual(result.message_id, "7")
+                    else:
+                        self.assertEqual(result.raw_response, {"outcome": "unknown"})
 
     def test_shared_text_contract(self):
         from text_delivery import build_text_request, parse_text_response
@@ -4020,21 +4008,27 @@ class QiWeParserTests(unittest.TestCase):
                 self.assertEqual(duplicate["outcome"], "unknown")
                 post.assert_awaited_once()
 
-    @unittest.skipUnless(adapter_module.AIOHTTP_AVAILABLE, "requires aiohttp for loopback transport")
     def test_text_connection_failure_precedes_submission(self):
-        import socket
+        class ConnectionSetupError(Exception):
+            pass
 
-        adapter = QiWeAdapter(type("Config", (), {"extra": {}})())
-        adapter.qiwe.token, adapter.qiwe.send_enabled = "simulated", True
-        with socket.socket() as closed:
-            closed.bind(("127.0.0.1", 0))  # Bound but deliberately not listening.
-            adapter.qiwe.api_url = f"http://127.0.0.1:{closed.getsockname()[1]}/refused"
-            for group in (True, False):
-                result = asyncio.run(adapter._post_qiwe_body(
-                    adapter._build_send_body("42", "通知", guid="g", is_group=group)))
-                self.assertFalse(result.success)
-                self.assertFalse(result.retryable)
-                self.assertEqual(result.raw_response, {"outcome": "not_submitted"})
+        sender = QiWeAdapter(type("Config", (), {"extra": {}})())
+        sender.qiwe.send_enabled, sender.qiwe.token = True, "simulated"
+        for group in (True, False):
+            body = sender._build_send_body("42", "早安", guid="g", is_group=group)
+            for error, outcome in ((ConnectionSetupError(), "not_submitted"), (TimeoutError(), "unknown")):
+                with self.subTest(group=group, outcome=outcome), \
+                     patch.object(adapter_module, "_PRE_CONNECT_ERRORS", (ConnectionSetupError,)), \
+                     patch.object(adapter_module, "ClientTimeout"), \
+                     patch.object(adapter_module, "ClientSession") as session:
+                    post = MagicMock()
+                    session.return_value.__aenter__.return_value.post = post
+                    post.return_value.__aenter__.side_effect = error
+                    result = asyncio.run(sender._post_qiwe_body(body))
+                    post.assert_called_once()
+                    self.assertFalse(result.success)
+                    self.assertFalse(result.retryable)
+                    self.assertEqual(result.raw_response, {"outcome": outcome})
 
     def test_direct_tool_prior_unknown_precedes_later_contact_failure(self):
         args = {"recipient_user_id": "target", "message": "通知", "purpose": "notice",
@@ -4127,13 +4121,24 @@ class QiWeParserTests(unittest.TestCase):
         denied = json.dumps({"success": False, "authorized": False})
         env = {"QIWE_SEND_ENABLED": "true", "HERMES_SESSION_CHAT_ID": "room", "HERMES_SESSION_USER_ID": "target"}
         for contact in (True, False):
+            revoked = False
+
+            async def lookup(*args, **kwargs):
+                nonlocal revoked
+                revoked = True
+                return SendResult(success=contact)
+
+            def authorize(*args, **kwargs):
+                return denied if revoked else None
+
             with self.subTest(contact=contact), patch.dict(os.environ, env), \
                  patch.object(adapter_module, "AIOHTTP_AVAILABLE", True), \
                  patch.dict(_DIRECT_TOOL_SEEN, {}, clear=True), \
-                 patch.object(adapter_module, "_space_turn_authorization_error", side_effect=[None, denied]), \
-                 patch.object(QiWeAdapter, "_ensure_direct_recipient_sendable", return_value=SendResult(success=contact)), \
+                 patch.object(adapter_module, "_space_turn_authorization_error", side_effect=authorize), \
+                 patch.object(QiWeAdapter, "_ensure_direct_recipient_sendable", side_effect=lookup) as guard, \
                  patch.object(QiWeAdapter, "_post_qiwe_body") as post:
                 result = json.loads(asyncio.run(_handle_qiwe_send_direct_message(args)))
+                guard.assert_awaited_once()
                 self.assertEqual(result, json.loads(denied))
                 self.assertFalse(_DIRECT_TOOL_SEEN)
                 post.assert_not_called()
