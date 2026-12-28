@@ -121,25 +121,39 @@ The existing default intro texts are:
 
 ## Intro Text Enablement Plan
 
-1. Verify the QiWe text-send path is healthy for the target groups (use the existing
-   `run-qiwe-text-send-worker` smoke if available).
-2. In a non-production environment, set `QINTOPIA_QIWE_IMAGE_SEND_INTRO_TEXT_ENABLED=1`
-   and run a dry-run of the daily report and morning brief send chains.
-3. Verify that the simulated text acceptance precedes the image request and that an
-   unconfirmed intro blocks the image. Verify actual visibility separately after
-   approval.
-4. Update the production env to set `QINTOPIA_QIWE_IMAGE_SEND_INTRO_TEXT_ENABLED=1`.
-5. Observe the next real send for both daily report and morning brief.
+1. Check the existing target group allowlists and text configuration without sending.
+2. In an isolated test environment, set `QINTOPIA_QIWE_IMAGE_SEND_INTRO_TEXT_ENABLED=1`
+   and dry-run both send chains for preflight only. Dry-run returns before the callback
+   can submit text or verify a receipt.
+3. From the repository root, point `QINTOPIA_SIDECAR_DATABASE_URL` at a newly
+   provisioned, disposable loopback PostgreSQL database named `qintopia_test`. The test
+   runs migrations, enables the intro in the callback handler and uses a loopback
+   server. Require one executed test and zero failures.
+
+   ```sh
+   QINTOPIA_OPERATIONS_APPLY_SMOKE_ENABLE=1 RUST_MIN_STACK=33554432 \
+     cargo test --locked --manifest-path runtime/sidecar/Cargo.toml \
+     --features postgres-integration-tests \
+     qiwe_image_send::tests::postgres_callback_stops_on_unknown_or_revoked_intro \
+     -- --ignored --exact
+   ```
+
+   Expect text then image on acceptance, text alone on conflicting receipt fields and no
+   requests after group removal. Repeating each callback sends nothing more. The live
+   destinations still require separate verification.
+
+4. Only after separate owner approval, use the reviewed configuration process to enable
+   the flag in production. Observe the next scheduled send in each group for actual
+   visibility. Do not replay an uncertain attempt.
 
 ## Validation
 
 For code changes:
 
 ```text
-cd runtime/sidecar
-cargo fmt --check
-cargo clippy --all-targets --all-features --tests -- -D warnings
-RUST_MIN_STACK=33554432 cargo test
+cargo fmt --manifest-path runtime/sidecar/Cargo.toml --check
+cargo clippy --manifest-path runtime/sidecar/Cargo.toml --all-targets --all-features -- -D warnings
+RUST_MIN_STACK=33554432 cargo test --manifest-path runtime/sidecar/Cargo.toml
 bash -n deploy/sidecar/scripts/erhua-morning-brief-worker.sh
 bash -n deploy/sidecar/scripts/xiaoman-daily-case-report-auto-publish-worker.sh
 pnpm check:pr:auto
