@@ -1259,6 +1259,12 @@ class QiWeParserTests(unittest.TestCase):
             self.assertEqual(invalid.raw_response, {"outcome": "not_submitted"})
             submit.assert_not_called()
 
+            adapter.qiwe.send_enabled, adapter.qiwe.token = True, ""
+            blocked = asyncio.run(adapter._send_location_bundle("42", "附文", card))
+            self.assertEqual(blocked.raw_response, {"outcome": "not_submitted"})
+            self.assertIn("QIWE_TOKEN", blocked.error)
+            submit.assert_not_called()
+            adapter.qiwe.token = "simulated"
             submit.return_value = SendResult(success=False, error="connection lost", retryable=True)
             unknown = asyncio.run(adapter._send_location_bundle("42", "附文", card))
             self.assertEqual(unknown.raw_response, {"outcome": "unknown"})
@@ -4005,6 +4011,24 @@ class QiWeParserTests(unittest.TestCase):
         self.assertFalse(second["success"])
         self.assertTrue(second["duplicate"])
         self.assertEqual(second["outcome"], "unknown")
+
+    def test_direct_tool_prior_unknown_precedes_later_contact_failure(self):
+        args = {"recipient_user_id": "target", "message": "通知", "purpose": "notice",
+                "idempotency_key": "one-attempt"}
+        with patch.dict(os.environ, {"QIWE_SEND_ENABLED": "true", "QIWE_SPACE_TURN_POLICY_ENFORCEMENT_ENABLED": "0"}), \
+             patch.object(adapter_module, "AIOHTTP_AVAILABLE", True), \
+             patch.dict(_DIRECT_TOOL_SEEN, {}, clear=True), \
+             patch.object(QiWeAdapter, "_ensure_direct_recipient_sendable",
+                          side_effect=[SendResult(success=True), SendResult(success=False)]) as contact, \
+             patch.object(QiWeAdapter, "_post_qiwe_body", side_effect=TimeoutError()) as post:
+            first = json.loads(asyncio.run(_handle_qiwe_send_direct_message(args)))
+            second = json.loads(asyncio.run(_handle_qiwe_send_direct_message(args)))
+            self.assertEqual(first["outcome"], "unknown")
+            self.assertEqual(second["execution"], "duplicate")
+            self.assertEqual(second["outcome"], "unknown")
+            self.assertNotIn("suggestedNextTool", second)
+            contact.assert_awaited_once()
+            post.assert_awaited_once()
 
     def test_direct_tool_in_flight_cannot_expire_or_replay(self):
         async def run():

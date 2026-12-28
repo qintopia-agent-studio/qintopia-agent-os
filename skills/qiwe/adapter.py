@@ -3577,6 +3577,9 @@ class QiWeAdapter(BasePlatformAdapter):
         if location_body is None:
             return await self._post_qiwe_body(text_body)
 
+        if self.qiwe.send_enabled and not self.qiwe.token:
+            return SendResult(success=False, error="QIWE_TOKEN is not configured", retryable=False,
+                              raw_response={"outcome": "not_submitted"})
         location_result = await self._post_qiwe_body(location_body)
         if not location_result.success:
             return SendResult(success=False, error="QiWe location acceptance unknown", retryable=False,
@@ -5051,21 +5054,30 @@ def _text_tool_result(method: str, execution: str, outcome: str, reason: str,
     )
 
 
-async def _submit_text_tool(adapter: QiWeAdapter, body: dict, key: str, seen: Dict[str, float], ttl: int) -> str:
-    method = body["method"]
-    params = body["params"]
-    # Reserve across concurrent tool runners. An in-flight attempt never ages out.
+def _text_attempt(method: str, key: str, seen: Dict[str, float], *, reserve: bool = False) -> Tuple[str, Optional[str]]:
+    """Look up a key without consuming it, or atomically reserve immediately before submission."""
     try:
         digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
     except UnicodeError:
-        return _text_tool_result(method, "blocked", "not_submitted", "invalid_request")
+        return "", _text_tool_result(method, "blocked", "not_submitted", "invalid_request")
     with _TEXT_TOOL_LOCK:
         now = time.monotonic()
-        for expired in [item for item, deadline in seen.items() if deadline <= now]:
-            del seen[expired]
-        if digest in seen:
-            return _text_tool_result(method, "duplicate", "unknown", "previous_result_not_verified")
-        seen[digest] = float("inf")
+        if seen.get(digest, 0) > now:
+            return digest, _text_tool_result(method, "duplicate", "unknown", "previous_result_not_verified")
+        if reserve:
+            for expired in [item for item, deadline in seen.items() if deadline <= now]:
+                del seen[expired]
+            # In-flight attempts never age out. The cooldown starts on completion.
+            seen[digest] = float("inf")
+    return digest, None
+
+
+async def _submit_text_tool(adapter: QiWeAdapter, body: dict, key: str, seen: Dict[str, float], ttl: int) -> str:
+    method = body["method"]
+    params = body["params"]
+    digest, prior = _text_attempt(method, key, seen, reserve=True)
+    if prior:
+        return prior
     try:
         result = await adapter._post_qiwe_body(body)
     except Exception:
@@ -5106,6 +5118,9 @@ async def _handle_qiwe_send_direct_message(args: Dict[str, Any], **kwargs: Any) 
         return _tool_error("idempotency_key is required", success=False)
     if not purpose:
         return _tool_error("purpose is required", success=False)
+    _, prior = _text_attempt("/msg/sendText", idempotency_key, _DIRECT_TOOL_SEEN)
+    if prior:
+        return prior
 
     adapter = QiWeAdapter(type("Config", (), {"extra": {}})())
     if adapter.qiwe.send_enabled and not AIOHTTP_AVAILABLE:
@@ -5117,6 +5132,10 @@ async def _handle_qiwe_send_direct_message(args: Dict[str, Any], **kwargs: Any) 
         return _text_tool_result("/msg/sendText", "blocked", "not_submitted", "content_changed")
     guard_result = await adapter._ensure_direct_recipient_sendable(recipient_user_id, guid=adapter.qiwe.guid)
     if not guard_result.success:
+        # A concurrent request may have submitted during the contact lookup.
+        _, prior = _text_attempt("/msg/sendText", idempotency_key, _DIRECT_TOOL_SEEN)
+        if prior:
+            return prior
         suggestion = None
         session_chat_id = _session_env("HERMES_SESSION_CHAT_ID")
         session_user_id = _session_env("HERMES_SESSION_USER_ID")
