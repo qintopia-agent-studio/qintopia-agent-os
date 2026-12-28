@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 try:
     from aiohttp import ClientConnectorError, ClientSession, ClientTimeout, InvalidURL, web
@@ -2519,7 +2520,10 @@ class QiWeAdapter(BasePlatformAdapter):
         thread_id = str(metadata.get("thread_id") or "").strip()
         if not sender_id and thread_id.startswith("user:"):
             sender_id = thread_id.removeprefix("user:")
-        guid = str(metadata.get("guid") or self.qiwe.guid or "").strip()
+        guid = metadata.get("guid")
+        if guid is None or guid == "":
+            guid = self.qiwe.guid
+        text_wire.validate_text_account(guid)
         location_card = metadata.get("location_card") or metadata.get("qiwe_location_card")
         home_group = str(os.getenv("QIWE_HOME_GROUP") or "").strip()
         is_group = bool(
@@ -3459,7 +3463,8 @@ class QiWeAdapter(BasePlatformAdapter):
                     if not reply.startswith((" ", "\n")):
                         reply = f" {reply}"
         return text_wire.build_text_request(
-            guid, str(chat_id), reply, group=is_group, no_need_read=self.qiwe.is_no_need_read,
+            guid if guid != "" else self.qiwe.guid, str(chat_id), reply,
+            group=is_group, no_need_read=self.qiwe.is_no_need_read,
             mentions=tuple(mentions), reply=(_build_qiwe_reply_payload(reply_ref) or None) if is_group else None,
         )
 
@@ -3580,8 +3585,8 @@ class QiWeAdapter(BasePlatformAdapter):
         if location_body is None:
             return await self._post_qiwe_body(text_body)
 
-        if self.qiwe.send_enabled and not _valid_api_token(self.qiwe.token):
-            return SendResult(success=False, error="QIWE_TOKEN is missing or invalid", retryable=False,
+        if self.qiwe.send_enabled and (error := _api_configuration_error(self.qiwe)):
+            return SendResult(success=False, error=error, retryable=False,
                               raw_response={"outcome": "not_submitted"})
         location_result = await self._post_qiwe_body(location_body)
         if not location_result.success:
@@ -3671,18 +3676,22 @@ class QiWeAdapter(BasePlatformAdapter):
         if require_send_enabled and not self.qiwe.send_enabled:
             logger.info("[qiwe] send disabled method=%s toId=%s", method, params.get("toId"))
             return SendResult(success=True, raw_response={"dryRun": True})
-        if not _valid_api_token(self.qiwe.token):
-            return SendResult(success=False, error="QIWE_TOKEN is missing or invalid", retryable=False,
+        if error := _api_configuration_error(self.qiwe):
+            return SendResult(success=False, error=error, retryable=False,
                               raw_response={"outcome": "not_submitted"} if method in text_wire.TEXT_METHODS else None)
 
         body: Dict[str, Any] = {"method": method, "params": dict(params)}
+        # Text requests already bound the account. Do not add one after validation.
+        if method in text_wire.TEXT_METHODS:
+            if self.qiwe.guid and not params.get("guid"):
+                return SendResult(success=False, error="QiWe text account missing", retryable=False,
+                                  raw_response={"outcome": "not_submitted"})
+            return await self._submit_text(body)
         if self.qiwe.guid and not body["params"].get("guid"):
             body["params"]["guid"] = self.qiwe.guid
         if not body["params"].get("guid"):
             body["params"].pop("guid", None)
 
-        if method in text_wire.TEXT_METHODS:
-            return await self._submit_text(body)
         timeout = ClientTimeout(total=15)
         try:
             async with ClientSession(timeout=timeout) as session:
@@ -3846,10 +3855,21 @@ class QiWeAdapter(BasePlatformAdapter):
         return SendResult(success=False, error="QiWe voice transcription did not finish", raw_response=last_response, retryable=True)
 
 
-def _valid_api_token(token: Any) -> bool:
-    """Check the configured API header before starting the transport."""
-    return (isinstance(token, str) and bool(token) and token == token.strip()
-            and token.isascii() and token.isprintable())
+def _api_configuration_error(config: QiWeConfig) -> Optional[str]:
+    """Only errors proved before opening the transport count as not submitted."""
+    token = config.token
+    if not (isinstance(token, str) and token and token == token.strip()
+            and token.isascii() and token.isprintable()):
+        return "QIWE_TOKEN is missing or invalid"
+    url = config.api_url
+    if isinstance(url, str) and url.isprintable() and not any(c.isspace() for c in url):
+        try:
+            endpoint = urlsplit(url)
+            if endpoint.scheme in ("http", "https") and endpoint.hostname and endpoint.port != 0:
+                return None
+        except ValueError:
+            pass
+    return "QIWE_API_URL is invalid"
 
 
 def check_requirements() -> bool:
@@ -5152,6 +5172,10 @@ async def _handle_qiwe_send_direct_message(args: Dict[str, Any], **kwargs: Any) 
     if (recipient_user_id != (args.get("recipient_user_id") or args.get("chat_id"))
             or message != args.get("message") or len(message) > adapter.qiwe.max_reply_chars):
         return _text_tool_result("/msg/sendText", "blocked", "not_submitted", "content_changed")
+    try:
+        text_wire.validate_text_account(adapter.qiwe.guid)
+    except text_wire.InvalidTextRequest:
+        return _text_tool_result("/msg/sendText", "blocked", "not_submitted", "invalid_request")
     guard_result = await adapter._ensure_direct_recipient_sendable(recipient_user_id, guid=adapter.qiwe.guid)
     authorization_error = await _space_turn_authorization_error(
         QIWE_SPACE_TURN_CAPABILITIES["direct_message"], current_speaker_target=recipient_user_id,

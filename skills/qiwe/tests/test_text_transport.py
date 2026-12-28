@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import os
 import unittest
+from unittest.mock import patch
 
 import adapter as adapter_module
 from adapter import QiWeAdapter
@@ -47,6 +49,35 @@ class TextTransportTests(unittest.TestCase):
                 url = f"http://127.0.0.1:{runner.addresses[0][1]}/original"
                 adapter = QiWeAdapter(type("Config", (), {"extra": {}})())
                 adapter.qiwe.api_url, adapter.qiwe.token, adapter.qiwe.send_enabled = url, "simulated", True
+                adapter.qiwe.guid = "g\nbad"
+                for metadata in ({"chat_type": "group"}, {"chat_type": "direct"}, {}, {"guid": ["bad"]}):
+                    blocked = await adapter.send("42", "通知", metadata=metadata)
+                    self.assertEqual(blocked.raw_response, {"outcome": "not_submitted"})
+                self.assertEqual(calls, [])
+                adapter.qiwe.guid = ""
+                unbound = adapter._build_send_body("42", "通知")
+                adapter.qiwe.guid = "g"
+                blocked = await adapter._post_qiwe_body(unbound)
+                self.assertEqual(blocked.raw_response, {"outcome": "not_submitted"})
+                self.assertEqual(calls, [])
+                status = 201
+                args = {"recipient_user_id": "42", "message": "通知", "purpose": "notice",
+                        "idempotency_key": "one-attempt"}
+                with patch.dict(os.environ, {"QIWE_SEND_ENABLED": "true", "QIWE_GUID": "g",
+                                             "QIWE_SPACE_TURN_POLICY_ENFORCEMENT_ENABLED": "0",
+                                             "QIWE_TOKEN": "simulated"}, clear=True), \
+                     patch.dict(adapter_module._DIRECT_TOOL_SEEN, {}, clear=True), \
+                     patch.object(QiWeAdapter, "_ensure_direct_recipient_sendable",
+                                  return_value=adapter_module.SendResult(success=True)):
+                    for endpoint, expected in ((url.replace("http:", "ftp:"), "not_submitted"),
+                                               (url, "accepted"), (url, "unknown")):
+                        os.environ["QIWE_API_URL"] = endpoint
+                        outcome = json.loads(await adapter_module._handle_qiwe_send_direct_message(args))
+                        self.assertEqual(outcome["outcome"], expected)
+                        if expected == "not_submitted":
+                            self.assertEqual(calls, [])
+                    self.assertTrue(outcome["duplicate"])
+                    self.assertEqual(calls, [("/original", "/msg/sendText")])
                 for group in (True, False):
                     body = adapter._build_send_body("42", "早安", guid="g", is_group=group)
                     calls.clear()

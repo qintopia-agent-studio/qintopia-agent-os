@@ -19,6 +19,21 @@ class InvalidTextRequest(ValueError):
     """Request validation failed before transport."""
 
 
+def _validate_identifier(value: Any) -> None:
+    if (not isinstance(value, str) or not value or value != value.strip()
+            or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value)):
+        raise InvalidTextRequest("invalid QiWe identifier")
+    try:
+        value.encode("utf-8")
+    except UnicodeError as exc:
+        raise InvalidTextRequest("invalid QiWe identifier") from exc
+
+
+def validate_text_account(guid: str) -> None:
+    if guid != "":
+        _validate_identifier(guid)
+
+
 def build_text_request(
     guid: str,
     target: str,
@@ -36,10 +51,9 @@ def build_text_request(
         raise InvalidTextRequest("invalid QiWe text or mentions")
     if reply is not None and not isinstance(reply, dict):
         raise InvalidTextRequest("invalid QiWe reply")
-    identifiers = (target, *mentions) if guid == "" else (guid, target, *mentions)
-    if any(not isinstance(value, str) or not value or value != value.strip()
-           or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value) for value in identifiers):
-        raise InvalidTextRequest("invalid QiWe identifier")
+    validate_text_account(guid)
+    for value in (target, *mentions):
+        _validate_identifier(value)
     if any(c not in "\n\t" and (ord(c) < 32 or 127 <= ord(c) <= 159) for c in text):
         raise InvalidTextRequest("invalid QiWe text")
     if not text.strip() or (not group and (mentions or reply is not None)):
@@ -55,8 +69,6 @@ def build_text_request(
     # quote, so a quote never changes the validation limits of the approved text.
     try:
         text.encode("utf-8")
-        for value in identifiers:
-            value.encode("utf-8")
         if reply is not None:
             encoded = json.dumps(reply, ensure_ascii=False, allow_nan=False).encode("utf-8")
             snapshot = json.loads(encoded)

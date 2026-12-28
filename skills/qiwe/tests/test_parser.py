@@ -59,6 +59,14 @@ class TextDeliveryContractTests(unittest.TestCase):
     def test_text_validation_stops_before_transport(self):
         adapter = QiWeAdapter(type("Config", (), {"extra": {}})())
         with patch.object(adapter, "_post_qiwe_body") as submit:
+            for invalid in ("bad\nguid", " g ", "\ud800"):
+                adapter.qiwe.guid = invalid
+                with self.assertRaises(ValueError):
+                    adapter._build_send_body("42", "通知")
+                attempt = asyncio.run(adapter.send("42", "通知", metadata={"chat_type": "group"}))
+                self.assertEqual(attempt.raw_response, {"outcome": "not_submitted"})
+            adapter.qiwe.guid = "configured"
+            self.assertEqual(adapter._build_send_body("42", "通知")["params"]["guid"], "configured")
             result = asyncio.run(adapter.send("42", "bad\ud800", metadata={"chat_type": "group"}))
             submit.assert_not_called()
         self.assertFalse(result.success)
