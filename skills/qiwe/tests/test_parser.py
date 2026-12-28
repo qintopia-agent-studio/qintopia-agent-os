@@ -107,6 +107,17 @@ class TextDeliveryContractTests(unittest.TestCase):
         reply["msgData"]["content"] = "乙"
         self.assertEqual(request["params"]["reply"]["msgData"]["content"], "甲")
 
+    def test_quote_options_do_not_change_the_approved_text(self):
+        from text_delivery import build_text_request
+
+        text = "a" * (1024 * 1024 + 1)
+        for quote in (None, {}, {"msgServerId": 1}):
+            params = build_text_request("g", "42", text, group=True, reply=quote, no_need_read=True)["params"]
+            self.assertEqual(params["content"][0]["text"], text)
+            self.assertIs(params["isNoNeedRead"], True)
+            self.assertEqual("reply" in params, quote is not None)
+            self.assertEqual(params.get("reply"), quote)
+
     def test_preserve_approved_text_and_limit_response(self):
         from text_delivery import MAX_RESPONSE_BYTES, build_text_request, parse_text_response
 

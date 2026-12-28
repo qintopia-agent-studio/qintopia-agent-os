@@ -47,17 +47,18 @@ def build_text_request(
         segments = [{"subtype": 1, "text": user_id} for user_id in mentions]
         segments.append({"subtype": 0, "text": text})
         params["content"] = segments
-        if reply:
-            params["reply"] = reply
-    # Validate the complete payload, including nested quote keys/values. Some encoders
-    # would otherwise escape an unpaired surrogate and pass the failure to the channel.
+    # Numbers and strings can collapse to the same JSON key. Snapshot only the
+    # quote, so a quote never changes the validation limits of the approved text.
     try:
-        encoded = json.dumps(params, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        if reply:
-            snapshot = parse_strict_bounded_json(encoded)
-            if snapshot != params:
+        text.encode("utf-8")
+        for value in identifiers:
+            value.encode("utf-8")
+        if reply is not None:
+            encoded = json.dumps(reply, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            snapshot = json.loads(encoded)
+            if snapshot != reply:
                 raise ValueError("lossy QiWe quote")
-            params = snapshot
+            params["reply"] = snapshot
     except (ValueError, TypeError, RecursionError) as exc:
         raise ValueError("invalid QiWe wire payload") from exc
     return {"method": TEXT_METHODS[1 if group else 0], "params": params}
