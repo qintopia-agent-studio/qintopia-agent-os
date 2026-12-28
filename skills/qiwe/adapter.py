@@ -5088,6 +5088,12 @@ def _blocked_text_error(message: str, reason: str = "invalid_request") -> str:
                        execution="blocked", outcome="not_submitted", reason=reason)
 
 
+def _blocked_text_authorization(error: str) -> str:
+    # Describe this invocation only. Do not release or classify an earlier attempt.
+    return _tool_json({**json.loads(error), "execution": "blocked", "outcome": "not_submitted",
+                       "retryable": False})
+
+
 def _text_tool_result(method: str, execution: str, outcome: str, reason: str,
                       *, has_reference: bool = False) -> str:
     # Expose the evidence category only. Never echo provider fields, dedupe keys or recipient IDs.
@@ -5155,7 +5161,7 @@ async def _handle_qiwe_send_direct_message(args: Dict[str, Any], **kwargs: Any) 
         current_speaker_target=recipient_user_id,
     )
     if authorization_error:
-        return authorization_error
+        return _blocked_text_authorization(authorization_error)
     message = _text(args.get("message"))
     idempotency_key = _text(args.get("idempotency_key"))
     purpose = _text(args.get("purpose"))
@@ -5189,7 +5195,7 @@ async def _handle_qiwe_send_direct_message(args: Dict[str, Any], **kwargs: Any) 
         QIWE_SPACE_TURN_CAPABILITIES["direct_message"], current_speaker_target=recipient_user_id,
     )
     if authorization_error:
-        return authorization_error
+        return _blocked_text_authorization(authorization_error)
     if not guard_result.success:
         # A concurrent request may have submitted during the contact lookup.
         _, prior = _text_attempt("/msg/sendText", idempotency_key, _DIRECT_TOOL_SEEN)
@@ -5234,7 +5240,7 @@ async def _handle_qiwe_handoff_to_human(args: Dict[str, Any], **kwargs: Any) -> 
         conversation_type="group",
     )
     if authorization_error:
-        return authorization_error
+        return _blocked_text_authorization(authorization_error)
     original_sender_id = _text(resolved_args.get("original_sender_id"))
     original_content = _text(resolved_args.get("original_content"))
 

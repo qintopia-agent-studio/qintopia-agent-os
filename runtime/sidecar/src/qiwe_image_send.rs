@@ -28,7 +28,11 @@ use crate::bounded_http::{HttpClient, HttpResponse};
     feature = "qiwe-production-adapter"
 ))]
 use crate::qiwe_image_send_state::UploadFailureDisposition;
-#[cfg(any(feature = "qiwe-staging-adapter", feature = "qiwe-production-adapter"))]
+#[cfg(any(
+    all(test, feature = "postgres-integration-tests"),
+    feature = "qiwe-staging-adapter",
+    feature = "qiwe-production-adapter"
+))]
 use crate::qiwe_image_send_state::{CallbackClaimOutcome, QiweCallbackFileIdentity};
 #[cfg(any(
     test,
@@ -1096,11 +1100,15 @@ pub async fn run_callback_processor(cli: &Cli, apply: bool, dry_run: bool) -> Re
 
     #[cfg(any(feature = "qiwe-staging-adapter", feature = "qiwe-production-adapter"))]
     {
+        let config = config.context("QiWe callback apply configuration is missing")?;
+        let pool = db::connect(cli.database_url_required()?, cli.db_max_connections).await?;
         run_enabled_callback_processor(
-            cli,
-            config.context("QiWe callback apply configuration is missing")?,
+            pool,
+            config,
             &parsed,
             &callback,
+            intro_text_enabled(),
+            HttpClient::production,
         )
         .await
     }
@@ -1112,15 +1120,19 @@ pub async fn run_callback_processor(cli: &Cli, apply: bool, dry_run: bool) -> Re
     }
 }
 
-#[cfg(any(feature = "qiwe-staging-adapter", feature = "qiwe-production-adapter"))]
+#[cfg(any(
+    all(test, feature = "postgres-integration-tests"),
+    feature = "qiwe-staging-adapter",
+    feature = "qiwe-production-adapter"
+))]
 async fn run_enabled_callback_processor(
-    cli: &Cli,
+    pool: sqlx::PgPool,
     config: AdapterConfig,
     parsed: &ParsedCallback,
     callback: &[u8],
+    with_intro: bool,
+    http_client: fn() -> HttpClient,
 ) -> Result<()> {
-    let database_url = cli.database_url_required()?;
-    let pool = db::connect(database_url, cli.db_max_connections).await?;
     let callback_file = QiweCallbackFileIdentity {
         filename: parsed.credentials.filename.as_deref(),
         file_md5: &parsed.credentials.file_md5,
@@ -1174,10 +1186,47 @@ async fn run_enabled_callback_processor(
     };
     let work_item_id = send_claim.work_item_id;
 
+    // Recheck the callback's current group allowlist and image inputs before
+    // either external effect. Upload-time approval alone is insufficient.
+    let send_body = match build_send_image_request(
+        &config.guid,
+        &send_claim.target_group_id,
+        &send_claim.filename,
+        &parsed.credentials,
+        &config.allowed_groups,
+    ) {
+        Ok(body) => Zeroizing::new(body),
+        Err(_) => {
+            qiwe_image_send_state::record_send_failure(
+                &pool,
+                &send_claim,
+                SendFailureDisposition::Rejected,
+            )
+            .await?;
+            let mut report = callback_worker_report(
+                WorkerReportState {
+                    success: false,
+                    dry_run: false,
+                    apply_requested: true,
+                    phase: "callback",
+                    action_status: "send_request_rejected".to_string(),
+                    work_item_id: Some(work_item_id),
+                    external_upload_requested: false,
+                    callback_received: true,
+                    external_send_executed: Some(false),
+                },
+                parsed.credential_shape,
+            );
+            report.artifact_content_hash = Some(send_claim.artifact_content_hash.clone());
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            return Ok(());
+        }
+    };
+
     // Optional chat intro: deliver the work item's `message_text` immediately
     // before the image, only when the feature flag is on and an intro exists.
     // Stop before the image unless the intro is confirmed. Never replay an unknown intro.
-    if intro_text_enabled() && !send_claim.message_text.is_empty() {
+    if with_intro && !send_claim.message_text.is_empty() {
         // Fail closed on the dedupe probe: if we cannot confirm whether the
         // intro was already delivered (e.g. a transient DB error), abort this
         // send rather than risk re-sending a duplicate intro to the group.
@@ -1196,7 +1245,7 @@ async fn run_enabled_callback_processor(
                     &text_config.guid,
                     &group,
                     &intro,
-                    &HttpClient::production(),
+                    &http_client(),
                 ))
             })
             .await
@@ -1236,43 +1285,9 @@ async fn run_enabled_callback_processor(
         }
     }
 
-    let send_body = match build_send_image_request(
-        &config.guid,
-        &send_claim.target_group_id,
-        &send_claim.filename,
-        &parsed.credentials,
-        &config.allowed_groups,
-    ) {
-        Ok(body) => Zeroizing::new(body),
-        Err(_) => {
-            qiwe_image_send_state::record_send_failure(
-                &pool,
-                &send_claim,
-                SendFailureDisposition::Rejected,
-            )
-            .await?;
-            let mut report = callback_worker_report(
-                WorkerReportState {
-                    success: false,
-                    dry_run: false,
-                    apply_requested: true,
-                    phase: "callback",
-                    action_status: "send_request_rejected".to_string(),
-                    work_item_id: Some(work_item_id),
-                    external_upload_requested: false,
-                    callback_received: true,
-                    external_send_executed: Some(false),
-                },
-                parsed.credential_shape,
-            );
-            report.artifact_content_hash = Some(send_claim.artifact_content_hash.clone());
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            return Ok(());
-        }
-    };
     let worker_config = config.clone();
     let send_result = tokio::task::spawn_blocking(move || {
-        request_send_image_with(&worker_config, &send_body, &HttpClient::production())
+        request_send_image_with(&worker_config, &send_body, &http_client())
     })
     .await;
     let send_result = match send_result {
@@ -3259,6 +3274,105 @@ mod tests {
         }"#;
 
         assert!(parse_send_image_response(response).is_err());
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres-integration-tests")]
+    #[ignore = "requires guarded disposable qintopia_test PostgreSQL and loopback"]
+    async fn postgres_callback_stops_on_unknown_or_revoked_intro() -> Result<()> {
+        use qiwe_image_send_state::tests::{
+            delete_fixture, insert_send_ready_fixture, postgres_integration_database_url,
+        };
+        let pool = db::connect(&postgres_integration_database_url(), 2).await?;
+        db::run_migrations(&pool).await?;
+        let groups = BTreeSet::from(["integration-group-id".to_string()]);
+        let hosts = BTreeSet::from(["media.example.test".to_string()]);
+        let ok = r#"{"code":0,"data":{"isSendSuccess":1,"msgUniqueIdentifier":"simulated-id","seq":2,"timestamp":3}}"#;
+        let duplicate = r#"{"code":0,"data":{"isSendSuccess":0,"isSendSuccess":1}}"#;
+        for (allowed, intro_reply, expected, status) in [
+            (true, duplicate, vec!["/msg/sendHyperText"], "ambiguous"),
+            (
+                true,
+                ok,
+                vec!["/msg/sendHyperText", SEND_IMAGE_METHOD],
+                "sent",
+            ),
+            (false, ok, vec![], "failed"),
+        ] {
+            let (image, _, work) = insert_send_ready_fixture(&pool).await;
+            let upload =
+                qiwe_image_send_state::claim_ready_work_item(&pool, Some(work), &groups, &hosts)
+                    .await?
+                    .expect("ready");
+            let request = Uuid::new_v4().to_string();
+            qiwe_image_send_state::record_upload_acceptance(&pool, &upload, &request).await?;
+            let mut data: Value = serde_json::from_slice(&test_callback_body(
+                "fileAesKey",
+                "",
+                &[("fileSize", Value::from(48_300))],
+            ))?;
+            data["data"][1]["requestId"] = Value::String(request);
+            let callback = serde_json::to_vec(&data)?;
+            let parsed = parse_single_async_upload_callback(&callback)?;
+
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            listener.set_nonblocking(true)?;
+            let mut config = test_adapter_config(listener.local_addr()?.port());
+            if allowed {
+                config.allowed_groups = groups.clone();
+            }
+            let (stop, stopped) = std::sync::mpsc::channel::<()>();
+            let server = thread::spawn(move || -> Result<Vec<String>> {
+                let mut methods = Vec::new();
+                while stopped.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                            continue;
+                        }
+                        Err(err) => return Err(err.into()),
+                    };
+                    stream.set_nonblocking(false)?;
+                    let body: Value = serde_json::from_slice(&read_test_request(&mut stream).body)?;
+                    assert_eq!(body["params"]["toId"], "integration-group-id");
+                    let method = body["method"].as_str().expect("method");
+                    methods.push(method.to_owned());
+                    stream.write_all(&json_response(if method == SEND_IMAGE_METHOD {
+                        ok
+                    } else {
+                        intro_reply
+                    }))?;
+                }
+                Ok(methods)
+            });
+            for _ in 0..2 {
+                run_enabled_callback_processor(
+                    pool.clone(),
+                    config.clone(),
+                    &parsed,
+                    &callback,
+                    true,
+                    HttpClient::test_only,
+                )
+                .await?;
+            }
+            drop(stop);
+            assert_eq!(server.join().expect("loopback server")?, expected);
+            let actual: String = sqlx::query_scalar(
+                "SELECT status FROM qintopia_agent_os.qiwe_image_send_attempts WHERE id = $1",
+            )
+            .bind(upload.attempt_id)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(actual, status);
+            assert_eq!(
+                qiwe_image_send_state::intro_already_sent(&pool, work).await?,
+                status == "sent"
+            );
+            delete_fixture(&pool, image, work).await;
+        }
+        Ok(())
     }
 
     #[test]

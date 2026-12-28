@@ -4244,6 +4244,23 @@ class QiWeParserTests(unittest.TestCase):
                     submit.assert_not_called()
                     self.assertFalse(_DIRECT_TOOL_SEEN)
 
+    def test_text_tool_reports_initial_denial_before_lookup_or_submission(self):
+        denied = {"error": "policy denied", "success": False, "authorized": False, "rule": "scope"}
+        for tool, target in (
+            (_handle_qiwe_send_direct_message, {"recipient_user_id": "73"}),
+            (_handle_qiwe_handoff_to_human, {"chat_id": "42"}),
+        ):
+            args = {**target, "message": "模拟通知", "purpose": "notice", "idempotency_key": "refused"}
+            with self.subTest(tool=tool.__name__), \
+                 patch.object(adapter_module, "_space_turn_authorization_error", return_value=json.dumps(denied)), \
+                 patch.object(QiWeAdapter, "_ensure_direct_recipient_sendable") as guard, \
+                 patch.object(QiWeAdapter, "_post_qiwe_body") as post:
+                result = json.loads(asyncio.run(tool(args)))
+                self.assertEqual(result, {**denied, "execution": "blocked", "outcome": "not_submitted",
+                                          "retryable": False})
+                guard.assert_not_called()
+                post.assert_not_called()
+
     def test_direct_tool_rechecks_policy_after_contact_lookup(self):
         args = {"recipient_user_id": "target", "message": "测试", "purpose": "notice",
                 "idempotency_key": "one-attempt"}
@@ -4268,7 +4285,8 @@ class QiWeParserTests(unittest.TestCase):
                  patch.object(QiWeAdapter, "_post_qiwe_body") as post:
                 result = json.loads(asyncio.run(_handle_qiwe_send_direct_message(args)))
                 guard.assert_awaited_once()
-                self.assertEqual(result, json.loads(denied))
+                self.assertEqual(result, {**json.loads(denied), "execution": "blocked", "outcome": "not_submitted",
+                                          "retryable": False})
                 self.assertFalse(_DIRECT_TOOL_SEEN)
                 post.assert_not_called()
 

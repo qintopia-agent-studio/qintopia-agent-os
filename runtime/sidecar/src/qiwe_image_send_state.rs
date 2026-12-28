@@ -2099,13 +2099,13 @@ fn validate_jpeg_filename(filename: &str) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[cfg(feature = "postgres-integration-tests")]
     use crate::db;
 
     #[cfg(feature = "postgres-integration-tests")]
-    fn postgres_integration_database_url() -> String {
+    pub(crate) fn postgres_integration_database_url() -> String {
         assert_eq!(
             std::env::var("QINTOPIA_OPERATIONS_APPLY_SMOKE_ENABLE").as_deref(),
             Ok("1"),
@@ -2132,7 +2132,7 @@ mod tests {
     }
 
     #[cfg(feature = "postgres-integration-tests")]
-    async fn insert_send_ready_fixture(pool: &PgPool) -> (Uuid, Uuid, Uuid) {
+    pub(crate) async fn insert_send_ready_fixture(pool: &PgPool) -> (Uuid, Uuid, Uuid) {
         let image_work_item_id = Uuid::new_v4();
         let artifact_id = Uuid::new_v4();
         let group_work_item_id = Uuid::new_v4();
@@ -2500,7 +2500,7 @@ mod tests {
     }
 
     #[cfg(feature = "postgres-integration-tests")]
-    async fn delete_fixture(pool: &PgPool, image_id: Uuid, group_id: Uuid) {
+    pub(crate) async fn delete_fixture(pool: &PgPool, image_id: Uuid, group_id: Uuid) {
         sqlx::query(
             "DELETE FROM qintopia_agent_os.qiwe_image_send_attempts WHERE work_item_id = $1",
         )
