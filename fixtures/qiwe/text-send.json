@@ -1,0 +1,272 @@
+{
+  "case": "text-send",
+  "input": {
+    "requests": [
+      {
+        "method": "/msg/sendText",
+        "params": {
+          "guid": "sim-account",
+          "toId": "42",
+          "isNoNeedRead": false,
+          "content": "早安"
+        }
+      },
+      {
+        "method": "/msg/sendHyperText",
+        "params": {
+          "guid": "sim-account",
+          "toId": "42",
+          "isNoNeedRead": false,
+          "content": [
+            {
+              "subtype": 0,
+              "text": "早安"
+            }
+          ]
+        }
+      }
+    ],
+    "responses": [
+      {
+        "id": "confirmed",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":123,\"msgUniqueIdentifier\":\"m1\"}}"
+      },
+      {
+        "id": "single-list",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":[{\"isSendSuccess\":1,\"msgServerId\":123,\"msgUniqueIdentifier\":\"m1\",\"toId\":42,\"guid\":\"sim-account\"}]}"
+      },
+      {
+        "id": "no-id",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "server-only",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":\"987\"}}"
+      },
+      {
+        "id": "unique-only",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgUniqueIdentifier\":\"test+/=\"}}"
+      },
+      {
+        "id": "no-flag",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"msgUniqueIdentifier\":\"m1\"}}"
+      },
+      {
+        "id": "failed-with-id",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":0,\"msgServerId\":123,\"msgUniqueIdentifier\":\"m1\"}}"
+      },
+      {
+        "id": "boolean",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":true}}"
+      },
+      {
+        "id": "string",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":\"1\"}}"
+      },
+      {
+        "id": "failed-item",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"errorCode\":15}}"
+      },
+      {
+        "id": "wrong-target",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":123,\"msgUniqueIdentifier\":\"m1\",\"toId\":\"41\"}}"
+      },
+      {
+        "id": "wrong-guid",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":123,\"msgUniqueIdentifier\":\"m1\",\"guid\":\"sim-other\"}}"
+      },
+      {
+        "id": "wrong-chat",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":123,\"msgUniqueIdentifier\":\"m1\",\"chatId\":44}}"
+      },
+      {
+        "id": "multiple",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":[{\"isSendSuccess\":1,\"msgServerId\":123,\"msgUniqueIdentifier\":\"m1\"},{\"isSendSuccess\":1}]}"
+      },
+      {
+        "id": "empty",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":[]}"
+      },
+      {
+        "id": "null",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":null}"
+      },
+      {
+        "id": "invalid-id",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":true}}"
+      },
+      {
+        "id": "float",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1.0}}"
+      },
+      {
+        "id": "bad-code",
+        "http": 200,
+        "body": "{\"code\":200,\"data\":{\"isSendSuccess\":1,\"msgServerId\":123,\"msgUniqueIdentifier\":\"m1\"}}"
+      },
+      {
+        "id": "denied",
+        "http": 200,
+        "body": "{\"code\":403,\"data\":{\"isSendSuccess\":1,\"msgServerId\":123,\"msgUniqueIdentifier\":\"m1\"}}"
+      },
+      {
+        "id": "no-code",
+        "http": 200,
+        "body": "{\"data\":{\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "boolean-code",
+        "http": 200,
+        "body": "{\"code\":false,\"data\":{\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "wrong-account",
+        "http": 200,
+        "body": "{\"guid\":\"other\",\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":123,\"msgUniqueIdentifier\":\"m1\"}}"
+      },
+      {
+        "id": "other-recipient",
+        "http": 200,
+        "body": "{\"toId\":43,\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":123,\"msgUniqueIdentifier\":\"m1\"}}"
+      },
+      {
+        "id": "top-error",
+        "http": 200,
+        "body": "{\"errorCode\":22,\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":123,\"msgUniqueIdentifier\":\"m1\"}}"
+      },
+      {
+        "id": "bad-http",
+        "http": 503,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":123,\"msgUniqueIdentifier\":\"m1\"}}"
+      },
+      {
+        "id": "duplicate-key",
+        "http": 200,
+        "body": "{\"code\":9,\"code\":0,\"data\":{\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "not-json",
+        "http": 200,
+        "body": "OK"
+      },
+      {
+        "id": "no-body",
+        "http": 200,
+        "body": ""
+      }
+    ]
+  },
+  "expected": {
+    "confirmed": {
+      "outcome": "accepted",
+      "server_id": "123",
+      "unique_id": "m1"
+    },
+    "single-list": {
+      "outcome": "accepted",
+      "server_id": "123",
+      "unique_id": "m1"
+    },
+    "no-id": {
+      "outcome": "accepted"
+    },
+    "server-only": {
+      "outcome": "accepted",
+      "server_id": "987"
+    },
+    "unique-only": {
+      "outcome": "accepted",
+      "unique_id": "test+/="
+    },
+    "no-flag": {
+      "outcome": "unknown"
+    },
+    "failed-with-id": {
+      "outcome": "unknown"
+    },
+    "boolean": {
+      "outcome": "unknown"
+    },
+    "string": {
+      "outcome": "unknown"
+    },
+    "failed-item": {
+      "outcome": "unknown"
+    },
+    "wrong-target": {
+      "outcome": "unknown"
+    },
+    "wrong-guid": {
+      "outcome": "unknown"
+    },
+    "wrong-chat": {
+      "outcome": "unknown"
+    },
+    "multiple": {
+      "outcome": "unknown"
+    },
+    "empty": {
+      "outcome": "unknown"
+    },
+    "null": {
+      "outcome": "unknown"
+    },
+    "invalid-id": {
+      "outcome": "unknown"
+    },
+    "float": {
+      "outcome": "unknown"
+    },
+    "bad-code": {
+      "outcome": "unknown"
+    },
+    "denied": {
+      "outcome": "unknown"
+    },
+    "no-code": {
+      "outcome": "unknown"
+    },
+    "boolean-code": {
+      "outcome": "unknown"
+    },
+    "wrong-account": {
+      "outcome": "unknown"
+    },
+    "other-recipient": {
+      "outcome": "unknown"
+    },
+    "top-error": {
+      "outcome": "unknown"
+    },
+    "bad-http": {
+      "outcome": "unknown"
+    },
+    "duplicate-key": {
+      "outcome": "unknown"
+    },
+    "not-json": {
+      "outcome": "unknown"
+    },
+    "no-body": {
+      "outcome": "unknown"
+    }
+  }
+}
