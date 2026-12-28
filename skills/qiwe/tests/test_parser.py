@@ -137,6 +137,8 @@ class TextDeliveryContractTests(unittest.TestCase):
             build_text_request("g", "42", text, group=False, mentions=("7",))
         raw = b'{"code":0,"data":{"isSendSuccess":1}}'
         self.assertIsNone(parse_text_response(200, raw.ljust(MAX_RESPONSE_BYTES + 1), "g", "42"))
+        self.assertIsNone(parse_text_response(200, json.loads(raw), "g", "42"))
+        self.assertIsNone(parse_text_response(200.5, raw, "g", "42"))
 
 
 def source_field(event, name):

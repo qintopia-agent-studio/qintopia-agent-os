@@ -89,7 +89,7 @@ def _consistent(row: dict, guid: str, target: str) -> bool:
     )
 
 
-def confirmed_text_result(envelope: Any, guid: str, target: str) -> dict | None:
+def _confirmed_text_result(envelope: Any, guid: str, target: str) -> dict | None:
     """Return minimal, normalized evidence from a decoded 2xx body, or None for unknown."""
     if not target.strip() or not isinstance(envelope, dict) or "code" not in envelope:
         return None
@@ -125,7 +125,8 @@ def _parse_integer(literal: str) -> int | float:
 
 
 def parse_text_response(status: int, raw: bytes, guid: str, target: str) -> dict | None:
-    if not 200 <= status < 300:
+    if (type(status) is not int or not 200 <= status < 300 or not isinstance(raw, bytes)
+            or not isinstance(target, str) or not isinstance(guid, str)):
         return None
     try:
         envelope = parse_strict_bounded_json(
@@ -135,4 +136,4 @@ def parse_text_response(status: int, raw: bytes, guid: str, target: str) -> dict
         )
     except (ValueError, RecursionError):
         return None
-    return confirmed_text_result(envelope, guid, target)
+    return _confirmed_text_result(envelope, guid, target)
