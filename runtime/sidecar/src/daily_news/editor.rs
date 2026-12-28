@@ -41,7 +41,7 @@ fn key(kind: &str, s: &str) -> String {
 // The same boundary applies to the editing view and generated text.
 // Preserve ordinary dotted names but never let the editor add a locator.
 static WEB: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r#"(?i)(?:https?://|www\.|(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*(?::[0-9]+)?[/?#]|\.[\p{L}&&[^\x00-\x7f]]+[/?#])[^\s\p{Ps}\p{Pe}\p{Pi}\p{Pf}<>"'，。；！？、]*"#).unwrap()
+    regex::Regex::new(r#"(?i)(?:https?://|www\.|(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*(?::[0-9]+)?[/?#]|\.[\p{L}&&[^\x00-\x7f]]+[/?#])(?:[()\[\]]|[^\s\p{Ps}\p{Pe}\p{Pi}\p{Pf}<>"'，。；！？、])*"#).unwrap()
 });
 
 static NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -57,7 +57,29 @@ fn material(text: &str, host: &str) -> String {
     } else {
         text.replace(&unicode, host)
     };
-    let masked = WEB.replace_all(&normalized, "□");
+    // Keep a bracket belonging to surrounding prose. Brackets opened
+    // within a URL (including IPv6 hosts) are part of the masked span.
+    let mut rest = normalized.as_str();
+    let mut masked = String::new();
+    while let Some(address) = WEB.find(rest) {
+        masked.push_str(&rest[..address.start()]);
+        masked.push('□');
+        let mut closing = Vec::new();
+        let mut end = address.end();
+        for (i, ch) in address.as_str().char_indices() {
+            match ch {
+                '(' => closing.push(')'),
+                '[' => closing.push(']'),
+                ')' | ']' if closing.pop() != Some(ch) => {
+                    end = address.start() + i;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        rest = &rest[end..];
+    }
+    masked.push_str(rest);
     NAME.replace_all(&masked, |m: &regex::Captures<'_>| {
         let name = m[0].to_ascii_lowercase();
         if name == host
@@ -85,8 +107,6 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
         .with_timezone(&Utc);
     if published > now
         || published < cutoff(s, now, day)
-        || (!matches!(s.feed.as_str(), "default" | "all")
-            && raw["type"].as_str() != Some(s.feed.as_str()))
         || id.is_empty()
         || id.len() > 80
         || !id
@@ -166,6 +186,8 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
     // Only the masked summary can reach the editor, but the original title
     // must itself be safe because it is rendered without rewriting.
     let excluded = excluded
+        || (!matches!(s.feed.as_str(), "default" | "all")
+            && raw["type"].as_str() != Some(s.feed.as_str()))
         || invalid_display
         || a.author_name.trim().is_empty()
         || !clean(&a.author_name, 48)
