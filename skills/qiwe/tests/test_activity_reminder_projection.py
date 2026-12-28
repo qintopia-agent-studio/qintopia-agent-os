@@ -57,6 +57,16 @@ class ReminderProjectionTests(unittest.IsolatedAsyncioTestCase):
         self.send.assert_awaited_once()
         self.assertEqual(self.project()[STATUS], "已发送")
 
+    async def test_local_refusal_is_recorded_separately_without_replay(self):
+        self.service.upsert_activity(self.activity)
+        self.send.return_value = SimpleNamespace(success=False, raw_response={"outcome": "not_submitted"})
+        self.assertEqual((await self.worker.run_once(DUE)).failed, 1)
+        ledger = json.loads((self.logs / "reminders.json").read_text())
+        self.assertEqual(next(iter(ledger.values()))["send_result"]["outcome"], "not_submitted")
+        self.assertNotIn(STATUS, self.project())
+        self.assertEqual((await self.worker.run_once(DUE)).scanned, 0)
+        self.send.assert_awaited_once()
+
     async def test_unknown_and_malformed_ack_preserve_no_status_and_never_replay(self):
         for i, response in enumerate([None, SimpleNamespace(success="false"), SimpleNamespace(success=True, dry_run=True),
                                       SimpleNamespace(success=True, raw_response={"dryRun": True}),

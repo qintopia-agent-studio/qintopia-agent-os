@@ -149,3 +149,17 @@ def adapter_receipt(result: Any, target: str, guid: str = "") -> dict | None:
             or getattr(result, "dry_run", False) is not False):
         return None
     return _confirmed_text_result(getattr(result, "raw_response", None), guid, target)
+
+
+def unsubmitted_execution(result: Any) -> str | None:
+    """Only the adapter's explicit local markers can release an attempt reservation."""
+    raw = getattr(result, "raw_response", None)
+    if not isinstance(raw, dict):
+        return None
+    if set(raw) == {"dryRun"} and raw["dryRun"] is True:
+        return "simulated"
+    if set(raw) == {"skipped"} and raw["skipped"]:
+        return "skipped"
+    if raw == {"outcome": "not_submitted"} and getattr(result, "success", None) is False:
+        return "blocked"
+    return None

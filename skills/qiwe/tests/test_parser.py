@@ -3986,31 +3986,50 @@ class QiWeParserTests(unittest.TestCase):
         self.assertNotIn("room_id", suggestion)
         self.assertIs(suggestion["requiresApproval"], True)
 
-    def test_direct_message_tool_is_idempotent(self) -> None:
-        old_env = dict(os.environ)
-        args = {
-            "recipient_user_id": "7881303308049798",
-            "message": "投诉处理结果已确认。",
-            "idempotency_key": "complaint-direct-duplicate",
-            "purpose": "complaint_resolution",
-        }
-        try:
-            os.environ["QIWE_SEND_ENABLED"] = "false"
-            os.environ["QIWE_TOKEN"] = "test-token"
-            _DIRECT_TOOL_SEEN.clear()
+    def test_direct_tool_releases_only_proven_non_submissions(self):
+        args = {"recipient_user_id": "target", "message": "通知", "purpose": "notice"}
+        for enabled, expected in (("false", "simulated"), ("true", "blocked")):
+            with self.subTest(expected=expected), \
+                 patch.dict(os.environ, {"QIWE_SEND_ENABLED": enabled, "QIWE_TOKEN": "",
+                                         "QIWE_SPACE_TURN_POLICY_ENFORCEMENT_ENABLED": "0"}), \
+                 patch.object(adapter_module, "AIOHTTP_AVAILABLE", True), \
+                 patch.dict(_DIRECT_TOOL_SEEN, {}, clear=True), \
+                 patch.object(QiWeAdapter, "_ensure_direct_recipient_sendable", return_value=SendResult(success=True)), \
+                 patch.object(QiWeAdapter, "_submit_text", return_value=SendResult(
+                     success=True, raw_response={"code": 0, "data": {"isSendSuccess": 1}})) as post:
+                def invoke():
+                    return json.loads(asyncio.run(_handle_qiwe_send_direct_message(
+                        dict(args, idempotency_key="approved-attempt"))))
 
-            first = json.loads(asyncio.run(_handle_qiwe_send_direct_message(args)))
-            second = json.loads(asyncio.run(_handle_qiwe_send_direct_message(args)))
-        finally:
-            os.environ.clear()
-            os.environ.update(old_env)
-            _DIRECT_TOOL_SEEN.clear()
+                first = invoke()
+                self.assertFalse(first["success"])
+                self.assertEqual(first["execution"], expected)
+                self.assertEqual(first["outcome"], "not_submitted")
+                self.assertFalse(_DIRECT_TOOL_SEEN)
+                post.assert_not_called()
+                os.environ.update(QIWE_SEND_ENABLED="true", QIWE_TOKEN="simulated")
+                self.assertTrue(invoke()["success"])
+                duplicate = invoke()
+                self.assertTrue(duplicate["duplicate"])
+                self.assertFalse(duplicate["success"])
+                self.assertEqual(duplicate["outcome"], "unknown")
+                post.assert_awaited_once()
 
-        self.assertFalse(first["success"])
-        self.assertFalse(first["duplicate"])
-        self.assertFalse(second["success"])
-        self.assertTrue(second["duplicate"])
-        self.assertEqual(second["outcome"], "unknown")
+    @unittest.skipUnless(adapter_module.AIOHTTP_AVAILABLE, "requires aiohttp for loopback transport")
+    def test_text_connection_failure_precedes_submission(self):
+        import socket
+
+        adapter = QiWeAdapter(type("Config", (), {"extra": {}})())
+        adapter.qiwe.token, adapter.qiwe.send_enabled = "simulated", True
+        with socket.socket() as closed:
+            closed.bind(("127.0.0.1", 0))  # Bound but deliberately not listening.
+            adapter.qiwe.api_url = f"http://127.0.0.1:{closed.getsockname()[1]}/refused"
+            for group in (True, False):
+                result = asyncio.run(adapter._post_qiwe_body(
+                    adapter._build_send_body("42", "通知", guid="g", is_group=group)))
+                self.assertFalse(result.success)
+                self.assertFalse(result.retryable)
+                self.assertEqual(result.raw_response, {"outcome": "not_submitted"})
 
     def test_direct_tool_prior_unknown_precedes_later_contact_failure(self):
         args = {"recipient_user_id": "target", "message": "通知", "purpose": "notice",

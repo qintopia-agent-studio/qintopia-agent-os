@@ -7,9 +7,9 @@ from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, Iterable, List
 
 if "." in __package__:
-    from ..text_delivery import adapter_receipt
+    from ..text_delivery import adapter_receipt, unsubmitted_execution
 else:
-    from text_delivery import adapter_receipt
+    from text_delivery import adapter_receipt, unsubmitted_execution
 
 from .activity_service import ActivityService
 from .repository import ReminderJob
@@ -133,6 +133,9 @@ class ReminderWorker:
             "dry_run": False,
             "success": confirmed_live,
             "confirmed_live": confirmed_live,
+            "outcome": "accepted" if confirmed_live else (
+                "not_submitted" if unsubmitted_execution(send_result) else "unknown"
+            ),
             "message_id": getattr(send_result, "message_id", "") or "",
             "error": getattr(send_result, "error", "") or "",
             "retryable": False,

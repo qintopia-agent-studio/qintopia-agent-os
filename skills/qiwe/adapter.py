@@ -20,13 +20,16 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 try:
-    from aiohttp import ClientSession, ClientTimeout, web
+    from aiohttp import ClientConnectorError, ClientSession, ClientTimeout, InvalidURL, web
+
+    _PRE_CONNECT_ERRORS = (ClientConnectorError, InvalidURL)
 
     AIOHTTP_AVAILABLE = True
 except ImportError:  # pragma: no cover - exercised by Hermes check_fn in prod
     ClientSession = None  # type: ignore[assignment]
     ClientTimeout = None  # type: ignore[assignment]
     web = None  # type: ignore[assignment]
+    _PRE_CONNECT_ERRORS = ()
     AIOHTTP_AVAILABLE = False
 
 try:
@@ -3647,6 +3650,9 @@ class QiWeAdapter(BasePlatformAdapter):
                     data = text_wire.parse_text_response(
                         response.status, bytes(raw), params.get("guid", ""), params["toId"],
                     )
+        except _PRE_CONNECT_ERRORS:
+            return SendResult(success=False, error="QiWe text request not submitted", retryable=False,
+                              raw_response={"outcome": "not_submitted"})
         except Exception:
             return unknown
         if data is None:
@@ -5078,20 +5084,22 @@ async def _submit_text_tool(adapter: QiWeAdapter, body: dict, key: str, seen: Di
     digest, prior = _text_attempt(method, key, seen, reserve=True)
     if prior:
         return prior
+    unsubmitted = None
     try:
         result = await adapter._post_qiwe_body(body)
+        unsubmitted = text_wire.unsubmitted_execution(result)
     except Exception:
         return _text_tool_result(method, "attempted", "unknown", "missing_or_inconsistent_evidence")
     finally:
         with _TEXT_TOOL_LOCK:
-            seen[digest] = time.monotonic() + max(1, ttl)
-    raw = result.raw_response
-    if isinstance(raw, dict) and raw.get("dryRun") is True:
-        return _text_tool_result(method, "simulated", "not_submitted", "sending_disabled")
-    if isinstance(raw, dict) and raw.get("skipped"):
-        return _text_tool_result(method, "skipped", "not_submitted", "skipped")
-    if isinstance(raw, dict) and raw.get("outcome") == "not_submitted":
-        return _text_tool_result(method, "blocked", "not_submitted", "request_unavailable")
+            if unsubmitted is not None:
+                seen.pop(digest, None)
+            else:
+                # A cancelled request may have reached QiWe, too.
+                seen[digest] = time.monotonic() + max(1, ttl)
+    if unsubmitted is not None:
+        reason = {"simulated": "sending_disabled", "skipped": "skipped", "blocked": "request_unavailable"}
+        return _text_tool_result(method, unsubmitted, "not_submitted", reason[unsubmitted])
     data = text_wire.adapter_receipt(result, params["toId"], params.get("guid", ""))
     if data is not None:
         return _text_tool_result(method, "attempted", "accepted", "provider_confirmed",
