@@ -92,7 +92,12 @@ class TextDeliveryContractTests(unittest.TestCase):
             status = 307
 
             async def receive(request):
+                self.assertEqual(request.headers.get("Accept-Encoding"), "identity")
                 calls.append((request.path, (await request.json())["method"]))
+                if status == 200:
+                    import gzip
+                    receipt = json.dumps({"code": 0, "data": {"isSendSuccess": 1}}).encode()
+                    return web.Response(body=gzip.compress(receipt), headers={"Content-Encoding": "gzip"})
                 return web.json_response(
                     {"code": 0, "data": {"isSendSuccess": 1, "msgServerId": 7}},
                     headers={"Location": "/other"}, status=status if request.path == "/original" else 200,
@@ -111,7 +116,7 @@ class TextDeliveryContractTests(unittest.TestCase):
                 adapter.qiwe.api_url, adapter.qiwe.token, adapter.qiwe.send_enabled = url, "simulated", True
                 for group in (True, False):
                     body = adapter._build_send_body("42", "早安", guid="g", is_group=group)
-                    for status in (307, 308, 503, 201):
+                    for status in (307, 308, 503, 200, 201):
                         calls.clear()
                         result = await adapter._post_qiwe_body(body)
                         self.assertEqual(calls, [("/original", body["method"])])

@@ -587,6 +587,7 @@ pub(crate) fn send_group_text(
         &[
             ("Content-Type", "application/json".to_string()),
             ("Accept", "application/json".to_string()),
+            ("Accept-Encoding", "identity".to_string()),
             ("x-qiwei-token", token.to_owned()),
         ],
         &body,
@@ -614,6 +615,16 @@ pub(crate) fn classify_send_response(
     target: &str,
 ) -> SendOutcome {
     use crate::qiwe_text_protocol::{parse_text_response, Unconfirmed};
+    if response
+        .headers
+        .get("content-encoding")
+        .is_some_and(|encoding| !encoding.eq_ignore_ascii_case("identity"))
+    {
+        return SendOutcome::Ambiguous {
+            failure_code: "qiwe_text_response_parse_ambiguous",
+            response_summary: None,
+        };
+    }
     match parse_text_response(response.status, &response.body, guid, target) {
         Ok(receipt) => SendOutcome::Sent {
             response_summary: json!({
@@ -1351,6 +1362,19 @@ mod tests {
             assert!(matches!(result(body), SendOutcome::Ambiguous { .. }));
         }
     }
+    #[test]
+    fn encoded_text_receipts_cannot_prove_acceptance() {
+        let response = crate::bounded_http::HttpResponse {
+            status: 200,
+            headers: [("content-encoding".to_string(), "gzip".to_string())].into(),
+            body: br#"{"code":0,"data":{"isSendSuccess":1}}"#.to_vec(),
+        };
+        assert!(matches!(
+            classify_send_response(&response, "g", "42"),
+            SendOutcome::Ambiguous { .. }
+        ));
+    }
+
     #[test]
     fn text_redirect_cannot_forward_the_request() {
         use std::{

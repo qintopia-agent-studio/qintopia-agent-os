@@ -3635,13 +3635,17 @@ class QiWeAdapter(BasePlatformAdapter):
         unknown = SendResult(success=False, error="QiWe text acceptance unknown", retryable=False,
                              raw_response={"outcome": "unknown"})
         try:
-            async with ClientSession(timeout=timeout) as session:
+            async with ClientSession(timeout=timeout, auto_decompress=False) as session:
                 async with session.post(
                     self.qiwe.api_url,
-                    headers={"content-type": "application/json", "x-qiwei-token": self.qiwe.token},
+                    headers={"content-type": "application/json", "x-qiwei-token": self.qiwe.token,
+                             "Accept-Encoding": "identity"},
                     data=payload,
                     allow_redirects=False,
                 ) as response:
+                    if any(value.strip().lower() != "identity"
+                           for value in response.headers.getall("Content-Encoding", [])):
+                        return unknown
                     raw = bytearray()
                     async for chunk in response.content.iter_chunked(8192):
                         if len(raw) + len(chunk) > text_wire.MAX_RESPONSE_BYTES:
