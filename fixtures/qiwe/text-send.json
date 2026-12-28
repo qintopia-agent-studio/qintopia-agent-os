@@ -357,6 +357,86 @@
         "id": "finite-extra",
         "http": 200,
         "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"extra\":1e300}"
+      },
+      {
+        "id": "bom",
+        "http": 200,
+        "body": "\ufeff{\"code\":0,\"data\":{\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "optional-flags",
+        "http": 200,
+        "body": "{\"success\":true,\"dryRun\":false,\"skipped\":false,\"duplicate\":false,\"code\":0,\"data\":{\"success\":true,\"dryRun\":false,\"skipped\":false,\"duplicate\":false,\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "all-echoes",
+        "http": 200,
+        "body": "{\"success\":true,\"dryRun\":false,\"skipped\":false,\"duplicate\":false,\"code\":0,\"errorCode\":0,\"errcode\":0,\"isSendSuccess\":1,\"toId\":\"42\",\"chatId\":42,\"chat_id\":\"42\",\"roomId\":42,\"room_id\":\"42\",\"to_id\":\"42\",\"guid\":\"sim-account\",\"data\":[{\"success\":true,\"dryRun\":false,\"skipped\":false,\"duplicate\":false,\"code\":0,\"errorCode\":0,\"errcode\":0,\"isSendSuccess\":1,\"toId\":\"42\",\"chatId\":42,\"chat_id\":\"42\",\"roomId\":42,\"room_id\":\"42\",\"to_id\":\"42\",\"guid\":\"sim-account\"}]}"
+      },
+      {
+        "id": "contradictory-outer",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"isSendSuccess\":0}"
+      },
+      {
+        "id": "conflicting-item-code",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"code\":9}}"
+      },
+      {
+        "id": "duplicate-marker",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"duplicate\":true}}"
+      },
+      {
+        "id": "skipped-marker",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"skipped\":true}"
+      },
+      {
+        "id": "invalid-marker",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"success\":1}"
+      },
+      {
+        "id": "mismatched-room",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"room_id\":43}"
+      },
+      {
+        "id": "mismatched-errcode",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"errcode\":1}"
+      },
+      {
+        "id": "empty-server",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"msgServerId\":\"\"}"
+      },
+      {
+        "id": "invalid-unique-length",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"msgUniqueIdentifier\":\"mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm\"}"
+      },
+      {
+        "id": "upper-unique-length",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"msgUniqueIdentifier\":\"mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm\"}"
+      },
+      {
+        "id": "duplicate-key-extra",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"extra\":{\"a\":1,\"a\":1}}"
+      },
+      {
+        "id": "trailing-json",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1}}{}"
+      },
+      {
+        "id": "unconfirmed-denial",
+        "http": 200,
+        "body": "{\"code\":403}"
       }
     ]
   },
@@ -550,6 +630,55 @@
     },
     "finite-extra": {
       "outcome": "accepted"
+    },
+    "bom": {
+      "outcome": "unknown"
+    },
+    "optional-flags": {
+      "outcome": "accepted"
+    },
+    "all-echoes": {
+      "outcome": "accepted"
+    },
+    "contradictory-outer": {
+      "outcome": "unknown"
+    },
+    "conflicting-item-code": {
+      "outcome": "unknown"
+    },
+    "duplicate-marker": {
+      "outcome": "unknown"
+    },
+    "skipped-marker": {
+      "outcome": "unknown"
+    },
+    "invalid-marker": {
+      "outcome": "unknown"
+    },
+    "mismatched-room": {
+      "outcome": "unknown"
+    },
+    "mismatched-errcode": {
+      "outcome": "unknown"
+    },
+    "empty-server": {
+      "outcome": "unknown"
+    },
+    "invalid-unique-length": {
+      "outcome": "unknown"
+    },
+    "upper-unique-length": {
+      "outcome": "accepted",
+      "unique_id": "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm"
+    },
+    "duplicate-key-extra": {
+      "outcome": "unknown"
+    },
+    "trailing-json": {
+      "outcome": "unknown"
+    },
+    "unconfirmed-denial": {
+      "outcome": "unknown"
     }
   }
 }
