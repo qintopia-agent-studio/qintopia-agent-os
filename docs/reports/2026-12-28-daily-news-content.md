@@ -113,6 +113,19 @@ KiB，编辑响应最多 64 KiB，选择 JSON 最多 16 KiB。预算外的非法
 - [换行](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5074742258)
   LF、CRLF 和 CR 的参考样稿得到相同版式，空行和末尾换行均保留。
 
+### 第十三轮集中复核
+
+在 bbb374da 上新增对照，20 项通过、4 项失败。修复后专项 20261228142850-831f8a8389 实际执行 24 项，零失败、零跳过。五份模拟样稿逐字一致。
+
+- [新版依据](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5074976864)
+  供稿摘要中的网页链接先遮蔽再查剩余文字。明确同源新版的标题若不宜展示，新旧两版都不选。两种顺序均核对，其他新闻不受影响。
+- [转载域名](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5074976869)
+  回环核对来源的镜像子域名遮蔽与 Node.js 保留，拒绝摘要引用已遮蔽的地址。未标注用途的陌生点分名称只能原样照录，不猜它是不是产品或站点。
+- [异域文字](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5074976873)
+  不能确定陌生国际化域名从哪个汉字开始时，仅遮蔽可确定的地址后缀和路径。对照验证紧邻域名的取消事实和 12 场仍可见，完整地址不再出现。
+- [连续区间](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5074976877)
+  连续数字使用破折号或波浪号连接时核对整体。5–10 与 20–30 不能拼成 5–30。用文字或分隔空白描述的数量关系仍由编辑判断。
+
 ## 当前模拟样稿
 
 固定模拟响应经真实回环处理和排版生成。下列链接均为模拟。综合与同批换模板使用同样两条新闻。反馈要求文化在前、圆点、标题清楚时省略摘要、逐条标源。

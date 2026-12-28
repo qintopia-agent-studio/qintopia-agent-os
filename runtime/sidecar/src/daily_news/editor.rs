@@ -46,7 +46,7 @@ fn key(kind: &str, s: &str) -> String {
 // The same boundary applies to the editing view and generated text.
 // Preserve ordinary dotted names but never let the editor add a locator.
 static WEB: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r"(?i)(?:https?://|www\.|(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*(?::[0-9]+)?[/?#]|(?:[\p{L}\p{N}-]+\.)+[\p{L}&&[^\x00-\x7f]]+[/?#])[^\s，。；！？、（）【】“”《》]*").unwrap()
+    regex::Regex::new(r"(?i)(?:https?://|www\.|(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*(?::[0-9]+)?[/?#]|\.[\p{L}&&[^\x00-\x7f]]+[/?#])[^\s，。；！？、（）【】“”《》]*").unwrap()
 });
 
 static NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -64,7 +64,12 @@ fn material(text: &str, host: &str) -> String {
     };
     let masked = WEB.replace_all(&normalized, "□");
     NAME.replace_all(&masked, |m: &regex::Captures<'_>| {
-        if m[0].eq_ignore_ascii_case(host) {
+        let name = m[0].to_ascii_lowercase();
+        if name == host
+            || name
+                .strip_suffix(host)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+        {
             "□".to_owned()
         } else {
             m[0].to_owned()
@@ -77,12 +82,10 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
     raw.as_object()?;
     let mut a: Article = serde_json::from_value(raw.clone()).ok()?;
     // Whitespace folding would erase line/paragraph separators and other controls.
-    if a.summary
+    let invalid_display = a
+        .summary
         .chars()
-        .any(|c| display_control(c) && !matches!(c, '\r' | '\n' | '\t'))
-    {
-        return None;
-    }
+        .any(|c| display_control(c) && !matches!(c, '\r' | '\n' | '\t'));
     // Match literal phrases before layout changes whitespace or joins fields.
     let title = a.title.to_lowercase();
     let summary = a.summary.to_lowercase();
@@ -108,10 +111,6 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
             .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
         || a.author_name.trim().is_empty()
         || !clean(&a.author_name, 48)
-        || !clean(&a.title, 125)
-        || a.title.trim().chars().count() < 4
-        || a.summary.chars().count() > 3000
-        || a.summary.contains('@')
     {
         return None;
     }
@@ -142,9 +141,6 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
         url.set_fragment(None);
     }
     let title = a.title.trim().to_owned();
-    if !title.chars().any(char::is_alphanumeric) {
-        return None;
-    }
     // Ignore tracking parameters for article identity, keep the source link in the edition.
     if let Some(query) = url.query() {
         let kept = query
@@ -169,9 +165,16 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
     };
     let host = url.domain()?;
     let summary = material(&a.summary, host);
-    if !clean(&summary, 3000) {
-        return None;
-    }
+    // Metadata can establish recency even when text is unsafe to display.
+    // Only the masked summary can reach the editor, but the original title
+    // must itself be safe because it is rendered without rewriting.
+    let excluded = excluded
+        || invalid_display
+        || !clean(&a.title, 125)
+        || title.chars().count() < 4
+        || !title.chars().any(char::is_alphanumeric)
+        || a.summary.chars().count() > 3000
+        || !clean(&summary, 3000);
     Some(Candidate {
         id: String::new(),
         source_chars: source.chars().count(),
@@ -346,7 +349,7 @@ fn prose(s: &str, max: usize, c: &Candidate) -> bool {
 fn numbers(text: &str) -> impl Iterator<Item = &str> {
     static NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r"[+＋\-−－]?[.．]?\p{N}+(?:[.．,:：/\-]\p{N}+)*(?:[eE][+＋\-−－]?\p{N}+)?(?:[%％‰])?",
+            r"[+＋\-−－]?[.．]?\p{N}+(?:[.．,:：/\p{Pd}−~～〜]\p{N}+)*(?:[eE][+＋\-−－]?\p{N}+)?(?:[%％‰])?",
         )
         .unwrap()
     });

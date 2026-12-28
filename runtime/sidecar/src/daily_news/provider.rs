@@ -513,7 +513,7 @@ mod tests {
                     let mut conflict=article.clone();
                     conflict["url"]=json!("https://example.invalid/alternate");
                     conflict["title"]=json!("模拟小模型应用发布");
-                    conflict["summary"]=json!("本期包含 3 个案例。");
+                    conflict["summary"]=json!("本期包含 3 个案例。原文另见 mirror.example.invalid，涉及 Node.js。");
                     let rows=if stage<pages {vec![json!({});20]} else {vec![article,future,conflict]};
                     json!({"error_code":0,"result":{"list":rows}})
                 }else{
@@ -530,7 +530,7 @@ mod tests {
                         "exclusive":[["c1","c2"]],
                         "candidates":[{"id":"c1","title":"模拟大模型应用发布 □","summary":"本期包含 3 个案例。原文见 □，参考 □。",
                             "source_chars":origin.chars().count(),"title_chars":"模拟大模型应用发布 example.invalid/n".chars().count(),"published":"2026-12-26T00:00:01Z"},
-                        {"id":"c2","title":"模拟小模型应用发布","summary":"本期包含 3 个案例。","source_chars":"模拟编辑部 https://example.invalid/alternate".chars().count(),"title_chars":"模拟小模型应用发布".chars().count(),"published":"2026-12-26T00:00:01Z"}]}));
+                        {"id":"c2","title":"模拟小模型应用发布","summary":"本期包含 3 个案例。原文另见 □，涉及 Node.js。","source_chars":"模拟编辑部 https://example.invalid/alternate".chars().count(),"title_chars":"模拟小模型应用发布".chars().count(),"published":"2026-12-26T00:00:01Z"}]}));
                     assert!(!data.contains("sim-group") && !data.contains("sim-actor"));
                     assert_eq!(fields["candidates"][0]["id"],"c1");
                     assert_eq!(fields["limit"],15);
