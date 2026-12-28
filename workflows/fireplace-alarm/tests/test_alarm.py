@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 WORKFLOW = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(WORKFLOW))
+import anan_once
 import binding
 import control
 import dispatch
@@ -71,6 +72,12 @@ class FireplaceAlarm(unittest.TestCase):
             self.send(job, at=at, launch=Mock(), collect=lambda *_: ("accepted", "simulated"))
         return job
 
+    def assert_tickets(self, *hazards):
+        rows = self.db.execute("SELECT * FROM anan_once ORDER BY rowid").fetchall()
+        self.assertEqual([(r["kind"], r["hazards"]) for r in rows], [("alarm", h) for h in hazards])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM routes WHERE profile='anan'").fetchone()[0], 0)
+        return rows
+
     def shadow(self, *points):
         properties = {point["code"]: point for point in points}
         readings = [listen.subscription.sensors.format_reading(code, {"label": code}, properties)
@@ -86,8 +93,8 @@ class FireplaceAlarm(unittest.TestCase):
         for role in state.PROFILES:
             self.assertIsNone(self.claim(START + 5, role))
         self.push([dp(CO, 'alarm', START + 7)], at=START + 8)
-        for role in state.PROFILES:
-            self.assertEqual(self.claim(START + 8, role)['hazards'], state.SIGNALS[CO])
+        self.assertEqual(self.claim(START + 8)['hazards'], state.SIGNALS[CO])
+        self.assert_tickets(state.SIGNALS[CO])
 
     def test_contradictory_shadow_cannot_confirm_clear(self):
         for alarm_time in (START - 2, START - 1):
@@ -107,27 +114,34 @@ class FireplaceAlarm(unittest.TestCase):
         for profile in state.PROFILES:
             self.assertIsNone(self.claim(START + 61_000, profile))
 
-    def test_three_reminders_and_recovery_for_each_group(self):
+        self.assert_tickets()
+
+    def test_three_resident_reminders_and_recovery_but_one_operations_ticket(self):
         self.push([dp("checking_result", "check_success", START), dp(CO, "alarm", START)])
         for seconds, ordinal in [(0, 1), (29, None), (30, 2), (59, None), (60, 3), (90, None)]:
-            for profile in state.PROFILES:
-                job = self.claim(START + seconds * 1000, profile)
-                if ordinal is None:
-                    self.assertIsNone(job)
-                    continue
-                text = dispatch.render(job, TEXT)
-                self.assertIn("立即撤到室外空气新鲜处", text)
-                self.assertIn("120", text)
-                self.assertIn(f"第 {ordinal}/3 次", text)
-                self.assertIn("2026-11-27 18:38:41", text)
-                self.assertEqual("当班同事" in text, profile == "anan")
+            job = self.claim(START + seconds * 1000)
+            if ordinal is None:
+                self.assertIsNone(job)
+                continue
+            text = dispatch.render(job, TEXT)
+            self.assertIn("立即撤到室外空气新鲜处", text)
+            self.assertIn("120", text)
+            self.assertIn(f"第 {ordinal}/3 次", text)
+            self.assertIn("2026-11-27 18:38:41", text)
+            self.assertNotIn("当班同事", text)
         now = START + 100_000
         self.push([dp(CO, "normal", now)], now)
-        for profile in state.PROFILES:
-            text = dispatch.render(self.claim(now, profile), TEXT)
-            self.assertIn("一氧化碳状态恢复正常", text)
-            self.assertIn("等现场救援人员确认安全后再返回", text)
-            self.assertIsNone(self.claim(now + 61_000, profile))
+        text = dispatch.render(self.claim(now), TEXT)
+        self.assertIn("一氧化碳状态恢复正常", text)
+        self.assertIn("等现场救援人员确认安全后再返回", text)
+        self.assertIsNone(self.claim(now + 61_000))
+        ticket, = self.assert_tickets(2)
+        notice = anan_once.content(ticket, TEXT)
+        self.assertIn("当班同事", notice)
+        self.assertIn("一氧化碳", notice)
+        self.assertIn("2026-11-27 18:38:41", notice)
+        self.assertIn("立即撤到室外空气新鲜处", notice)
+        self.assertNotIn("/3", notice)
 
     def test_escalation_uses_next_slot_and_partial_recovery_keeps_active_hazard(self):
         self.push([dp(SMOKE, "alarm", START)])
@@ -141,7 +155,7 @@ class FireplaceAlarm(unittest.TestCase):
         self.assertNotIn("同时报警", text)
         self.assertIn("烟雾 2026-11-27 18:38:41.000", text)
         self.assertIn("一氧化碳 2026-11-27 18:38:43.000", text)
-        self.assertEqual(self.claim(START + 2000, "anan")["ordinal"], 1)
+        self.assert_tickets(1, 2)
         self.push([dp(SMOKE, "normal", START + 4000)], START + 4000)
         self.assertIsNone(self.claim(START + 30_000))
         last = self.claim(START + 60_000)
@@ -185,7 +199,7 @@ class FireplaceAlarm(unittest.TestCase):
         state.initialize(self.db, START + 1000)
         self.assertIsNone(self.claim(START + 1000))
         self.assertEqual(self.claim(START + 30_000)["ordinal"], 2)
-        self.assertEqual(self.claim(START + 30_000, "anan")["ordinal"], 1)
+        self.assert_tickets(1)
 
     def test_old_pending_recovery_is_superseded_by_new_incident(self):
         self.push([dp(SMOKE, "alarm", START)])
@@ -212,7 +226,7 @@ class FireplaceAlarm(unittest.TestCase):
         self.assertEqual(dispatch.read_shadow(run=run),
                          [dp(SMOKE, "normal", START + 1000), dp(CO, "alarm", START + 2000)])
 
-    def test_alarming_shadow_blocks_both_recoveries_until_matching_push(self):
+    def test_alarming_shadow_blocks_recovery_without_minting_a_ticket(self):
         self.push([dp(SMOKE, "alarm", START)])
         for role in state.PROFILES:
             self.claim(START, role)
@@ -226,14 +240,13 @@ class FireplaceAlarm(unittest.TestCase):
             for role in state.PROFILES:
                 self.assertIsNone(state.claim(restarted, role, START + 126_000))
         self.push([dp(CO, "alarm", START + 105_000)], START + 127_000)
-        for role in state.PROFILES:
-            job = self.claim(START + 127_000, role)
-            self.assertEqual((job["kind"], job["hazards"], job["ordinal"]), ("alarm", 2, 2))
+        job = self.claim(START + 127_000)
+        self.assertEqual((job["kind"], job["hazards"], job["ordinal"]), ("alarm", 2, 2))
         self.push([dp(CO, "normal", START + 130_000)], START + 130_000)
-        for role in state.PROFILES:
-            recovery = self.claim(START + 130_000, role)
-            self.assertEqual((recovery["kind"], recovery["hazards"]), ("recovery", 3))
-            self.assertIsNone(self.claim(START + 150_000, role))
+        recovery = self.claim(START + 130_000)
+        self.assertEqual((recovery["kind"], recovery["hazards"]), ("recovery", 3))
+        self.assertIsNone(self.claim(START + 150_000))
+        self.assert_tickets(1, 2)
 
     def test_newer_subscribed_normal_releases_shadow_hold_without_sending_shadow_alarm(self):
         self.push([dp(SMOKE, "alarm", START)])
@@ -287,34 +300,38 @@ class FireplaceAlarm(unittest.TestCase):
         job = self.claim(START + 125_001)
         self.assertEqual((job["incident"], job["kind"], job["ordinal"], job["hazards"]), (2, "alarm", 1, 2))
 
-    def test_short_followup_incident_preserves_final_recovery_for_both_groups(self):
+    def test_short_followup_preserves_resident_recovery_and_both_tickets(self):
         self.push([dp(SMOKE, "alarm", START)])
         for role in state.PROFILES:
             self.claim(START, role)
         self.push([dp(SMOKE, "normal", START + 1000)], START + 1000)
         self.push([dp(CO, "alarm", START + 1050)], START + 1050)
         self.push([dp(CO, "normal", START + 1150)], START + 1150)
-        for role in state.PROFILES:
-            job = self.claim(START + 1250, role)
-            self.assertEqual((job["kind"], job["hazards"], job["reported_at"]),
-                             ("recovery", 3, START + 1150))
-            self.assertIsNone(self.claim(START + 60_000, role))
+        job = self.claim(START + 1250)
+        self.assertEqual((job["kind"], job["hazards"], job["reported_at"]),
+                         ("recovery", 3, START + 1150))
+        self.assertIsNone(self.claim(START + 60_000))
+        self.assert_tickets(1, 2)
 
-    def test_new_incident_supersedes_only_the_group_with_an_accepted_warning(self):
+    def exercise_supersession(self, outcome, incident, hazards):
         self.push([dp(SMOKE, "alarm", START)])
-        for role in state.PROFILES:
-            self.claim(START, role)
+        self.claim(START)
         self.push([dp(SMOKE, "normal", START + 1000)], START + 1000)
         self.push([dp(CO, "alarm", START + 1050)], START + 1050)
-        self.claim(START + 1100, "anan")
-        uncertain = state.claim(self.db, "erhua", START + 1100)
-        self.send(uncertain, at=START+1100, launch=Mock(), collect=lambda *_: ("unknown", "timeout"))
+        warning = state.claim(self.db, "erhua", START + 1100)
+        self.send(warning, at=START+1100, launch=Mock(), collect=lambda *_: (outcome, "simulated"))
         self.push([dp(CO, "normal", START + 1500)], START + 1500)
-        for role, incident, hazards in [("anan", 2, 2), ("erhua", 1, 3)]:
-            recovery = self.claim(START + 1600, role)
-            self.assertEqual((recovery["kind"], recovery["incident"], recovery["hazards"]),
-                             ("recovery", incident, hazards))
-            self.assertIsNone(self.claim(START + 1700, role))
+        recovery = self.claim(START + 1600)
+        self.assertEqual((recovery["kind"], recovery["incident"], recovery["hazards"]),
+                         ("recovery", incident, hazards))
+        self.assertIsNone(self.claim(START + 1700))
+        self.assert_tickets(1, 2)
+
+    def test_new_incident_supersedes_only_the_group_with_an_accepted_warning(self):
+        self.exercise_supersession("accepted", 2, 2)
+
+    def test_unconfirmed_new_incident_keeps_prior_recovery(self):
+        self.exercise_supersession("unknown", 1, 3)
 
     def test_retracted_escalations_leave_original_reminder_deadlines(self):
         self.push([dp(SMOKE, "alarm", START)])
@@ -326,11 +343,11 @@ class FireplaceAlarm(unittest.TestCase):
                 self.push([dp(CO, value, at)], at)
             for role in state.PROFILES:
                 self.assertIsNone(self.claim(START + offset + 250, role))
-        for role in state.PROFILES:
-            for ordinal, offset in [(2, 30_000), (3, 60_000)]:
-                job = self.claim(START + offset, role)
-                self.assertEqual((job["ordinal"], job["hazards"]), (ordinal, 1))
-            self.assertIsNone(self.claim(START + 90_000, role))
+        for ordinal, offset in [(2, 30_000), (3, 60_000)]:
+            job = self.claim(START + offset)
+            self.assertEqual((job["ordinal"], job["hazards"]), (ordinal, 1))
+        self.assertIsNone(self.claim(START + 90_000))
+        self.assert_tickets(1, 2, 2)
 
     def test_prelaunch_failure_retries_same_warning_and_same_recovery(self):
         self.push([dp(CO, "alarm", START)])
@@ -338,7 +355,7 @@ class FireplaceAlarm(unittest.TestCase):
         with patch.object(binding, "fixed_community", return_value=True), patch.object(
                 subprocess, "Popen", side_effect=BlockingIOError(errno.EAGAIN, "simulated")):
             self.assertEqual(self.send(first), "failed")
-        self.assertEqual(self.claim(START, "anan")["ordinal"], 1)
+        self.assert_tickets(2)
         self.assertIsNone(self.claim(START + 4999))
         with closing(state.connect(self.path)) as restarted:
             retry = state.claim(restarted, "erhua", START + 5000)
@@ -352,7 +369,7 @@ class FireplaceAlarm(unittest.TestCase):
         self.push([dp(CO, "normal", START + 70_000)], START + 70_000)
         recovery = state.claim(self.db, "erhua", START + 70_000)
         state.finish(self.db, recovery, "failed", "prelaunch", START + 70_000)
-        self.assertEqual(self.claim(START + 70_000, "anan")["kind"], "recovery")
+        self.assert_tickets(2)
         self.assertIsNone(self.claim(START + 74_999))
         retry = self.claim(START + 75_000)
         self.assertEqual((retry["kind"], retry["ordinal"], retry["attempt"]), ("recovery", 4, 2))
@@ -366,7 +383,7 @@ class FireplaceAlarm(unittest.TestCase):
             job = state.claim(self.db, "erhua", START + offset, verify_late=lambda: [])
             self.assertEqual((job["ordinal"], job["attempt"]), (1, attempt))
             state.finish(self.db, job, "failed", "prelaunch", START + offset)
-        self.assertEqual(self.claim(START + 125_000, "anan")["ordinal"], 1)
+        self.assert_tickets(2)
         self.assertIsNone(self.claim(START + 179_999))
         for ordinal, offset in [(1, 180_000), (2, 210_000), (3, 240_000)]:
             self.assertEqual(self.claim(START + offset)["ordinal"], ordinal)
@@ -439,22 +456,24 @@ class FireplaceAlarm(unittest.TestCase):
                               ("silaoshi", "failed", "legacy")])
             state.apply(legacy, [dp(SMOKE, "normal", START + 61_000)], START + 61_000)
             state.apply(legacy, [dp(CO, "alarm", START + 62_000)], START + 62_000)
-            for role in state.PROFILES:
-                self.assertEqual(state.claim(legacy, role, START + 62_000)["ordinal"], 1)
+            self.assertEqual(state.claim(legacy, "erhua", START + 62_000)["ordinal"], 1)
+            self.assertIsNone(state.claim(legacy, "anan", START + 62_000))
+            tickets = legacy.execute("SELECT hazards,reported_at FROM anan_once").fetchall()
+            self.assertEqual([tuple(r) for r in tickets], [(2, START + 62_000)])
             self.assertEqual(legacy.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_platform_receipts_and_uncertain_delivery_are_independent(self):
         self.push([dp(SMOKE, "alarm", START)])
-        job = state.claim(self.db, "anan", START)
+        ticket, = self.assert_tickets(1)
         child = MagicMock(returncode=0)
         child.communicate.return_value = (json.dumps({"success": True, "platform": "wecom", "chat_id": "work",
                                                      "message_id": "accepted-1"}), None)
         launch = Mock(return_value=child)
-        self.assertEqual(self.send(job, launch=launch), "accepted")
-        profile, target, text = launch.call_args.args
-        self.assertEqual((profile, target), ("anan", "wecom:work"))
-        self.assertIn("请当班同事", text)
-        self.assertEqual(dispatch._receipt(profile, "wecom:other", child.communicate.return_value[0], 0)[0], "unknown")
+        self.assertIn("请当班同事", anan_once.content(ticket, TEXT))
+        # Legacy direct receipts can be read but must not launch a new Anan send.
+        receipt = child.communicate.return_value[0]
+        self.assertEqual(dispatch._receipt("anan", "wecom:work", receipt, 0), ("accepted", "accepted-1"))
+        self.assertEqual(dispatch._receipt("anan", "wecom:other", receipt, 0)[0], "unknown")
         other = state.claim(self.db, "erhua", START)
         reply = {"success": True, "raw_response": {"code": 0, "data": {"isSendSuccess": 1, "msgServerId": 42}}}
         self.assertEqual(dispatch._receipt("erhua", "qiwe:community", json.dumps(reply), 0), ("accepted", "42"))
@@ -462,7 +481,8 @@ class FireplaceAlarm(unittest.TestCase):
         self.assertEqual(self.send(other, launch=launch), "unknown")
         self.push([dp(SMOKE, "normal", START + 1000)], START + 1000)
         self.assertIsNone(self.claim(START + 1000))
-        self.assertEqual(self.claim(START + 1000, "anan")["kind"], "recovery")
+        self.assert_tickets(1)
+        launch.assert_called_once()
 
     def test_only_acknowledge_after_commit(self):
         consumer = Mock()

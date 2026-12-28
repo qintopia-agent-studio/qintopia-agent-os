@@ -5,6 +5,7 @@ import hashlib
 import io
 import stat
 import queue
+import shlex
 import subprocess
 import sys
 import json
@@ -15,9 +16,10 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
-from test_alarm import binding, control, dispatch, listen, state, report, SMOKE, CO, TEXT, dp
+from test_alarm import anan_once, binding, control, dispatch, listen, state, report, SMOKE, CO, TEXT, dp
 
 
 class ProfileDelivery(unittest.TestCase):
@@ -50,6 +52,66 @@ class ProfileDelivery(unittest.TestCase):
         return dispatch.deliver(self.db, job, TEXT, resolve=self.resolve, clock=lambda: self.now + offset,
                                 launch=launch or Mock(), collect=lambda *_: ('accepted', 'platform-fixture'))
 
+    def tickets(self):
+        return self.db.execute('SELECT * FROM anan_once ORDER BY rowid').fetchall()
+
+    def create_ticket(self, offset=None, *, db=None, resolve=None, launch=None):
+        """Exercise the actual worker against a local, simulated Hermes command."""
+        conn = db if db is not None else self.db
+        child = MagicMock(returncode=0)
+        child.communicate.return_value = (b'Created job: simulated-job\n', None)
+        start = launch if launch is not None else Mock(return_value=child)
+        local_state = SimpleNamespace(**vars(state))
+        if offset is not None:
+            local_state.now_ms = lambda: self.now + offset
+        local_binding = SimpleNamespace(**vars(binding))
+        local_binding.resolve = resolve or self.resolve
+        runner = SimpleNamespace(Popen=start, PIPE=subprocess.PIPE, DEVNULL=subprocess.DEVNULL,
+                                 TimeoutExpired=subprocess.TimeoutExpired)
+        with patch.multiple(anan_once, ROOT=self.path.parent, binding=local_binding,
+                            state=local_state, subprocess=runner):
+            return anan_once.create_next(conn)
+
+    def release_ticket(self, ticket, offset, send):
+        """Only the temporary profile can provide native job evidence in the test."""
+        profile = self.path.parent / 'profile'
+        (profile / 'cron').mkdir(parents=True, exist_ok=True)
+        token = ticket['token']
+        job = dict(id='simulated-job', name='fireplace-' + token, deliver=self.targets['anan'],
+                   failure_deliver='local', no_agent=True, script=binding.WRAPPER,
+                   schedule={'kind': 'once'}, repeat={'times': 1}, workdir=str(self.path.parent / token))
+        (profile / 'cron/jobs.json').write_text(json.dumps({'jobs': [job]}))
+        with patch.multiple(anan_once, ROOT=self.path.parent, PROFILE=profile), \
+             patch.object(binding, 'resolve', self.resolve), patch.object(state, 'now_ms', return_value=self.now + offset):
+            anan_once.release(self.db, token, TEXT, SimpleNamespace(sendall=send))
+
+    def test_native_ticket_fences_lost_handoff_and_cannot_confirm_qiwe(self):
+        self.push(dp(CO, 'alarm', self.now + 1), dp(SMOKE, 'alarm', self.now + 1), offset=2)
+        child = MagicMock(returncode=0)
+        child.communicate.return_value = (b'Created job: simulated-job\n', None)
+        launch = Mock(return_value=child)
+        self.assertTrue(self.create_ticket(3, launch=launch))
+        row, = self.tickets()
+        self.assertEqual((row['phase'], row['hazards']), ('created', 3))
+        command, = launch.call_args.args
+        self.assertEqual(command[1:5], ['-p', 'anan', 'cron', 'create'])
+        for flag, value in [('--repeat', '1'), ('--deliver', self.targets['anan']),
+                            ('--failure-deliver', 'local'), ('--script', binding.WRAPPER),
+                            ('--workdir', str(self.path.parent / row['token']))]:
+            self.assertEqual(command[command.index(flag) + 1], value)
+        self.assertIn('--no-agent', command)
+        send = Mock(side_effect=BrokenPipeError())
+        with self.assertRaises(BrokenPipeError):
+            self.release_ticket(row, 4, send)
+        state.initialize(self.db, self.now + 5)
+        self.release_ticket(row, 6, send)
+        self.assertFalse(self.create_ticket(7, launch=launch))
+        launch.assert_called_once()
+        send.assert_called_once()
+        self.assertIn('当班同事', send.call_args.args[0].decode())
+        self.assertEqual(self.tickets()[0]['phase'], 'released')
+        self.assertEqual(control.latest_incident(self.db)['routes'], {'anan': [], 'erhua': []})
+
     def test_independent_channel_latency_and_revocation_while_receipt_blocked(self):
         stop, release, got_both = threading.Event(), threading.Event(), threading.Event()
         launched = {}
@@ -60,15 +122,27 @@ class ProfileDelivery(unittest.TestCase):
             if len(launched) == 2:
                 got_both.set()
             return profile
-        def collect(_, profile, target, *_args):
-            if profile == 'anan' and not release.is_set():
-                return None
-            return 'accepted', 'platform-fixture'
-        def worker(profile):
-            dispatch.serve(profile, path=self.path, stop=stop.is_set, resolve=self.resolve, launch=launch,
-                           poll=collect, verify_late=lambda: [])
+        def create(command, **kwargs):
+            self.assertEqual(command[1:5], ['-p', 'anan', 'cron', 'create'])
+            with closing(state.connect(self.path)) as db:
+                row, = db.execute("SELECT * FROM anan_once").fetchall()
+            launch('anan', command[command.index('--deliver') + 1], anan_once.content(row, TEXT))
+            child = MagicMock(returncode=0)
+            def wait(timeout):
+                self.assertTrue(release.wait(5))
+                return b'Created job: simulated-job\n', None
+            child.communicate.side_effect = wait
+            return child
+        def worker():
+            with closing(state.connect(self.path)) as db:
+                while not stop.is_set():
+                    if self.create_ticket(db=db, launch=create):
+                        return
+                    stop.wait(0.01)
         with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = [pool.submit(worker, p) for p in state.PROFILES]
+            futures = [pool.submit(worker), pool.submit(dispatch.serve, 'erhua', path=self.path,
+                       stop=stop.is_set, resolve=self.resolve, launch=launch,
+                       poll=lambda *_: ('accepted', '123'), verify_late=lambda: [])]
             try:
                 stamps = []
                 def callback(points):
@@ -88,33 +162,47 @@ class ProfileDelivery(unittest.TestCase):
                 release.set()
             for f in futures:
                 f.result()
-        self.assertEqual(self.db.execute("SELECT count(*) FROM deliveries WHERE status='accepted' AND launched_at<=completed_at").fetchone()[0], 2)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM deliveries WHERE status='accepted' AND launched_at<=completed_at").fetchone()[0], 1)
+        row, = self.tickets()
+        self.assertEqual(row['phase'], 'created')
+        send = Mock()
+        self.release_ticket(row, 501, send)
+        send.assert_not_called()
 
     def test_unmount_revoke_remount_never_inherit_and_listener_continues(self):
         cases = [(p, action) for p in state.PROFILES for action in ('unmount', 'revoke')]
         for i, (role, action) in enumerate(cases):
             base = 10_000 * i
-            other = next(p for p in state.PROFILES if p != role)
             self.push(dp(CO, 'alarm', self.now + base + 2), offset=base + 2)
-            self.assertEqual(self.deliver(self.claim(role, base + 3), base + 3), 'accepted')
+            self.assertEqual(self.deliver(self.claim(offset=base + 3), base + 3), 'accepted')
+            self.assertTrue(self.create_ticket(base + 3))
             self.push(dp(CO, 'normal', self.now + base + 4), offset=base + 4)
             self.push(dp(SMOKE, 'alarm', self.now + base + 10), offset=base + 10)
-            job = self.claim(role, base + 11)
+            job = self.claim(offset=base + 11)
             self.admin(action, role, offset=base + 12)
             launch = Mock()
-            self.assertEqual(self.deliver(job, base + 13, launch), 'suppressed')
-            self.assertEqual(self.deliver(self.claim(other, base + 13), base + 13), 'accepted')
+            if role == 'erhua':
+                self.assertEqual(self.deliver(job, base + 13, launch), 'suppressed')
+                self.assertTrue(self.create_ticket(base + 13))
+                self.assertEqual(self.tickets()[-1]['phase'], 'created')
+            else:
+                self.assertTrue(self.create_ticket(base + 13, launch=launch))
+                self.assertEqual(self.tickets()[-1]['phase'], 'suppressed')
+                self.assertEqual(self.deliver(job, base + 13), 'accepted')
             if action == 'unmount':
                 self.admin('mount', role, offset=base + 14)
             self.assertIsNone(self.claim(role, base + 15))
             self.admin('grant', role, offset=base + 16)
+            self.assertFalse(self.create_ticket(base + 17, launch=launch))
             self.assertEqual(self.deliver(job, base + 17, launch), 'suppressed')
             self.assertIsNone(self.claim(role, base + 18))
             launch.assert_not_called()
             self.push(dp(SMOKE, 'normal', self.now + base + 20), offset=base + 20)
             self.assertIsNone(self.claim(role, base + 21))
             self.push(dp(CO, 'alarm', self.now + base + 30), offset=base + 30)
-            self.assertEqual(self.deliver(self.claim(role, base + 31), base + 31), 'accepted')
+            self.assertEqual(self.deliver(self.claim(offset=base + 31), base + 31), 'accepted')
+            self.assertTrue(self.create_ticket(base + 31))
+            self.assertEqual(self.tickets()[-1]['phase'], 'created')
             self.push(dp(CO, 'normal', self.now + base + 40), offset=base + 40)
 
     def test_drill_fresh_once_across_concurrent_callbacks_and_restart(self):
@@ -130,14 +218,20 @@ class ProfileDelivery(unittest.TestCase):
             list(pool.map(press, (40, 40, 41)))
         state.initialize(self.db, self.now + 80)
         launch = Mock()
-        for role in state.PROFILES:
-            job = self.claim(role)
-            self.assertEqual(self.deliver(job, 101, launch), 'accepted')
-            self.assertEqual(self.deliver(job, 102, launch), 'suppressed')
-            self.assertIsNone(self.claim(role, 103))
-        self.assertEqual(launch.call_count, 2)
-        for call in launch.call_args_list:
-            self.assertTrue(call.args[2].startswith('测试｜非警报'))
+        job = self.claim()
+        self.assertEqual(self.deliver(job, 101, launch), 'accepted')
+        self.assertEqual(self.deliver(job, 102, launch), 'suppressed')
+        self.assertIsNone(self.claim(offset=103))
+        launch.assert_called_once()
+        self.assertTrue(launch.call_args.args[2].startswith('测试｜非警报'))
+        self.assertTrue(self.create_ticket(104))
+        row, = self.tickets()
+        send = Mock()
+        self.release_ticket(row, 105, send)
+        self.release_ticket(row, 106, send)
+        send.assert_called_once()
+        self.assertTrue(send.call_args.args[0].decode().startswith('测试｜非警报'))
+        self.assertFalse(self.create_ticket(107))
         self.admin('drill', '--seconds', '1', offset=200)
         self.push(check(1000), offset=1200)
         self.assertIsNone(self.claim(offset=1200))
@@ -147,10 +241,15 @@ class ProfileDelivery(unittest.TestCase):
         self.admin('drill', '--seconds', '1')
         self.push(dp('checking_result', 'check_success', self.now + 1), offset=2)
         job = self.claim(offset=3)
-        late = self.claim('anan', 3)
         launch = Mock()
-        self.assertEqual(self.deliver(late, 1000, launch), 'expired')
+        # The press is inside the drill window. Anan's ticket survives the
+        # window but is suppressed by danger before its body is handed off.
+        self.assertTrue(self.create_ticket(1000))
+        ticket, = self.tickets()
+        self.assertEqual(ticket['phase'], 'created')
         self.push(dp(CO, 'alarm', self.now + 1001), offset=1001)
+        self.release_ticket(ticket, 1002, launch)
+        self.assertEqual(self.tickets()[0]['phase'], 'suppressed')
         self.assertEqual(self.deliver(job, 1002, launch), 'suppressed')
         launch.assert_not_called()
         with self.assertRaises(ValueError):
@@ -159,7 +258,8 @@ class ProfileDelivery(unittest.TestCase):
         self.push(dp('checking_result', 'check_success', self.now + 1102), dp(SMOKE, 'alarm', self.now + 1102), offset=1102)
         job = self.claim(offset=1103)
         self.assertEqual((job['kind'], job['hazards']), ('alarm', 3))
-        self.assertEqual(self.db.execute('SELECT count(*) FROM drill_routes').fetchone()[0], 2)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM drill_routes').fetchone()[0], 1)
+        self.assertEqual([t['kind'] for t in self.tickets()], ['drill', 'alarm', 'alarm'])
 
     def test_verified_fixed_group_proof_rejects_target_profile_expiry_and_identity_drift(self):
         group = 'qiwe:community-fixture'
@@ -235,11 +335,12 @@ class ProfileDelivery(unittest.TestCase):
 
     def test_binding_failure_never_falls_back_and_blocks_old_entries(self):
         self.push(dp(SMOKE, 'alarm', self.now + 3), offset=3)
-        job = self.claim('anan')
         launch = Mock()
-        self.assertEqual(dispatch.deliver(self.db, job, TEXT, launch=launch, clock=lambda: self.now + 100), 'unavailable')
+        self.assertTrue(self.create_ticket(100, resolve=Mock(side_effect=binding.Unavailable()), launch=launch))
+        self.assertEqual(self.tickets()[0]['phase'], 'suppressed')
         launch.assert_not_called()
         self.admin('grant', 'anan', offset=101)
+        self.assertFalse(self.create_ticket(102))
         self.assertIsNone(self.claim('anan', 102))
         self.assertEqual(self.deliver(self.claim(), 103), 'accepted')
         with patch.object(binding, 'ROUTES', self.path.with_name('missing')), redirect_stdout(io.StringIO()) as out:
@@ -260,10 +361,13 @@ class ProfileDelivery(unittest.TestCase):
         self.push(dp(SMOKE, 'alarm', self.now + 20), offset=42)
         self.assertIsNone(self.claim('anan', 42))
         self.push(dp(SMOKE, 'alarm', self.now + 20), dp(CO, 'alarm', self.now + 43), offset=45)
-        for role, ordinal in [('anan', 1), ('erhua', 2)]:
-            job = self.claim(role, 45)
-            self.assertEqual((job['hazards'], job['ordinal']), (3, ordinal))
-            self.assertEqual(self.deliver(job, 46), 'accepted')
+        job = self.claim('erhua', 45)
+        self.assertEqual((job['hazards'], job['ordinal']), (3, 2))
+        self.assertEqual(self.deliver(job, 46), 'accepted')
+        ticket, = self.tickets()
+        self.assertEqual((ticket['hazards'], ticket['reported_at']), (2, self.now + 43))
+        self.assertTrue(self.create_ticket(46))
+        self.assertEqual(self.tickets()[0]['phase'], 'created')
 
     def test_grant_samples_transaction_time_after_proof(self):
         self.admin('revoke', 'anan')
@@ -285,7 +389,11 @@ class ProfileDelivery(unittest.TestCase):
         self.admin('drill', '--seconds', '10')
         self.push(dp(CO, 'normal', self.now + 10), dp('checking_result', 'check_success', self.now + 10), offset=11)
         self.push(dp(CO, 'alarm', self.now + 9), offset=12)
-        self.assertEqual(self.deliver(self.claim('anan', 12), 12), 'accepted')
+        self.assertTrue(self.create_ticket(12))
+        ticket, = self.tickets()
+        send = Mock()
+        self.release_ticket(ticket, 12, send)
+        send.assert_called_once()
         job = self.claim('erhua', 12)
         self.push(dp(CO, 'alarm', self.now + 13), offset=13)
         self.push(dp(CO, 'normal', self.now + 14), offset=14)
@@ -373,20 +481,23 @@ class ProfileDelivery(unittest.TestCase):
                 def delay():
                     entered.set()
                     self.assertTrue(release.wait(5))
-                def blocked(job):
+                def blocked():
                     def resolve(profile, now):
                         if phase == 'proof':
                             delay()
                         return self.resolve(profile, now)
-                    def launch(*_):
+                    def launch(*args, **kwargs):
                         if phase == 'start':
                             delay()
+                        child = MagicMock(returncode=0)
+                        child.communicate.return_value = (b'Created job: simulated-job\n', None)
+                        return child
                     with closing(state.connect(self.path)) as db:
-                        return dispatch.deliver(db, job, TEXT, resolve=resolve, launch=launch, collect=lambda *_: ('accepted', 'ok'))
+                        return self.create_ticket(at-self.now, db=db, resolve=resolve, launch=launch)
                 at = self.now + (10 if phase == 'proof' else 100)
                 self.push(dp(CO, 'alarm', at), offset=at-self.now)
                 with ThreadPoolExecutor(max_workers=1) as pool:
-                    future = pool.submit(blocked, self.claim('anan', at-self.now))
+                    future = pool.submit(blocked)
                     try:
                         self.assertTrue(entered.wait(2))
                         start = time.monotonic()
@@ -398,7 +509,9 @@ class ProfileDelivery(unittest.TestCase):
                         self.assertLess(launched[0] - start, 2)
                     finally:
                         release.set()
-                    self.assertEqual(future.result(), 'accepted')
+                    self.assertTrue(future.result())
+                    self.assertEqual(self.tickets()[-1]['phase'], 'created')
+                    self.assertFalse(self.create_ticket(stamp-self.now))
                 stamp = at + 2
                 self.push(dp(CO, 'normal', stamp), offset=stamp-self.now)
 
@@ -419,7 +532,7 @@ class ProfileDelivery(unittest.TestCase):
                     return None
             return 'accepted', 'fixture'
         with ThreadPoolExecutor(max_workers=1) as pool:
-            worker = pool.submit(dispatch.serve, 'anan', path=self.path, stop=stop.is_set, resolve=self.resolve,
+            worker = pool.submit(dispatch.serve, 'erhua', path=self.path, stop=stop.is_set, resolve=self.resolve,
                                  launch=launch, poll=collect, verify_late=lambda: [])
             try:
                 self.assertTrue(waiting.wait(2))
@@ -494,60 +607,53 @@ class ProfileDelivery(unittest.TestCase):
 
     def test_old_shadow_in_progress_does_not_delay_new_alarm(self):
         release, stop = threading.Event(), threading.Event()
-        entered = {p: threading.Event() for p in state.PROFILES}
-        sent = {p: threading.Event() for p in state.PROFILES}
-        launched = {}
-        discarded = {p: threading.Event() for p in state.PROFILES}
+        entered, sent, discarded = (threading.Event() for _ in range(3))
+        launched = []
         def logged(msg, *args):
-            if msg == 'discarded stale shadow profile=%s':
-                discarded[args[0]].set()
+            if msg == 'discarded stale shadow profile=%s' and args[0] == 'erhua':
+                discarded.set()
         self.now -= 65_000
         self.db.execute('UPDATE installation SET armed_at=?', (self.now,))
         self.db.execute('UPDATE mounts SET since=?,expires=?', (self.now, self.now+90_000))
         self.push(dp(SMOKE, 'alarm', self.now+1), offset=1)
-        for role in state.PROFILES:
-            self.deliver(self.claim(role, 2), 2)
+        self.assertEqual(self.deliver(self.claim(offset=2), 2), 'accepted')
+        self.assertTrue(self.create_ticket(2))
         self.push(dp(SMOKE, 'normal', self.now+3), offset=3)
-        def verify(profile):
-            entered[profile].set()
+        def verify():
+            entered.set()
             self.assertTrue(release.wait(5))
             return [dp(CO, 'normal', state.now_ms())]
         def launch(profile, target, text):
-            launched[profile] = time.monotonic()
+            self.assertEqual(profile, 'erhua')
             self.assertIn('一氧化碳报警', text)
             self.assertFalse(release.is_set())
-            sent[profile].set()
-        def worker(profile):
-            dispatch.serve(profile, path=self.path, stop=stop.is_set, resolve=self.resolve,
-                           launch=launch, poll=lambda *_: ('accepted','fixture'), verify_late=lambda: verify(profile))
-        with patch.object(dispatch.logging, 'info', side_effect=logged), ThreadPoolExecutor(max_workers=2) as pool:
-            futures = [pool.submit(worker, role) for role in state.PROFILES]
+            launched.append(time.monotonic())
+            sent.set()
+        with patch.object(dispatch.logging, 'info', side_effect=logged), ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(dispatch.serve, 'erhua', path=self.path, stop=stop.is_set, resolve=self.resolve,
+                                 launch=launch, poll=lambda *_: ('accepted','fixture'), verify_late=verify)
             try:
-                for event in entered.values():
-                    self.assertTrue(event.wait(2))
+                self.assertTrue(entered.wait(2))
                 begin = time.monotonic()
                 listen.on_report(self.db, [dp(CO, 'alarm', state.now_ms())])
-                for event in sent.values():
-                    self.assertTrue(event.wait(2))
-                elapsed = {p: round(1000*(t-begin), 3) for p,t in launched.items()}
-                self.assertTrue(all(0 <= ms < 2000 for ms in elapsed.values()), elapsed)
-                print('simulated dual launch with old shadow still blocked (ms):', elapsed)
+                self.assertTrue(self.create_ticket())
+                self.assertEqual([(t['hazards'], t['phase']) for t in self.tickets()],
+                                 [(1, 'created'), (2, 'created')])
+                self.assertLess(time.monotonic() - begin, 2)
+                self.assertTrue(sent.wait(2))
+                self.assertLess(launched[0] - begin, 2)
                 release.set()
-                for event in discarded.values():
-                    self.assertTrue(event.wait(2))
+                self.assertTrue(discarded.wait(2))
                 self.assertEqual(self.db.execute("SELECT count(*) FROM deliveries WHERE kind='recovery'").fetchone()[0], 0)
             finally:
                 stop.set()
                 release.set()
-            for future in futures:
-                future.result()
+            future.result()
         self.assertTrue(state.danger(self.db))
 
     def test_reclaim_only_versioned_unstarted_alarm_and_recovery(self):
         self.push(dp(SMOKE, 'alarm', self.now+1), offset=1)
-        for role in state.PROFILES:
-            self.claim(role, 2)
-        self.db.execute("UPDATE deliveries SET claim_version=NULL WHERE profile='anan'")
+        self.claim(offset=2)
         def restart(role, offset):
             with closing(state.connect(self.path)) as db, state.profile_fence(db, role, worker=True):
                 state.reclaim(db, role, self.now+offset)
@@ -564,6 +670,14 @@ class ProfileDelivery(unittest.TestCase):
         self.assertEqual((new['kind'], new['ordinal'], new['attempt']), ('recovery',4,2))
         self.assertEqual(self.deliver(old, 10), 'suppressed')
         self.assertEqual(self.deliver(new, 11), 'accepted')
+
+    def test_pre_version_reservation_is_not_reclaimed(self):
+        self.push(dp(SMOKE, 'alarm', self.now+1), offset=1)
+        self.assertIsNotNone(self.claim(offset=2))
+        self.db.execute("UPDATE deliveries SET claim_version=NULL WHERE profile='erhua'")
+        with closing(state.connect(self.path)) as db, state.profile_fence(db, 'erhua', worker=True):
+            state.reclaim(db, 'erhua', self.now + 3)
+        self.assertIsNone(self.claim(offset=4))
 
     def test_external_entry_sees_intent_and_crash_survives_revocation(self):
         self.push(dp(CO, 'alarm', self.now+1), offset=1)
@@ -635,28 +749,37 @@ class ProfileDelivery(unittest.TestCase):
         def resolve(profile, now):
             return profile+'-verified', self.now+200_000, self.targets[profile]
         self.push(dp(SMOKE, 'alarm', self.now+1), offset=1)
-        for role in state.PROFILES:
-            self.deliver(self.claim(role, 1), 1)
-        # A new smoke reading must not freshen a delayed CO escalation.
+        self.assertEqual(self.deliver(self.claim(offset=1), 1), 'accepted')
+        self.assertTrue(self.create_ticket(1, resolve=resolve))
+        # Fresh smoke must not freshen a delayed CO escalation. Only CO mints a new ticket.
         self.push(dp(CO, 'alarm', self.now+2), dp(SMOKE, 'alarm', self.now+96_000), offset=96_000)
-        self.assertTrue(state.plan(self.db, 'anan', self.now+96_000)['late'])
+        self.assertTrue(state.plan(self.db, 'erhua', self.now+96_000)['late'])
         self.push(dp(CO, 'alarm', self.now+96_001), offset=96_001)
+        self.assertEqual([(t['hazards'], t['reported_at']) for t in self.tickets()],
+                         [(1, self.now + 1), (2, self.now + 2)])
         stop, arrivals = threading.Event(), queue.Queue()
         def launch(profile, _, text):
             arrivals.put((profile, text, time.monotonic()))
         queries = []
         before = time.monotonic()
-        with ThreadPoolExecutor(2) as pool:
-            workers = [pool.submit(dispatch.serve, p, path=self.path, stop=stop.is_set, resolve=resolve,
-                                   launch=launch, poll=lambda *_: ('accepted','ok'), verify_late=lambda p=p: queries.append(p)) for p in state.PROFILES]
+        with ThreadPoolExecutor(1) as pool:
+            worker = pool.submit(dispatch.serve, 'erhua', path=self.path, stop=stop.is_set, resolve=resolve,
+                                 launch=launch, poll=lambda *_: ('accepted','ok'), verify_late=lambda: queries.append(1))
             try:
-                seen = [arrivals.get(timeout=2) for _ in workers]
-                self.assertEqual({x[0] for x in seen}, set(state.PROFILES))
-                self.assertTrue(all('烟雾和一氧化碳报警' in x[1] and '同时报警' not in x[1] and '第 2/3' in x[1] and x[2]-before < 2 for x in seen))
+                self.assertTrue(self.create_ticket(96_002, resolve=resolve))
+                ticket = self.tickets()[-1]
+                self.assertEqual(ticket['phase'], 'created')
+                self.assertIn('一氧化碳报警', anan_once.content(ticket, TEXT))
+                self.assertLess(time.monotonic() - before, 2)
+                profile, text, started = arrivals.get(timeout=2)
+                self.assertEqual(profile, 'erhua')
+                self.assertIn('烟雾和一氧化碳报警', text)
+                self.assertNotIn('同时报警', text)
+                self.assertIn('第 2/3', text)
+                self.assertLess(started - before, 2)
             finally:
                 stop.set()
-            for worker in workers:
-                worker.result()
+            worker.result()
         self.assertEqual(queries, [])
 
     def test_delayed_recovery_requires_both_readings_and_final_kind_admission(self):
@@ -831,7 +954,9 @@ class ProfileDelivery(unittest.TestCase):
         job = self.claim(offset=4)
         self.assertEqual(dispatch.deliver(self.db,job,TEXT,resolve=Mock(side_effect=binding.Unavailable()),clock=lambda:self.now+4),'unavailable')
         self.assertEqual(self.latest_drill(4)['routes']['erhua']['status'],'suppressed')
-        self.assertEqual(self.latest_drill(4)['routes']['anan']['status'],'ready')
+        self.assertNotIn('anan', self.latest_drill(4)['routes'])
+        self.assertEqual([(r['phase'], r['reported_at']) for r in self.tickets()],
+                         [('ready', self.now + 1), ('ready', self.now + 3)])
         with patch.object(dispatch,'audit') as audit:
             self.assertEqual(self.deliver(job,5),'suppressed')
             audit.assert_not_called()
@@ -848,20 +973,21 @@ class ProfileDelivery(unittest.TestCase):
             base = i * 70_000
             self.push(dp(SMOKE, 'alarm', self.now+base+1), offset=base+1)
             for delay in (1, 30001, 60001):
-                for role in state.PROFILES:
-                    job = self.claim(role, base+delay)
-                    self.assertEqual(job['ordinal'], 1+delay//30000)
-                    # Both simulated fixed bindings outlive this multi-round scenario.
-                    dispatch.deliver(self.db, job, TEXT, resolve=lambda p,n:(p+'-verified', self.now+300_000,self.targets[p]),
-                                     launch=Mock(), collect=lambda *_:('accepted','123'), clock=lambda:self.now+base+delay)
+                job = self.claim(offset=base+delay)
+                self.assertEqual(job['ordinal'], 1+delay//30000)
+                outcome = dispatch.deliver(self.db, job, TEXT, resolve=lambda p,n:(p+'-verified', self.now+300_000,self.targets[p]),
+                                           launch=Mock(), collect=lambda *_:('accepted','123'), clock=lambda:self.now+base+delay)
+                self.assertEqual(outcome, 'accepted')
+                self.assertEqual(len(self.tickets()), i*2+1)
             clear, reopen = base+60002, base+60003
             packet = [dp(new_code,'alarm',self.now+reopen),dp(SMOKE,'normal',self.now+clear),
                       dp(new_code,'normal',self.now+reopen),dp(new_code,'alarm',self.now+reopen)]
             self.push(*packet, offset=reopen)
             self.push(*reversed(packet), offset=reopen)
-            for role in state.PROFILES:
-                job = self.claim(role,reopen)
-                self.assertEqual((job['ordinal'], job['hazards'],job['kind']), (1,state.SIGNALS[new_code],'alarm'))
+            job = self.claim(offset=reopen)
+            self.assertEqual((job['ordinal'], job['hazards'],job['kind']), (1,state.SIGNALS[new_code],'alarm'))
+            self.assertEqual(len(self.tickets()), i*2+2)
+            self.assertEqual(self.tickets()[-1]['hazards'], state.SIGNALS[new_code])
             self.push(dp(new_code,'normal',self.now+reopen+1),offset=reopen+1)
         self.assertEqual(self.db.execute('SELECT COUNT(*) FROM incidents').fetchone()[0],4)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM deliveries WHERE kind='recovery'").fetchone()[0],0)
@@ -882,14 +1008,14 @@ class ProfileDelivery(unittest.TestCase):
 
     def test_recovery_waits_for_earlier_warning_only_in_same_generation(self):
         self.push(dp(CO,'alarm',self.now+1),offset=1)
-        earlier = [dispatch.start(self.db,self.claim(role,2),TEXT,self.resolve,Mock(),lambda:self.now+2)
-                   for role in state.PROFILES]
+        earlier = dispatch.start(self.db,self.claim(offset=2),TEXT,self.resolve,Mock(),lambda:self.now+2)
         self.push(dp(CO,'normal',self.now+3),dp(SMOKE,'alarm',self.now+4),offset=4)
         self.deliver(self.claim(offset=4),4)
         self.push(dp(SMOKE,'normal',self.now+5),offset=5)
         self.assertIsNone(self.claim(offset=6))
-        dispatch.complete(self.db,earlier[1],lambda *_:('accepted','123'),lambda:self.now+7)
-        self.assertEqual(self.claim(offset=8)['kind'],'recovery')  # Other identity is still waiting.
+        dispatch.complete(self.db,earlier,lambda *_:('accepted','123'),lambda:self.now+7)
+        self.assertEqual([row['phase'] for row in self.tickets()], ['ready', 'ready'])
+        self.assertEqual(self.claim(offset=8)['kind'],'recovery')  # Pending Anan jobs are independent.
 
     def test_future_check_does_not_reserve_its_dedup_key(self):
         self.admin('drill','--seconds','2')
@@ -952,22 +1078,26 @@ class ProfileDelivery(unittest.TestCase):
         self.admin('drill','--seconds','10')
         self.push(dp('checking_result','check_success',self.now+1),offset=1)
         self.claim(offset=2)
-        other = self.claim('anan',2)
         with self.assertRaises(SystemExit):
-            self.deliver(other,3,Mock(side_effect=SystemExit()))
+            self.create_ticket(3, launch=Mock(side_effect=SystemExit()))
+        with closing(state.connect(self.path)) as reopened:
+            state.initialize(reopened, self.now + 4)
+            self.assertFalse(self.create_ticket(4, db=reopened))
+        ticket, = self.tickets()
+        self.assertEqual(ticket['phase'], 'creating')
+        self.assertIsNone(ticket['released_at'])
         launch = Mock()
         def run(role):
             loops = iter([False, False, True])
             dispatch.serve(role,path=self.path,stop=lambda:next(loops),resolve=self.resolve,
                            launch=launch,poll=lambda *_:('accepted','4512'))
-        for role in state.PROFILES:
-            run(role)
-            run(role)
+        run('erhua')
+        run('erhua')
         launch.assert_called_once()
         routes = self.latest_drill(5)['routes']
         self.assertEqual((routes['erhua']['attempt'],routes['erhua']['generation'],routes['erhua']['message_id']), (2,2,'4512'))
-        self.assertEqual(routes['anan']['status'],'unknown')
-        self.assertNotIn('message_id',routes['anan'])
+        self.assertNotIn('anan', routes)
+        self.assertIsNone(ticket['job_id'])
         self.admin('drill','--seconds','1',offset=6)
         self.push(dp('checking_result','check_success',self.now+7),offset=7)
         self.claim(offset=8)
@@ -1083,18 +1213,24 @@ class ProfileDelivery(unittest.TestCase):
         check.assert_called_once()
         self.assertFalse(state.danger(self.db))
 
-    def test_reserved_warning_ages_then_conservative_recheck_launches_once(self):
+    def check_aged_warning(self, snapshot):
         self.push(dp(SMOKE, 'alarm', self.now+1), offset=1)
         launch = Mock()
         self.assertEqual(self.deliver(self.claim(offset=2), 65_002, launch), 'suppressed')
-        for profile, snapshot in [('erhua', []), ('anan', [dp(SMOKE,'alarm',self.now+62_000)])]:
-            check = Mock(return_value=snapshot)
-            job = state.claim(self.db, profile, self.now+65_003, verify_late=check)
-            self.assertEqual((job['ordinal'], job['checked_at']), (1, self.now+65_003))
-            self.assertEqual(self.deliver(job, 65_004, launch), 'accepted')
-            self.assertIsNone(self.claim(profile, 65_005))
-            check.assert_called_once()
-        self.assertEqual(launch.call_count, 2)
+        check = Mock(return_value=snapshot)
+        job = state.claim(self.db, 'erhua', self.now+65_003, verify_late=check)
+        self.assertEqual((job['ordinal'], job['checked_at']), (1, self.now+65_003))
+        self.assertEqual(self.deliver(job, 65_004, launch), 'accepted')
+        self.assertIsNone(self.claim(offset=65_005))
+        check.assert_called_once()
+        launch.assert_called_once()
+        self.assertEqual([t['reported_at'] for t in self.tickets()], [self.now + 1])
+
+    def test_reserved_warning_ages_then_conservative_recheck_launches_once(self):
+        self.check_aged_warning([])
+
+    def test_reserved_warning_rechecks_active_shadow_without_a_second_ticket(self):
+        self.check_aged_warning([dp(SMOKE, 'alarm', self.now+62_000)])
 
     def test_regrant_requires_transition_then_reactivation_advances_remaining_slots(self):
         n = self.now
@@ -1139,7 +1275,9 @@ class ProfileDelivery(unittest.TestCase):
                              clock=lambda:n+offset,collect=lambda *_:result)
         self.push(dp(SMOKE,'alarm',n+1), offset=5)
         send('erhua',6,('accepted','123'))
-        send('anan',7,('unknown','private diagnostic'))
+        child = MagicMock(returncode=1)
+        child.communicate.return_value = (b'private diagnostic', None)
+        self.assertTrue(self.create_ticket(7, launch=Mock(return_value=child)))
         self.push(dp(CO,'alarm',n+8), offset=12)
         send('erhua',13,('accepted','456'))
         self.push(dp(CO,'normal',n+14),dp(SMOKE,'normal',n+14),offset=18)
@@ -1154,8 +1292,12 @@ class ProfileDelivery(unittest.TestCase):
         self.assertEqual([(r['kind'],r['reported_at']-n,r['received_at']-n,r['launched_at']-n,r['message_id'])
                           for r in routes['erhua']], [('alarm',1,5,6,'123'),('alarm',8,12,13,'456'),('recovery',14,18,19,'789')])
         self.assertEqual(len({r['push_id'] for r in routes['erhua']}),3)
-        self.assertEqual(routes['anan'][0]['status'],'unknown')
-        self.assertNotIn('message_id',routes['anan'][0])
+        self.assertEqual(routes['anan'], [])
+        rows = json.loads(text)['anan_once']
+        self.assertEqual([(r['phase'], r['hazards']) for r in rows], [('ready', 2), ('unknown', 1)])
+        self.assertNotIn('message_id', rows[1])
+        self.assertNotIn('token', rows[1])
+        self.assertNotIn(self.tickets()[0]['token'], text)
         self.push(dp(CO,'alarm',n+21),offset=23)
         with redirect_stdout(io.StringIO()) as out:
             self.admin('status',offset=24)
@@ -1194,7 +1336,8 @@ class ProfileDelivery(unittest.TestCase):
         self.assertIsNotNone(row['intent_at'])
         self.assertIsNone(row['completed_at'])
         self.assertIsNone(self.claim(offset=15))
-        self.assertEqual(self.deliver(self.claim('anan',15),16),'accepted')
+        self.assertTrue(self.create_ticket(16))
+        self.assertEqual(self.tickets()[0]['phase'], 'created')
 
     def test_saturated_worker_does_not_consume_attempt_until_child_reaped(self):
         stop, calls, saturated = threading.Event(), queue.Queue(), threading.Event()
@@ -1234,10 +1377,14 @@ class ProfileDelivery(unittest.TestCase):
     def test_fixed_erhua_command_reaches_simulated_platform_then_records_id(self):
         home, target = self.path.parent, self.targets['erhua']
         fake = home / 'hermes-offline'
-        fake.write_text(f'#!{sys.executable}\n' + '''import json,sys
+        # A shebang cannot quote a Python executable path containing spaces.
+        fake.write_text(f"""#!/bin/sh
+exec {shlex.quote(sys.executable)} - "$@" <<'PY'
+""" + '''import json,sys
 from pathlib import Path
 Path('argv.json').write_text(json.dumps(sys.argv[1:]))
 print(json.dumps({'success':True,'raw_response':{'code':0,'data':{'isSendSuccess':1,'msgServerId':98765,'toId':'community-fixture'}}}))
+PY
 ''')
         fake.chmod(0o700)
         self.push(dp(CO,'alarm',self.now+1),offset=2)
