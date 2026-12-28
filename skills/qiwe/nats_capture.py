@@ -9,7 +9,7 @@ import secrets
 import stat
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, Tuple
+from typing import Any, Callable, Dict, Tuple
 from urllib.parse import urlparse
 
 
@@ -91,6 +91,7 @@ def parse_strict_bounded_json(
     max_nodes: int = DEFAULT_STRICT_JSON_MAX_NODES,
     max_string_bytes: int = DEFAULT_STRICT_JSON_MAX_STRING_BYTES,
     max_key_bytes: int = DEFAULT_STRICT_JSON_MAX_KEY_BYTES,
+    parse_int: Callable[[str], int | float] = int,
 ) -> Any:
     if isinstance(raw, bytes):
         if len(raw) > max_bytes:
@@ -109,6 +110,7 @@ def parse_strict_bounded_json(
         value = json.loads(
             text,
             object_pairs_hook=_unique_json_object,
+            parse_int=parse_int,
             parse_constant=_reject_non_finite_constant,
         )
     except (json.JSONDecodeError, RecursionError) as exc:

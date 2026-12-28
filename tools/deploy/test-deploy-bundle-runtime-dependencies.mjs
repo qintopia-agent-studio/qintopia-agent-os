@@ -119,6 +119,8 @@ try {
     "deploy/runner/install-hermes-core-systemd-units.sh",
     "deploy/runner/qintopia-hermes-core-launcher",
     "skills/qiwe/space_agent_completion.py",
+    "skills/qiwe/text_delivery.py",
+    "fixtures/qiwe/text-send.json",
     "runtime/hermes/repair_snapshot_permissions.py",
     "deploy/runner/install-hermes-dashboard.py",
     "deploy/runner/welcome-card-lifecycle.py",

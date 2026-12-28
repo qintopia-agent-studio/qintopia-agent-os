@@ -281,6 +281,8 @@ const sourceFiles = [
   "skills/qiwe/README.md",
   "skills/qiwe/__init__.py",
   "skills/qiwe/adapter.py",
+  "skills/qiwe/text_delivery.py",
+  "fixtures/qiwe/text-send.json",
   "skills/qiwe/sensor_history_reply.py",
   "skills/qiwe/image_callback_bridge.py",
   "skills/qiwe/nats_capture.py",
