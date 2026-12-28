@@ -2502,10 +2502,8 @@ class QiWeAdapter(BasePlatformAdapter):
         try:
             return await self._send_conversation_message(chat_id, content, metadata)
         except text_wire.InvalidTextRequest:
-            # A location card may already have been submitted before the companion text.
-            bundled = isinstance(metadata.get("location_card") or metadata.get("qiwe_location_card"), dict)
             return SendResult(success=False, error="invalid QiWe text request", retryable=False,
-                              raw_response={"outcome": "unknown" if bundled else "not_submitted"})
+                              raw_response={"outcome": "not_submitted"})
 
     async def _send_conversation_message(self, chat_id: str, content: str, metadata: Dict[str, Any]) -> SendResult:
         if _is_no_reply_sentinel(content):
@@ -3564,56 +3562,32 @@ class QiWeAdapter(BasePlatformAdapter):
                 return guard_result
         try:
             location_body = self._build_location_body(chat_id, location_card, guid=guid)
-        except ValueError as exc:
-            fallback = self._location_text_fallback(content, location_card)
-            body = self._build_send_body(
-                chat_id,
-                fallback,
-                sender_id=sender_id,
-                sender_display_names=sender_display_names,
-                guid=guid,
-                is_group=is_group,
-            )
-            result = await self._post_qiwe_body(body)
-            result.error = result.error or str(exc)
-            return result
+        except ValueError:
+            # The existing text fallback is safe only before attempting the card.
+            location_body = None
+        text = _text(content) if location_body else self._location_text_fallback(content, location_card)
+        try:
+            text_body = self._build_send_body(
+                chat_id, text, sender_id=sender_id, sender_display_names=sender_display_names,
+                guid=guid, is_group=is_group,
+            ) if text else None
+        except text_wire.InvalidTextRequest:
+            return SendResult(success=False, error="invalid QiWe text request", retryable=False,
+                              raw_response={"outcome": "not_submitted"})
+        if location_body is None:
+            return await self._post_qiwe_body(text_body)
 
         location_result = await self._post_qiwe_body(location_body)
         if not location_result.success:
-            fallback = self._location_text_fallback(content, location_card)
-            body = self._build_send_body(
-                chat_id,
-                fallback,
-                sender_id=sender_id,
-                sender_display_names=sender_display_names,
-                guid=guid,
-                is_group=is_group,
-            )
-            fallback_result = await self._post_qiwe_body(body)
-            fallback_result.raw_response = {
-                "location": location_result.raw_response,
-                "fallback": fallback_result.raw_response,
-            }
-            if not fallback_result.error:
-                fallback_result.error = location_result.error
-            return fallback_result
-
-        text = _text(content)
-        if text:
-            text_body = self._build_send_body(
-                chat_id,
-                text,
-                sender_id=sender_id,
-                sender_display_names=sender_display_names,
-                guid=guid,
-                is_group=is_group,
-            )
+            return SendResult(success=False, error="QiWe location acceptance unknown", retryable=False,
+                              raw_response={"outcome": "unknown"})
+        if text_body is not None:
             text_result = await self._post_qiwe_body(text_body)
             return SendResult(
-                success=location_result.success and text_result.success,
+                success=text_result.success,
                 error=text_result.error,
                 raw_response={"location": location_result.raw_response, "text": text_result.raw_response},
-                retryable=location_result.retryable or text_result.retryable,
+                retryable=False,
             )
         return location_result
 

@@ -1250,6 +1250,31 @@ class QiWeParserTests(unittest.TestCase):
         self.assertEqual(body["params"]["toId"], "7881303308049798")
         self.assertEqual(body["params"]["content"], "王羽 我发你一下")
 
+    def test_location_bundle_preflights_text_before_either_part(self):
+        card = {"title": "位置", "latitude": 30, "longitude": 105}
+        adapter = QiWeAdapter(type("Config", (), {"extra": {}})())
+        with patch.object(adapter, "_post_qiwe_body") as submit:
+            invalid = asyncio.run(adapter.send("42", "\ud800", metadata={"location_card": card, "chat_type": "group"}))
+            self.assertFalse(invalid.success)
+            self.assertEqual(invalid.raw_response, {"outcome": "not_submitted"})
+            submit.assert_not_called()
+
+            submit.return_value = SendResult(success=False, error="connection lost", retryable=True)
+            unknown = asyncio.run(adapter._send_location_bundle("42", "附文", card))
+            self.assertEqual(unknown.raw_response, {"outcome": "unknown"})
+            self.assertFalse(unknown.retryable)
+            self.assertEqual(submit.await_count, 1)
+            self.assertEqual(submit.await_args.args[0]["method"], "/msg/sendLocation")
+
+            submit.reset_mock()
+            submit.side_effect = [SendResult(success=True, raw_response={"code": 0}),
+                                  SendResult(success=False, raw_response={"outcome": "unknown"})]
+            partial = asyncio.run(adapter._send_location_bundle("42", "附文", card))
+            self.assertFalse(partial.success)
+            self.assertFalse(partial.retryable)
+            self.assertEqual(partial.raw_response, {"location": {"code": 0}, "text": {"outcome": "unknown"}})
+            self.assertEqual(submit.await_count, 2)
+
     def test_group_location_fallback_strips_duplicate_sender_display_name(self) -> None:
         class RecordingAdapter(QiWeAdapter):
             def __init__(self) -> None:
@@ -3999,10 +4024,13 @@ class QiWeParserTests(unittest.TestCase):
                  patch.object(adapter_module, "AIOHTTP_AVAILABLE", True), \
                  patch.dict(_DIRECT_TOOL_SEEN, {}, clear=True), \
                  patch.object(QiWeAdapter, "_ensure_direct_recipient_sendable", return_value=SendResult(success=True)), \
-                 patch.object(QiWeAdapter, "_post_qiwe_body", submit):
+                 patch.object(QiWeAdapter, "_post_qiwe_body", submit), \
+                 patch.object(adapter_module, "time", wraps=adapter_module.time) as clock:
+                clock.monotonic.return_value = 10.0
                 task = asyncio.create_task(_handle_qiwe_send_direct_message(args))
                 await asyncio.wait_for(started.wait(), timeout=2)
-                second = json.loads(await _handle_qiwe_send_direct_message(args))
+                clock.monotonic.return_value += 10**12
+                second = json.loads(await asyncio.wait_for(_handle_qiwe_send_direct_message(args), timeout=2))
                 finish.set()
                 first = json.loads(await task)
                 self.assertEqual(len(calls), 1)
