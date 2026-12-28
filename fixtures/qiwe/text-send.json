@@ -1,0 +1,822 @@
+{
+  "case": "text-send",
+  "input": {
+    "requests": [
+      {
+        "method": "/msg/sendText",
+        "params": {
+          "guid": "sim-account",
+          "toId": "42",
+          "isNoNeedRead": false,
+          "content": "早安"
+        }
+      },
+      {
+        "method": "/msg/sendHyperText",
+        "params": {
+          "guid": "sim-account",
+          "toId": "42",
+          "isNoNeedRead": false,
+          "content": [
+            {
+              "subtype": 0,
+              "text": "早安"
+            }
+          ]
+        }
+      }
+    ],
+    "responses": [
+      {
+        "id": "confirmed",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":123,\"msgUniqueIdentifier\":\"m1\"}}"
+      },
+      {
+        "id": "single-list",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":[{\"isSendSuccess\":1,\"msgServerId\":123,\"msgUniqueIdentifier\":\"m1\",\"toId\":42,\"guid\":\"sim-account\"}]}"
+      },
+      {
+        "id": "no-id",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "server-only",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":\"987\"}}"
+      },
+      {
+        "id": "unique-only",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgUniqueIdentifier\":\"test+/=\"}}"
+      },
+      {
+        "id": "no-flag",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"msgUniqueIdentifier\":\"m1\"}}"
+      },
+      {
+        "id": "failed-with-id",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":0,\"msgServerId\":123,\"msgUniqueIdentifier\":\"m1\"}}"
+      },
+      {
+        "id": "boolean",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":true}}"
+      },
+      {
+        "id": "string",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":\"1\"}}"
+      },
+      {
+        "id": "failed-item",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"errorCode\":15}}"
+      },
+      {
+        "id": "wrong-target",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":123,\"msgUniqueIdentifier\":\"m1\",\"toId\":\"41\"}}"
+      },
+      {
+        "id": "wrong-guid",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":123,\"msgUniqueIdentifier\":\"m1\",\"guid\":\"sim-other\"}}"
+      },
+      {
+        "id": "wrong-chat",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":123,\"msgUniqueIdentifier\":\"m1\",\"chatId\":44}}"
+      },
+      {
+        "id": "multiple",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":[{\"isSendSuccess\":1,\"msgServerId\":123,\"msgUniqueIdentifier\":\"m1\"},{\"isSendSuccess\":1}]}"
+      },
+      {
+        "id": "empty",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":[]}"
+      },
+      {
+        "id": "null",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":null}"
+      },
+      {
+        "id": "invalid-id",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":true}}"
+      },
+      {
+        "id": "float",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1.0}}"
+      },
+      {
+        "id": "bad-code",
+        "http": 200,
+        "body": "{\"code\":200,\"data\":{\"isSendSuccess\":1,\"msgServerId\":123,\"msgUniqueIdentifier\":\"m1\"}}"
+      },
+      {
+        "id": "denied",
+        "http": 200,
+        "body": "{\"code\":403,\"data\":{\"isSendSuccess\":1,\"msgServerId\":123,\"msgUniqueIdentifier\":\"m1\"}}"
+      },
+      {
+        "id": "no-code",
+        "http": 200,
+        "body": "{\"data\":{\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "boolean-code",
+        "http": 200,
+        "body": "{\"code\":false,\"data\":{\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "wrong-account",
+        "http": 200,
+        "body": "{\"guid\":\"other\",\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":123,\"msgUniqueIdentifier\":\"m1\"}}"
+      },
+      {
+        "id": "other-recipient",
+        "http": 200,
+        "body": "{\"toId\":43,\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":123,\"msgUniqueIdentifier\":\"m1\"}}"
+      },
+      {
+        "id": "top-error",
+        "http": 200,
+        "body": "{\"errorCode\":22,\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":123,\"msgUniqueIdentifier\":\"m1\"}}"
+      },
+      {
+        "id": "bad-http",
+        "http": 503,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":123,\"msgUniqueIdentifier\":\"m1\"}}"
+      },
+      {
+        "id": "duplicate-key",
+        "http": 200,
+        "body": "{\"code\":9,\"code\":0,\"data\":{\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "not-json",
+        "http": 200,
+        "body": "OK"
+      },
+      {
+        "id": "no-body",
+        "http": 200,
+        "body": ""
+      },
+      {
+        "id": "duplicate-result-key",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":0,\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "duplicate-list-key",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":[{\"isSendSuccess\":0,\"isSendSuccess\":1}]}"
+      },
+      {
+        "id": "invalid-id-pair",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":true,\"msgUniqueIdentifier\":\"m1\"}}"
+      },
+      {
+        "id": "invalid-unique",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":123,\"msgUniqueIdentifier\":\"a b\"}}"
+      },
+      {
+        "id": "leading-zero",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":\"0123\"}}"
+      },
+      {
+        "id": "conflicting-id",
+        "http": 200,
+        "body": "{\"code\":0,\"msgServerId\":124,\"data\":{\"isSendSuccess\":1,\"msgServerId\":123}}"
+      },
+      {
+        "id": "conflicting-target",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":[{\"isSendSuccess\":1,\"toId\":42,\"chatId\":44}]}"
+      },
+      {
+        "id": "different-target-type",
+        "http": 200,
+        "body": "{\"code\":0,\"toId\":42.0,\"data\":{\"isSendSuccess\":1,\"toId\":\"42\"}}"
+      },
+      {
+        "id": "dry-run",
+        "http": 200,
+        "body": "{\"code\":0,\"dryRun\":true,\"data\":{\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "negative-success",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"success\":false}}"
+      },
+      {
+        "id": "id-boundary",
+        "http": 200,
+        "body": "{\"code\":0,\"msgServerId\":\"18446744073709551615\",\"roomId\":\"42\",\"data\":{\"isSendSuccess\":1,\"msgServerId\":18446744073709551615,\"toId\":42}}"
+      },
+      {
+        "id": "id-overflow",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":18446744073709551616}}"
+      },
+      {
+        "id": "negative-zero",
+        "http": 200,
+        "body": "{\"code\":-0,\"data\":{\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "negative-item-zero",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"errorCode\":-0}}"
+      },
+      {
+        "id": "negative-target-zero",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"toId\":-0}",
+        "target": "0"
+      },
+      {
+        "id": "zero-target",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"toId\":0}",
+        "target": "0"
+      },
+      {
+        "id": "invalid-scalar",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"extra\":\"\\uD800\"}"
+      },
+      {
+        "id": "invalid-key",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"\\uDC00\":0}"
+      },
+      {
+        "id": "unicode-pair",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"extra\":\"\\uD83D\\uDE00\"}"
+      },
+      {
+        "id": "duplicate-escape",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"\\u0063ode\":0}"
+      },
+      {
+        "id": "depth-limit",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"x\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[0]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}"
+      },
+      {
+        "id": "nodes-limit",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"x\":[0",
+        "repeat": ",0",
+        "count": 4994,
+        "tail": "]}"
+      },
+      {
+        "id": "key-limit",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"",
+        "repeat": "\\u0061",
+        "count": 256,
+        "tail": "\":0}"
+      },
+      {
+        "id": "string-limit",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"x\":\"",
+        "repeat": "a",
+        "count": 16384,
+        "tail": "\"}"
+      },
+      {
+        "id": "bytes-limit",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1}}",
+        "repeat": " ",
+        "count": 65499,
+        "tail": ""
+      },
+      {
+        "id": "depth-over",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"x\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[0]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}"
+      },
+      {
+        "id": "nodes-over",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"x\":[0",
+        "repeat": ",0",
+        "count": 4995,
+        "tail": "]}"
+      },
+      {
+        "id": "key-over",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"",
+        "repeat": "\\u0061",
+        "count": 257,
+        "tail": "\":0}"
+      },
+      {
+        "id": "string-over",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"x\":\"",
+        "repeat": "a",
+        "count": 16385,
+        "tail": "\"}"
+      },
+      {
+        "id": "bytes-over",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1}}",
+        "repeat": " ",
+        "count": 65500,
+        "tail": ""
+      },
+      {
+        "id": "non-finite-extra",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"extra\":1e400}"
+      },
+      {
+        "id": "finite-extra",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"extra\":1e300}"
+      },
+      {
+        "id": "bom",
+        "http": 200,
+        "body": "\ufeff{\"code\":0,\"data\":{\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "optional-flags",
+        "http": 200,
+        "body": "{\"success\":true,\"dryRun\":false,\"skipped\":false,\"duplicate\":false,\"code\":0,\"data\":{\"success\":true,\"dryRun\":false,\"skipped\":false,\"duplicate\":false,\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "all-echoes",
+        "http": 200,
+        "body": "{\"success\":true,\"dryRun\":false,\"skipped\":false,\"duplicate\":false,\"code\":0,\"errorCode\":0,\"errcode\":0,\"isSendSuccess\":1,\"toId\":\"42\",\"chatId\":42,\"chat_id\":\"42\",\"roomId\":42,\"room_id\":\"42\",\"to_id\":\"42\",\"guid\":\"sim-account\",\"data\":[{\"success\":true,\"dryRun\":false,\"skipped\":false,\"duplicate\":false,\"code\":0,\"errorCode\":0,\"errcode\":0,\"isSendSuccess\":1,\"toId\":\"42\",\"chatId\":42,\"chat_id\":\"42\",\"roomId\":42,\"room_id\":\"42\",\"to_id\":\"42\",\"guid\":\"sim-account\"}]}"
+      },
+      {
+        "id": "contradictory-outer",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"isSendSuccess\":0}"
+      },
+      {
+        "id": "conflicting-item-code",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"code\":9}}"
+      },
+      {
+        "id": "duplicate-marker",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"duplicate\":true}}"
+      },
+      {
+        "id": "skipped-marker",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"skipped\":true}"
+      },
+      {
+        "id": "invalid-marker",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"success\":1}"
+      },
+      {
+        "id": "mismatched-room",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"room_id\":43}"
+      },
+      {
+        "id": "mismatched-errcode",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"errcode\":1}"
+      },
+      {
+        "id": "empty-server",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"msgServerId\":\"\"}"
+      },
+      {
+        "id": "invalid-unique-length",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"msgUniqueIdentifier\":\"mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm\"}"
+      },
+      {
+        "id": "upper-unique-length",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"msgUniqueIdentifier\":\"mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm\"}"
+      },
+      {
+        "id": "duplicate-key-extra",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"extra\":{\"a\":1,\"a\":1}}"
+      },
+      {
+        "id": "trailing-json",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1}}{}"
+      },
+      {
+        "id": "unconfirmed-denial",
+        "http": 200,
+        "body": "{\"code\":403}"
+      },
+      {
+        "id": "inner-code-only",
+        "http": 200,
+        "body": "{\"data\":{\"code\":0,\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "outer-flag-only",
+        "http": 200,
+        "body": "{\"code\":0,\"isSendSuccess\":1,\"data\":{}}"
+      },
+      {
+        "id": "http-199",
+        "http": 199,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "http-201",
+        "http": 201,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "http-299",
+        "http": 299,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "http-300",
+        "http": 300,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "http-302",
+        "http": 302,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "http-429",
+        "http": 429,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "utf8-key-limit",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"",
+        "repeat": "é",
+        "count": 128,
+        "tail": "\":0}"
+      },
+      {
+        "id": "utf8-key-over",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"",
+        "repeat": "é",
+        "count": 128,
+        "tail": "a\":0}"
+      },
+      {
+        "id": "utf8-string-limit",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"x\":\"",
+        "repeat": "é",
+        "count": 8192,
+        "tail": "\"}"
+      },
+      {
+        "id": "utf8-string-over",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"x\":\"",
+        "repeat": "é",
+        "count": 8192,
+        "tail": "a\"}"
+      },
+      {
+        "id": "bad-utf8",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"x\":\"",
+        "octets": [255],
+        "tail": "\"}"
+      },
+      {
+        "id": "bad-utf8-key",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"",
+        "octets": [192, 128],
+        "tail": "\":1}"
+      },
+      {
+        "id": "valid-utf8",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"x\":\"",
+        "octets": [195, 169],
+        "tail": "\"}"
+      }
+    ]
+  },
+  "expected": {
+    "confirmed": {
+      "outcome": "accepted",
+      "server_id": "123",
+      "unique_id": "m1"
+    },
+    "single-list": {
+      "outcome": "accepted",
+      "server_id": "123",
+      "unique_id": "m1"
+    },
+    "no-id": {
+      "outcome": "accepted"
+    },
+    "server-only": {
+      "outcome": "accepted",
+      "server_id": "987"
+    },
+    "unique-only": {
+      "outcome": "accepted",
+      "unique_id": "test+/="
+    },
+    "no-flag": {
+      "outcome": "unknown"
+    },
+    "failed-with-id": {
+      "outcome": "unknown"
+    },
+    "boolean": {
+      "outcome": "unknown"
+    },
+    "string": {
+      "outcome": "unknown"
+    },
+    "failed-item": {
+      "outcome": "unknown"
+    },
+    "wrong-target": {
+      "outcome": "unknown"
+    },
+    "wrong-guid": {
+      "outcome": "unknown"
+    },
+    "wrong-chat": {
+      "outcome": "unknown"
+    },
+    "multiple": {
+      "outcome": "unknown"
+    },
+    "empty": {
+      "outcome": "unknown"
+    },
+    "null": {
+      "outcome": "unknown"
+    },
+    "invalid-id": {
+      "outcome": "unknown"
+    },
+    "float": {
+      "outcome": "unknown"
+    },
+    "bad-code": {
+      "outcome": "unknown"
+    },
+    "denied": {
+      "outcome": "unknown"
+    },
+    "no-code": {
+      "outcome": "unknown"
+    },
+    "boolean-code": {
+      "outcome": "unknown"
+    },
+    "wrong-account": {
+      "outcome": "unknown"
+    },
+    "other-recipient": {
+      "outcome": "unknown"
+    },
+    "top-error": {
+      "outcome": "unknown"
+    },
+    "bad-http": {
+      "outcome": "unknown"
+    },
+    "duplicate-key": {
+      "outcome": "unknown"
+    },
+    "not-json": {
+      "outcome": "unknown"
+    },
+    "no-body": {
+      "outcome": "unknown"
+    },
+    "duplicate-result-key": {
+      "outcome": "unknown"
+    },
+    "duplicate-list-key": {
+      "outcome": "unknown"
+    },
+    "invalid-id-pair": {
+      "outcome": "unknown"
+    },
+    "invalid-unique": {
+      "outcome": "unknown"
+    },
+    "leading-zero": {
+      "outcome": "unknown"
+    },
+    "conflicting-id": {
+      "outcome": "unknown"
+    },
+    "conflicting-target": {
+      "outcome": "unknown"
+    },
+    "different-target-type": {
+      "outcome": "unknown"
+    },
+    "dry-run": {
+      "outcome": "unknown"
+    },
+    "negative-success": {
+      "outcome": "unknown"
+    },
+    "id-boundary": {
+      "outcome": "accepted",
+      "server_id": "18446744073709551615"
+    },
+    "id-overflow": {
+      "outcome": "unknown"
+    },
+    "negative-zero": {
+      "outcome": "unknown"
+    },
+    "negative-item-zero": {
+      "outcome": "unknown"
+    },
+    "negative-target-zero": {
+      "outcome": "unknown"
+    },
+    "invalid-scalar": {
+      "outcome": "unknown"
+    },
+    "invalid-key": {
+      "outcome": "unknown"
+    },
+    "unicode-pair": {
+      "outcome": "accepted"
+    },
+    "duplicate-escape": {
+      "outcome": "unknown"
+    },
+    "depth-limit": {
+      "outcome": "accepted"
+    },
+    "nodes-limit": {
+      "outcome": "accepted"
+    },
+    "key-limit": {
+      "outcome": "accepted"
+    },
+    "string-limit": {
+      "outcome": "accepted"
+    },
+    "bytes-limit": {
+      "outcome": "accepted"
+    },
+    "depth-over": {
+      "outcome": "unknown"
+    },
+    "nodes-over": {
+      "outcome": "unknown"
+    },
+    "key-over": {
+      "outcome": "unknown"
+    },
+    "string-over": {
+      "outcome": "unknown"
+    },
+    "bytes-over": {
+      "outcome": "unknown"
+    },
+    "zero-target": {
+      "outcome": "accepted"
+    },
+    "non-finite-extra": {
+      "outcome": "unknown"
+    },
+    "finite-extra": {
+      "outcome": "accepted"
+    },
+    "bom": {
+      "outcome": "unknown"
+    },
+    "optional-flags": {
+      "outcome": "accepted"
+    },
+    "all-echoes": {
+      "outcome": "accepted"
+    },
+    "contradictory-outer": {
+      "outcome": "unknown"
+    },
+    "conflicting-item-code": {
+      "outcome": "unknown"
+    },
+    "duplicate-marker": {
+      "outcome": "unknown"
+    },
+    "skipped-marker": {
+      "outcome": "unknown"
+    },
+    "invalid-marker": {
+      "outcome": "unknown"
+    },
+    "mismatched-room": {
+      "outcome": "unknown"
+    },
+    "mismatched-errcode": {
+      "outcome": "unknown"
+    },
+    "empty-server": {
+      "outcome": "unknown"
+    },
+    "invalid-unique-length": {
+      "outcome": "unknown"
+    },
+    "upper-unique-length": {
+      "outcome": "accepted",
+      "unique_id": "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm"
+    },
+    "duplicate-key-extra": {
+      "outcome": "unknown"
+    },
+    "trailing-json": {
+      "outcome": "unknown"
+    },
+    "unconfirmed-denial": {
+      "outcome": "unknown"
+    },
+    "inner-code-only": {
+      "outcome": "unknown"
+    },
+    "outer-flag-only": {
+      "outcome": "unknown"
+    },
+    "http-199": {
+      "outcome": "unknown"
+    },
+    "http-201": {
+      "outcome": "accepted"
+    },
+    "http-299": {
+      "outcome": "accepted"
+    },
+    "http-300": {
+      "outcome": "unknown"
+    },
+    "http-302": {
+      "outcome": "unknown"
+    },
+    "http-429": {
+      "outcome": "unknown"
+    },
+    "utf8-key-limit": {
+      "outcome": "accepted"
+    },
+    "utf8-key-over": {
+      "outcome": "unknown"
+    },
+    "utf8-string-limit": {
+      "outcome": "accepted"
+    },
+    "utf8-string-over": {
+      "outcome": "unknown"
+    },
+    "bad-utf8": {
+      "outcome": "unknown"
+    },
+    "bad-utf8-key": {
+      "outcome": "unknown"
+    },
+    "valid-utf8": {
+      "outcome": "accepted"
+    }
+  }
+}
