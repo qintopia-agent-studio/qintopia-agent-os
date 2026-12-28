@@ -892,24 +892,35 @@ class ProfileDelivery(unittest.TestCase):
         self.db.execute("""CREATE TRIGGER fail_receipt BEFORE UPDATE OF status ON deliveries
                            WHEN new.status='accepted' AND old.incident=1 BEGIN SELECT RAISE(FAIL,'private fixture'); END""")
         stop, calls, error = threading.Event(), queue.Queue(), threading.Event()
+        resume, failures = threading.Event(), []
         def log(job, status, when):
             if status.startswith('receipt-error/'):
-                self.assertEqual(status,'receipt-error/IntegrityError')
+                failures.append((job['incident'], status))
                 error.set()
+                # Keep the first local retry out of the listener's write transaction.
+                # The dispatch loop must still be able to launch the next alarm.
+                if not resume.wait(2):
+                    failures.append((job['incident'], 'retry barrier timed out'))
         with patch.object(dispatch,'audit',side_effect=log), ThreadPoolExecutor(1) as pool:
             worker = pool.submit(dispatch.serve,'erhua',path=self.path,stop=stop.is_set,resolve=self.resolve,
                                  launch=lambda *args:calls.put(args),poll=lambda *_:('accepted','ok'))
             try:
                 listen.on_report(self.db,[dp(CO,'alarm',state.now_ms())])
-                calls.get(timeout=2)
+                self.assertIn('一氧化碳报警',calls.get(timeout=2)[2])
                 self.assertTrue(error.wait(2))
+                first = self.db.execute("SELECT status,intent_at,completed_at FROM deliveries WHERE incident=1").fetchone()
+                self.assertEqual((first['status'], first['completed_at']), ('unknown', None))
+                self.assertIsNotNone(first['intent_at'])
                 self.db.execute('DROP TRIGGER fail_receipt')
                 listen.on_report(self.db,[dp(CO,'normal',state.now_ms())])
                 listen.on_report(self.db,[dp(SMOKE,'alarm',state.now_ms())])
                 self.assertIn('烟雾报警',calls.get(timeout=2)[2])
             finally:
                 stop.set()
+                resume.set()
             worker.result()
+        self.assertEqual(failures, [(1, 'receipt-error/IntegrityError')])
+        self.assertTrue(calls.empty())
         self.assertEqual([tuple(r) for r in self.db.execute('SELECT incident,status FROM deliveries ORDER BY incident')],
                          [(1,'accepted'),(2,'accepted')])
 
