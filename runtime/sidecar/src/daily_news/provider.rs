@@ -162,12 +162,15 @@ impl Client {
         &self,
         s: &Settings,
         items: &[editor::Candidate],
-        preview: bool,
+        preview: Option<usize>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Value> {
-        let client =
-            HttpClient::test_only_with_timeout(Timeout::from_secs(if preview { 5 } else { 30 }));
-        let data = json!({"category":s.category,"preference":s.preference,"exclude":s.exclude,
+        let client = HttpClient::test_only_with_timeout(Timeout::from_secs(if preview.is_some() {
+            5
+        } else {
+            30
+        }));
+        let data = json!({"budget":editor::budget(preview),"category":s.category,"preference":s.preference,"exclude":s.exclude,
             "limit":s.limit,"template":{"title":s.template.title,"instructions":s.template.instructions,
             "reference":layout(&s.template.reference)},"exclusive":editor::exclusive(items),"candidates":items});
         let body = json!({"model":self.model,"messages":[{"role":"system","content":editor::RULES},
@@ -249,7 +252,7 @@ async fn produce_with(
         "news_editor_failed",
         gate,
         move |check| {
-            let selection = client.edit(&s, &candidates, preview, check)?;
+            let selection = client.edit(&s, &candidates, preview_chars, check)?;
             editor::render(preview_chars, &s, day, &candidates, selection)
         },
     )
@@ -319,7 +322,7 @@ mod tests {
                 Timeout::from_millis(25),
                 "news_editor_failed",
                 &mut allowed,
-                move |check| editor.edit(&Settings::default(), &[], true, check),
+                move |check| editor.edit(&Settings::default(), &[], Some(3500), check),
             )
             .await;
             assert!(matches!(result,Err(err) if err.to_string()=="news_editor_failed"));
@@ -464,13 +467,15 @@ mod tests {
 
     #[tokio::test]
     async fn source_and_editor_round_trip_over_loopback() -> Result<()> {
-        for pages in [1, 2] {
-            round_trip(pages).await?;
+        for preview in [Some(3500), None, Some(84), Some(6000)] {
+            round_trip(preview).await?;
         }
         Ok(())
     }
 
-    async fn round_trip(pages: usize) -> Result<()> {
+    async fn round_trip(preview: Option<usize>) -> Result<()> {
+        let pages = if preview.is_some() { 1 } else { 2 };
+        let short = preview == Some(84);
         use tokio::io::{AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -487,15 +492,16 @@ mod tests {
                     assert!(!head.contains("Authorization") && !head.contains("sim-editor"));
                     assert_eq!(data,format!("key=sim-supplier&page_size=20&page={stage}&type=tech"));
                     if stage == pages { clock.set(start + Duration::seconds(2)); }
-                    let article=json!({"id":"sim","title":"模拟大模型应用发布",
+                    let article=json!({"id":"sim","title":"模拟大模型应用发布 example.invalid/n",
                         "url":"https://example.invalid/n","publish_date":"2026-12-26 08:00:01",
-                        "author_name":"模拟编辑部","chat_id":"sim-group","admin":"sim-actor","summary":"本期包含 3 个案例。"});
+                        "author_name":"模拟编辑部","chat_id":"sim-group","admin":"sim-actor","summary":"本期包含 3 个案例。原文见 EXAMPLE.invalid/公告/42，参考 other.invalid/93。"});
                     let future=json!({"id":"later","title":"模拟明日科技报道",
                         "url":"https://example.invalid/later","publish_date":"2026-12-26 08:00:03",
                         "author_name":"模拟资讯社","summary":"稍后发布。"});
                     let mut conflict=article.clone();
                     conflict["url"]=json!("https://example.invalid/alternate");
                     conflict["title"]=json!("模拟小模型应用发布");
+                    conflict["summary"]=json!("本期包含 3 个案例。");
                     let rows=if stage<pages {vec![json!({});20]} else {vec![article,future,conflict]};
                     json!({"error_code":0,"result":{"list":rows}})
                 }else{
@@ -506,15 +512,17 @@ mod tests {
                     assert_eq!(payload["model"],"fixture");
                     assert!(payload["tools"].is_null());
                     let fields:Value=serde_json::from_str(payload["messages"][1]["content"].as_str().unwrap())?;
-                    assert_eq!(fields, json!({"category":"ai","preference":"","exclude":[],"limit":15,
+                    assert_eq!(fields["budget"],if short {84} else if preview==Some(3500){3500}else{4000});
+                    assert_eq!(fields, json!({"budget":fields["budget"],"category":"ai","preference":"","exclude":[],"limit":15,
                         "template":Settings::default().template,
                         "exclusive":[["c1","c2"]],
-                        "candidates":[{"id":"c1","title":"模拟大模型应用发布","summary":"本期包含 3 个案例。","published":"2026-12-26T00:00:01Z"},
-                        {"id":"c2","title":"模拟小模型应用发布","summary":"本期包含 3 个案例。","published":"2026-12-26T00:00:01Z"}]}));
+                        "candidates":[{"id":"c1","title":"模拟大模型应用发布 □","summary":"本期包含 3 个案例。原文见 □，参考 □。",
+                            "source_chars":"模拟编辑部 https://example.invalid/n".chars().count(),"title_chars":"模拟大模型应用发布 example.invalid/n".chars().count(),"published":"2026-12-26T00:00:01Z"},
+                        {"id":"c2","title":"模拟小模型应用发布","summary":"本期包含 3 个案例。","source_chars":"模拟编辑部 https://example.invalid/alternate".chars().count(),"title_chars":"模拟小模型应用发布".chars().count(),"published":"2026-12-26T00:00:01Z"}]}));
                     assert!(!data.contains("sim-group") && !data.contains("sim-actor"));
                     assert_eq!(fields["candidates"][0]["id"],"c1");
                     assert_eq!(fields["limit"],15);
-                    json!({"choices":[{"finish_reason":"stop","message":{"content":json!({"items":[{"id":"c1","summary":"本次发布涵盖 3 个案例。"}]}).to_string()}}]})
+                    json!({"choices":[{"finish_reason":"stop","message":{"content":json!({"items":[if short{json!({"id":"c1"})}else{json!({"id":"c1","summary":"本次发布涵盖 3 个案例。"})}]}).to_string()}}]})
                 }.to_string();
                 let response=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len());
                 stream.get_mut().write_all(response.as_bytes()).await?;
@@ -532,7 +540,7 @@ mod tests {
             || clock.get(),
             "2026-12-26".parse()?,
             HashSet::new(),
-            (pages == 1).then_some(3500),
+            preview,
             &mut authorize,
         );
         let (_, edition) = tokio::time::timeout(Timeout::from_secs(6), async {
@@ -545,7 +553,17 @@ mod tests {
             "each page and the editor need distinct grants"
         );
         assert!(edition.text.contains("12月26日"));
-        assert!(edition.text.contains("本次发布涵盖 3 个案例。"));
+        assert_eq!(edition.text.contains("本次发布涵盖 3 个案例。"), !short);
+        assert!(edition
+            .text
+            .contains("模拟大模型应用发布 example.invalid/n"));
+        if short {
+            assert!(
+                edition.text.chars().count() <= 84
+                    && edition.text.chars().count() + "本次发布涵盖 3 个案例。".chars().count() + 1
+                        > 84
+            );
+        }
         assert!(edition
             .text
             .contains("模拟编辑部 https://example.invalid/n"));

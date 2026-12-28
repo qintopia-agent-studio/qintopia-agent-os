@@ -146,6 +146,8 @@ pub(crate) struct HistoryKey {
     link: Option<String>,
     content: String,
     published: DateTime<Utc>,
+    // Most recent directly matching edition of this exact text.
+    through: DateTime<Utc>,
 }
 
 impl HistoryKey {
