@@ -3657,7 +3657,9 @@ class QiWeAdapter(BasePlatformAdapter):
             return unknown
         if data is None:
             return unknown
-        return SendResult(success=True, retryable=False, raw_response={"code": 0, "data": data})
+        return SendResult(success=True, retryable=False,
+                          message_id=data.get("msgServerId") or data.get("msgUniqueIdentifier"),
+                          raw_response={"code": 0, "data": data})
 
     async def _call_qiwe_api(self, method: str, params: Dict[str, Any], *, require_send_enabled: bool = True) -> SendResult:
         if require_send_enabled and not self.qiwe.send_enabled:
@@ -5139,6 +5141,11 @@ async def _handle_qiwe_send_direct_message(args: Dict[str, Any], **kwargs: Any) 
             or message != args.get("message") or len(message) > adapter.qiwe.max_reply_chars):
         return _text_tool_result("/msg/sendText", "blocked", "not_submitted", "content_changed")
     guard_result = await adapter._ensure_direct_recipient_sendable(recipient_user_id, guid=adapter.qiwe.guid)
+    authorization_error = await _space_turn_authorization_error(
+        QIWE_SPACE_TURN_CAPABILITIES["direct_message"], current_speaker_target=recipient_user_id,
+    )
+    if authorization_error:
+        return authorization_error
     if not guard_result.success:
         # A concurrent request may have submitted during the contact lookup.
         _, prior = _text_attempt("/msg/sendText", idempotency_key, _DIRECT_TOOL_SEEN)
@@ -5160,11 +5167,6 @@ async def _handle_qiwe_send_direct_message(args: Dict[str, Any], **kwargs: Any) 
             execution="blocked", outcome="not_submitted", reason="contact_guard",
             suggestedNextTool=suggestion,
         )
-    authorization_error = await _space_turn_authorization_error(
-        QIWE_SPACE_TURN_CAPABILITIES["direct_message"], current_speaker_target=recipient_user_id,
-    )
-    if authorization_error:
-        return authorization_error
     try:
         body = adapter._build_send_body(recipient_user_id, message, guid=adapter.qiwe.guid, is_group=False)
     except ValueError:

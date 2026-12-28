@@ -136,7 +136,7 @@ class ReminderWorker:
             "outcome": "accepted" if confirmed_live else (
                 "not_submitted" if unsubmitted_execution(send_result) else "unknown"
             ),
-            "message_id": getattr(send_result, "message_id", "") or "",
+            "message_id": (getattr(send_result, "message_id", "") or "") if confirmed_live else "",
             "error": getattr(send_result, "error", "") or "",
             "retryable": False,
         }

@@ -4120,16 +4120,18 @@ class QiWeParserTests(unittest.TestCase):
         args = {"recipient_user_id": "target", "message": "测试", "purpose": "notice",
                 "idempotency_key": "one-attempt"}
         denied = json.dumps({"success": False, "authorized": False})
-        with patch.dict(os.environ, {"QIWE_SEND_ENABLED": "true"}), \
-             patch.object(adapter_module, "AIOHTTP_AVAILABLE", True), \
-             patch.dict(_DIRECT_TOOL_SEEN, {}, clear=True), \
-             patch.object(adapter_module, "_space_turn_authorization_error", side_effect=[None, denied]), \
-             patch.object(QiWeAdapter, "_ensure_direct_recipient_sendable", return_value=SendResult(success=True)), \
-             patch.object(QiWeAdapter, "_post_qiwe_body") as post:
-            result = json.loads(asyncio.run(_handle_qiwe_send_direct_message(args)))
-            self.assertFalse(result["authorized"])
-            self.assertFalse(_DIRECT_TOOL_SEEN)
-            post.assert_not_called()
+        env = {"QIWE_SEND_ENABLED": "true", "HERMES_SESSION_CHAT_ID": "room", "HERMES_SESSION_USER_ID": "target"}
+        for contact in (True, False):
+            with self.subTest(contact=contact), patch.dict(os.environ, env), \
+                 patch.object(adapter_module, "AIOHTTP_AVAILABLE", True), \
+                 patch.dict(_DIRECT_TOOL_SEEN, {}, clear=True), \
+                 patch.object(adapter_module, "_space_turn_authorization_error", side_effect=[None, denied]), \
+                 patch.object(QiWeAdapter, "_ensure_direct_recipient_sendable", return_value=SendResult(success=contact)), \
+                 patch.object(QiWeAdapter, "_post_qiwe_body") as post:
+                result = json.loads(asyncio.run(_handle_qiwe_send_direct_message(args)))
+                self.assertEqual(result, json.loads(denied))
+                self.assertFalse(_DIRECT_TOOL_SEEN)
+                post.assert_not_called()
 
     def test_contact_request_tool_room_member_calls_add_room_contact(self) -> None:
         calls = []
