@@ -343,6 +343,90 @@
           }
         },
         {
+          "id": "daily-news/specific",
+          "name": "泛化标题与同摘要更正",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::broad_headlines_cannot_hide_specific_updates",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["泛化标题与同摘要更正"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/absent",
+          "name": "空摘要与换号更正",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::absent_body_cannot_prove_syndication",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["空摘要与换号更正"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/link-ids",
+          "name": "同链换号及后续换链",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::same_second_numbers_follow_the_selected_link",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["同链换号及后续换链"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/words",
+          "name": "英文词界及中文换行",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::english_word_boundaries_survive_comparison",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["英文词界及中文换行"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
           "id": "daily-news/meaning",
           "name": "同源标题与摘要的否定和更正",
           "aliases": [],

@@ -151,7 +151,6 @@ pub(crate) enum HistoryKey {
     Link {
         url: String,
         id: String,
-        summary: String,
         revision: Revision,
     },
     Title(String),
@@ -162,6 +161,8 @@ pub(crate) enum HistoryKey {
 pub(crate) struct Revision {
     content: String,
     supplier_id: String,
+    link: String,
+    body: Option<String>,
     headline: Option<String>,
     published: DateTime<Utc>,
 }

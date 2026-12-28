@@ -1101,3 +1101,173 @@ fn prices_stay_with_their_subject() -> Result<()> {
     assert!(editor::select(&[old], &Settings::default(), now(), day(), &history).is_err());
     Ok(())
 }
+
+#[test]
+fn broad_headlines_cannot_hide_specific_updates() -> Result<()> {
+    let s = Settings::default();
+    let row = |i, title: &str| {
+        let mut r = article(i);
+        r["title"] = json!(title);
+        r["summary"] =
+            json!("进馆时请出示预约凭证，并遵守现场秩序。预约记录可在开放日当天于个人中心查看。");
+        r
+    };
+    let rows = [
+        row(1, "预约安排有更新"),
+        row(2, "图书馆开放120个名额"),
+        row(3, "图书馆开放102个名额"),
+    ];
+    let earlier = one_version(&rows[..1], &HashSet::new())?
+        .keys
+        .into_iter()
+        .collect();
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let batch = order.map(|i| rows[i].clone());
+        for history in [&HashSet::new(), &earlier] {
+            let c = editor::select(&batch, &s, now(), day(), history)?;
+            assert_eq!(c.len(), 2);
+            let e = editor::render(None, &s, day(), &c, json!({"items":[pick(2),pick(3)]}))?;
+            assert!(e.text.contains("120") && e.text.contains("102"));
+            assert!(
+                editor::select(&batch, &s, now(), day(), &e.keys.into_iter().collect()).is_err()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn absent_body_cannot_prove_syndication() -> Result<()> {
+    let s = Settings::default();
+    for body in [None, Some(""), Some(" \n ")] {
+        let row = |minute, id: &str, title: &str| {
+            let mut r = version_row(minute, "");
+            r["id"] = json!(id);
+            r["title"] = json!(title);
+            if let Some(text) = body {
+                r["summary"] = json!(text);
+            } else {
+                r.as_object_mut().unwrap().remove("summary");
+            }
+            r
+        };
+        let old = row(1, "n1", "市政项目获批");
+        let new = row(2, "n2", "市政项目未获批");
+        let c = editor::select(
+            std::slice::from_ref(&old),
+            &s,
+            now(),
+            day(),
+            &HashSet::new(),
+        )?;
+        let history = editor::render(
+            None,
+            &s,
+            day(),
+            &c,
+            json!({"items":[{"id":"n1","sentences":[]}]}),
+        )?
+        .keys
+        .into_iter()
+        .collect();
+        assert!(
+            editor::select(&[row(2, "n2", "市政项目获批")], &s, now(), day(), &history).is_err()
+        );
+        for batch in [[old.clone(), new.clone()], [new.clone(), old.clone()]] {
+            for (rows, h) in [
+                (&batch[..], &HashSet::new()),
+                (&batch[..], &history),
+                (std::slice::from_ref(&new), &history),
+            ] {
+                let c = editor::select(rows, &s, now(), day(), h)?;
+                assert_eq!(c.len(), 1);
+                assert!(editor::render(
+                    None,
+                    &s,
+                    day(),
+                    &c,
+                    json!({"items":[{"id":"n2","sentences":[]}]})
+                )?
+                .text
+                .contains("未获批"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn same_second_numbers_follow_the_selected_link() -> Result<()> {
+    let first = version_row(10, "开放预约。");
+    let mut second = first.clone();
+    second["id"] = json!("n2");
+    let s = Settings::default();
+    for batch in [[first.clone(), second.clone()], [second, first]] {
+        let c = editor::select(&batch, &s, now(), day(), &HashSet::new())?;
+        assert_eq!(c.len(), 1);
+        let pick = json!({"id":batch[0]["id"],"sentences":[0]});
+        let history = editor::render(None, &s, day(), &c, json!({"items":[pick]}))?
+            .keys
+            .into_iter()
+            .collect();
+        for mut copy in batch {
+            copy["url"] = json!("https://example.invalid/other");
+            copy["title"] = json!("本市图书馆开放预约");
+            assert!(
+                matches!(editor::select(std::slice::from_ref(&copy),&s,now(),day(),&history),Err(e) if e.to_string()=="news_edition_duplicate")
+            );
+            copy["summary"] = json!("预约取消。");
+            assert!(editor::select(&[copy], &s, now(), day(), &history).is_ok());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn english_word_boundaries_survive_comparison() -> Result<()> {
+    let s = Settings::default();
+    for field in ["summary", "title"] {
+        let mut old = article(1);
+        let mut new = article(2);
+        for (r, phrase) in [(&mut old, "now here"), (&mut new, "nowhere")] {
+            r[field] = json!(format!(
+                "According to the report, the missing item is {phrase}."
+            ));
+        }
+        let history = one_version(std::slice::from_ref(&old), &HashSet::new())?
+            .keys
+            .into_iter()
+            .collect();
+        assert_eq!(
+            editor::select(&[old, new.clone()], &s, now(), day(), &HashSet::new())?.len(),
+            2
+        );
+        assert_eq!(editor::select(&[new], &s, now(), day(), &history)?.len(), 1);
+    }
+    let mut old = version_row(
+        10,
+        "本周起市图书馆开放公共阅览室预约，未成年人需由家长陪同。详情以当日预约页面为准。",
+    );
+    let history = one_version(std::slice::from_ref(&old), &HashSet::new())?
+        .keys
+        .into_iter()
+        .collect();
+    old["id"] = json!("other");
+    old["url"] = json!("https://example.invalid/other");
+    old["title"] = json!("预约安排有更新");
+    old["summary"] = json!(old["summary"]
+        .as_str()
+        .unwrap()
+        .replace("图书馆", "图\n书馆"));
+    assert!(
+        matches!(editor::select(&[old],&s,now(),day(),&history),Err(e) if e.to_string()=="news_edition_duplicate")
+    );
+    Ok(())
+}

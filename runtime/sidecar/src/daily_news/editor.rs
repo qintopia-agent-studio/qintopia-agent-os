@@ -45,11 +45,16 @@ fn key(kind: &str, s: &str) -> String {
     format!("{kind}:{:x}", Sha256::digest(s.as_bytes()))
 }
 
-// A line break in prose is layout, but joining adjacent digits changes a number.
+// Chinese layout can wrap between characters. Whitespace separating
+// words or digits in other scripts can instead change a claim.
+fn word_char(c: char) -> bool {
+    c.is_alphanumeric() && !matches!(c, '\u{3400}'..='\u{9fff}' | '\u{20000}'..='\u{323af}')
+}
+
 fn compact(text: &str) -> String {
     let mut out = String::new();
     for part in text.split_whitespace() {
-        if out.ends_with(char::is_numeric) && part.starts_with(char::is_numeric) {
+        if out.ends_with(word_char) && part.starts_with(word_char) {
             out.push(' ');
         }
         out.push_str(part);
@@ -74,6 +79,7 @@ fn title_key(title: &str) -> Option<String> {
                 && chars.clone().nth(1).is_some_and(char::is_numeric));
         let previous = value.ends_with(char::is_numeric);
         match c {
+            ' ' => value.push(c),
             '+' | '＋' if signed => value.push('+'),
             '-' | '－' | '−' if signed => value.push('-'),
             '.' | '．' if number => value.push('.'),
@@ -260,8 +266,10 @@ fn headline_quantities(title: &str) -> Option<String> {
     (!values.is_empty()).then(|| key("quantities", &values.join("|")))
 }
 
-fn conflicting_claims(a: &Option<String>, b: &Option<String>) -> bool {
-    a.is_some() && b.is_some() && a != b
+// A general rewording may follow a specific claim, but cannot
+// establish that a newly reported quantity has already been covered.
+fn covers(prior: &Option<String>, current: &Option<String>) -> bool {
+    current.is_none() || prior == current
 }
 
 fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> Option<Candidate> {
@@ -363,6 +371,8 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
             &format!("{}\0{summary_revision}", canonical_text(&title)),
         ),
         supplier_id: id.clone(),
+        link: link.clone(),
+        body: (!a.summary.is_empty()).then(|| summary_revision.clone()),
         headline: headline.clone(),
         published,
     };
@@ -371,7 +381,6 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
         HistoryKey::Link {
             url: link.clone(),
             id,
-            summary: summary_revision.clone(),
             revision,
         },
         HistoryKey::Title(key("title", &format!("{norm}\0{summary_revision}"))),
@@ -406,34 +415,29 @@ fn duplicate(keys: &[HistoryKey], seen: &HashSet<HistoryKey>) -> bool {
     let mut reprint = false;
     for item in keys {
         for prior in seen {
-            let (current, previous, alias) = match (item, prior) {
-                (Id(id, a), Id(old, b)) if id == old => (a, b, false),
+            let (current, previous) = match (item, prior) {
+                (Id(id, a), Id(old, b)) if id == old => (a, b),
                 (
                     Link {
-                        url,
-                        summary,
-                        revision: a,
-                        ..
+                        url, revision: a, ..
                     },
                     Link {
                         url: old,
-                        summary: old_summary,
                         revision: b,
                         ..
                     },
-                ) if url == old => (
-                    a,
-                    b,
-                    a.supplier_id != b.supplier_id
-                        && summary == old_summary
-                        && !conflicting_claims(&a.headline, &b.headline),
-                ),
-                (Summary(a, n), Summary(b, m)) if a == b && !conflicting_claims(n, m) => {
+                ) if url == old => (a, b),
+                (Summary(a, n), Summary(b, m)) if a == b && covers(m, n) => {
                     reprint = true;
                     continue;
                 }
                 _ => continue,
             };
+            let moved = current.published == previous.published && current.link != previous.link;
+            let alias = (current.supplier_id != previous.supplier_id || moved)
+                && current.body.is_some()
+                && current.body == previous.body
+                && covers(&previous.headline, &current.headline);
             if previous.published > current.published {
                 return true;
             }
@@ -455,12 +459,25 @@ fn duplicate(keys: &[HistoryKey], seen: &HashSet<HistoryKey>) -> bool {
 
 // Follow IDs and canonical URLs across renumbering and moves. Only
 // selected stories carry this evidence into Edition; no old text is added.
-fn inherit_sources(a: &mut Candidate, edges: &[(String, String, DateTime<Utc>)]) -> bool {
+type SourceEdge = (String, String, DateTime<Utc>, String);
+
+fn inherit_sources(a: &mut Candidate, edges: &[SourceEdge]) -> bool {
     use HistoryKey::*;
+    let Some(revision) = a.keys.iter().find_map(|k| match k {
+        Link { revision, .. } => Some(revision.clone()),
+        _ => None,
+    }) else {
+        return false;
+    };
+    // At the same instant, only identical content proves that two
+    // different links or supplier numbers are alternate identities.
+    let related = edges
+        .iter()
+        .filter(|(_, _, at, content)| *at != a.published || content == &revision.content);
     let mut origins = HashSet::from([key("id", &a.id), a.link.clone()]);
     loop {
         let count = origins.len();
-        for (id, url, at) in edges {
+        for (id, url, at, _) in related.clone() {
             if origins.contains(id) || origins.contains(url) {
                 if *at > a.published {
                     return false;
@@ -473,16 +490,8 @@ fn inherit_sources(a: &mut Candidate, edges: &[(String, String, DateTime<Utc>)])
             break;
         }
     }
-    let Some((summary, revision)) = a.keys.iter().find_map(|k| match k {
-        Link {
-            summary, revision, ..
-        } => Some((summary.clone(), revision.clone())),
-        _ => None,
-    }) else {
-        return false;
-    };
-    for (id, url, at) in edges {
-        if *at >= a.published || !origins.contains(id) {
+    for (id, url, _, _) in related {
+        if !origins.contains(id) {
             continue;
         }
         for evidence in [
@@ -490,7 +499,6 @@ fn inherit_sources(a: &mut Candidate, edges: &[(String, String, DateTime<Utc>)])
             Link {
                 id: id.clone(),
                 url: url.clone(),
-                summary: summary.clone(),
                 revision: revision.clone(),
             },
         ] {
@@ -510,7 +518,7 @@ fn list_renumbering(a: &Candidate, b: &Candidate) -> bool {
     let same_body = a.keys.iter().any(|first| {
         b.keys.iter().any(|second| {
             matches!((first,second),
-        (HistoryKey::Link{summary:x,..},HistoryKey::Link{summary:y,..}) if x==y)
+        (HistoryKey::Link{revision:x,..},HistoryKey::Link{revision:y,..}) if x.body.is_some() && x.body==y.body)
         })
     });
     a.link != b.link
@@ -544,7 +552,12 @@ pub(super) fn select(
         .filter_map(|k| match k {
             HistoryKey::Link {
                 id, url, revision, ..
-            } => Some((id.clone(), url.clone(), revision.published)),
+            } => Some((
+                id.clone(),
+                url.clone(),
+                revision.published,
+                revision.content.clone(),
+            )),
             _ => None,
         })
         .collect();
@@ -557,10 +570,12 @@ pub(super) fn select(
         if let Some(prior) = candidates.iter_mut().find(|c| c.id == a.id) {
             // Only merge aliases on positive evidence of an identical
             // publication. Never overwrite a conflict by page order.
-            if a.keys
-                .iter()
-                .any(|k| matches!(k, HistoryKey::Id(..)) && prior.keys.contains(k))
-            {
+            if a.keys.iter().any(|k| {
+                prior.keys.iter().any(|old| {
+                    matches!((k,old),
+                    (HistoryKey::Id(_,x), HistoryKey::Id(_,y)) if x.content == y.content)
+                })
+            }) {
                 for k in a.keys {
                     if !prior.keys.contains(&k) {
                         prior.keys.push(k);
@@ -573,8 +588,23 @@ pub(super) fn select(
             candidates.push(a);
         }
     }
+    candidates.retain(|a| !ambiguous.contains(&a.id));
+    // Decide which summaries have specific claims across the entire
+    // batch before dropping reprints. Preserve the supplier order.
+    let specific: HashSet<_> = candidates
+        .iter()
+        .flat_map(|a| &a.keys)
+        .filter_map(|k| match k {
+            HistoryKey::Summary(body, Some(_)) => Some(body.clone()),
+            _ => None,
+        })
+        .collect();
     candidates.retain(|a| {
-        if ambiguous.contains(&a.id) || duplicate(&a.keys, &seen) {
+        let broad = a
+            .keys
+            .iter()
+            .any(|k| matches!(k, HistoryKey::Summary(body, None) if specific.contains(body)));
+        if broad || duplicate(&a.keys, &seen) {
             return false;
         }
         seen.extend(a.keys.iter().cloned());
