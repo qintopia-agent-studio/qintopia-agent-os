@@ -2,6 +2,370 @@
   "schema_version": 1,
   "businesses": [
     {
+      "id": "daily-news",
+      "name": "每日新闻",
+      "aliases": ["二花新闻", "新闻播报", "AI 新闻"],
+      "scenarios": [
+        {
+          "id": "daily-news/source-contract",
+          "name": "供应商拒绝、空列表与格式变化",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/provider.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::provider::tests::source_contract_denies_error_payload_and_shape_drift",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["供应商拒绝、空列表与格式变化"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/source-options",
+          "name": "栏目、分页与凭据隔离",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/provider.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::provider::tests::source_paging_and_credentials_never_enter_catalog_or_plan",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["栏目、分页与凭据隔离"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/settings",
+          "name": "只更新明确字段并限制非法参数",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::everyday_settings_are_partial_and_bounded",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["只更新明确字段并限制非法参数"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/screen",
+          "name": "时效、来源、AI 主题和排除项",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::candidate_checks_time_origin_ai_and_exclusions",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["时效、来源、AI 主题和排除项"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/deduplication",
+          "name": "来源、标题、链接与历史去重",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::source_identity_title_and_history_are_independent",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["来源、标题、链接与历史去重"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/reprint",
+          "name": "更换稿件编号、标题与链接后的转载识别及数字更正",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::syndicated_articles_match_across_titles_and_editions_without_merging_corrections",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["长摘要在本期和历史去重，保留数字更正"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/editor",
+          "name": "编辑不能新增数字、来源或目标",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::editor_cannot_add_words_numbers_links_or_targets",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["编辑不能新增数字、来源或目标"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/templates",
+          "name": "十五条模板和供稿不足",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::full_fifteen_item_template_and_short_edition",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["十五条模板和供稿不足"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/queue-timeout",
+          "name": "取数和编辑排队超时后不再发起请求",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/provider.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::provider::tests::queued_request_cannot_start_after_timeout",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["阻塞线程排队、时限与连接检查"],
+            "simulated": ["供稿和编辑端点、授权时窗"]
+          }
+        },
+        {
+          "id": "daily-news/cancel-pages",
+          "name": "取消或撤权后停止后续分页",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/provider.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::provider::tests::cancelling_in_flight_stops_pagination",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["HTTP 请求、取消与下一页授权复查"],
+            "simulated": ["本机供稿服务与授权"]
+          }
+        },
+        {
+          "id": "daily-news/english-summary",
+          "name": "英文摘要保留完整句子与原文数字",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::english_summary_keeps_complete_sentences",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["摘要分句、原文摘编与呈现"],
+            "simulated": ["英文报道和编辑选择"]
+          }
+        },
+        {
+          "id": "daily-news/http",
+          "name": "先取数再编辑，凭据、目标、调用次数和响应校验",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/provider.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::provider::tests::source_and_editor_round_trip_over_loopback",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["HTTP 请求、分源凭据、响应校验、筛选与编辑呈现"],
+            "simulated": ["本机供稿和编辑服务"]
+          }
+        },
+        {
+          "id": "daily-news/numbers",
+          "name": "符号、小数、区间与数值边界",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::numeric_boundaries_survive_normalization",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["符号、小数、区间与数值边界"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/number-groups",
+          "name": "转载不能合并不同数字组",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::distinct_number_groups_are_not_reprints",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["转载不能合并不同数字组"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/routes",
+          "name": "保留来源定位与路由",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::attribution_keeps_article_routes",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["保留来源定位与路由"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/structure",
+          "name": "对象结构及摘编顺序",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::only_object_records_and_ordered_excerpts_are_valid",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["对象结构及摘编顺序"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/samples",
+          "name": "综合和 AI 回环成稿及供应商异常",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/provider.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::provider::tests::offline_editions_and_rejected_responses",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["综合和 AI 回环成稿及供应商异常"],
+            "simulated": ["本机供稿和编辑服务"]
+          }
+        }
+      ]
+    },
+    {
       "id": "resident-arrival",
       "name": "排房入住预告与自动补卡",
       "aliases": ["二花预告", "无卡文字", "多楼栋补卡"],

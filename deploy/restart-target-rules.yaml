@@ -59,6 +59,7 @@ no_restart_paths:
   - "tools/inventory/**"
   - "tools/policy/**"
   - "tools/security/**"
+  - "skills/daily-news/manifest.yaml"
   - "skills/qintopia-tools/manifest.yaml"
   - "skills/qintopia-tools/docs/**"
   - "skills/resident-welcome-card/manifest.yaml"

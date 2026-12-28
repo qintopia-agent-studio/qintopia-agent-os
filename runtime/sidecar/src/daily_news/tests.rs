@@ -1,0 +1,501 @@
+use super::*;
+use chrono_tz::Asia::Shanghai;
+use std::collections::HashSet;
+
+fn now() -> DateTime<Utc> {
+    "2026-12-28T00:00:00Z".parse().unwrap()
+}
+
+fn day() -> NaiveDate {
+    now().with_timezone(&Shanghai).date_naive()
+}
+
+fn article(n: usize) -> Value {
+    json!({"id":format!("n{n}"),"title":format!("模拟进展：第 {n} 项公共服务"),
+        "author_name":"模拟新闻台","url":format!("https://example.invalid/n/{n}"),
+        "publish_date":"2026-12-28 07:15:56","summary":"已公布 12 项服务。\n另有 2 项待评估。"})
+}
+
+fn pick(n: usize) -> Value {
+    json!({"id":format!("n{n}"),"sentences":[0]})
+}
+
+#[test]
+fn everyday_settings_are_partial_and_bounded() -> Result<()> {
+    let s = Settings::default().changed(
+        &json!({"category":"ai","limit":10,"template":{"style":"聚焦实用案例","title":"科技速读"}}),
+    )?;
+    let changed = s.changed(&json!({"template":{"sources":"footer"},"feed":"mobile"}))?;
+    assert_eq!(changed.limit, 10);
+    assert_eq!(changed.template.style, "聚焦实用案例");
+    assert_eq!(changed.template.title, "科技速读");
+    for limit in [1, 20] {
+        assert_eq!(
+            s.changed(&json!({"limit":limit,"lookback_hours":168,"template":{"sentences":3}}))?
+                .limit,
+            limit
+        );
+    }
+    for patch in [
+        json!({"provider":"missing"}),
+        json!({"lookback_hours":0}),
+        json!({"template":{"sentences":4}}),
+        json!({"limit":21}),
+        json!({"limit":0}),
+        json!({"lookback_hours":169}),
+        json!({"template":{"title":"@所有人"}}),
+        json!({"provider":"https://example.invalid"}),
+        json!({"template":{"sources":"none"}}),
+        json!({"template":{"raw":"override"}}),
+        json!({"exclude":[""]}),
+        json!({"preference":"x\u{202e}y"}),
+        json!({"template":{"title":"a\u{2028}b"}}),
+        json!({"chat_id":"other"}),
+        json!({"feed":"unknown"}),
+    ] {
+        assert!(s.changed(&patch).is_err(), "{patch}");
+    }
+    Ok(())
+}
+
+#[test]
+fn candidate_checks_time_origin_ai_and_exclusions() -> Result<()> {
+    let base = Settings::default();
+    let history = HashSet::new();
+    let valid = |v: &Value, s: &Settings| {
+        editor::select(std::slice::from_ref(v), s, now(), day(), &history).is_ok()
+    };
+    for (key, value) in [
+        ("url", "https://example.invalid/a\u{202e}b"),
+        ("url", "http://example.invalid"),
+        ("url", "https://127.0.0.1/x"),
+        ("url", "https://a:b@example.invalid"),
+        ("publish_date", "2026-12-28 08:00:01"),
+        ("publish_date", "2026-12-27 07:59:59"),
+        ("publish_date", "invalid"),
+        ("title", ""),
+        ("author_name", ""),
+        ("summary", "@所有人"),
+        ("author_name", "来源\u{2067}伪装"),
+        ("title", "模拟\u{202e}来源与标题"),
+        ("id", "n/1"),
+    ] {
+        let mut row = article(1);
+        row[key] = json!(value);
+        assert!(!valid(&row, &base), "{key}={value}");
+    }
+    assert!(valid(&article(1), &base));
+    let mut row = article(2);
+    for separator in ['\u{2028}', '\u{2029}', '\u{0085}', '\u{000b}', '\u{000c}'] {
+        row["summary"] = json!(format!("模拟摘要{separator}第二行。"));
+        assert!(!valid(&row, &base), "accepted U+{:04X}", separator as u32);
+    }
+    row["summary"] = json!("模拟摘要\r\n\t第二行。");
+    assert!(valid(&row, &base));
+    let money = base.changed(&json!({"feed":"money"}))?;
+    assert!(!valid(&row, &money));
+    row["type"] = json!("money");
+    assert!(valid(&row, &money));
+    row["publish_date"] = json!("2026-12-27 08:00:00");
+    assert!(valid(&row, &base));
+    row["publish_date"] = json!("2026-12-26 08:00:00");
+    assert!(valid(&row, &base.changed(&json!({"monday_hours":72}))?));
+    let monday = base.changed(&json!({"monday_hours":72}))?;
+    let sunday = day().pred_opt().unwrap();
+    assert!(editor::select(&[row.clone()], &monday, now(), sunday, &history).is_err());
+    let choices = editor::select(&[article(1)], &monday, now(), sunday, &history)?;
+    assert!(
+        editor::render(None, &monday, sunday, &choices, json!({"items":[pick(1)]}))?
+            .text
+            .contains("12月27日")
+    );
+    let ai = base.changed(&json!({"category":"ai","exclude":["娱乐"]}))?;
+    // Simulate semantic selection over eligible articles. No topic keyword,
+    // fallback enumeration, or incidental substring should decide the edition.
+    let mut batch = [article(1), article(2), article(3)];
+    batch[0]["title"] = json!("模拟 railway 交通资讯");
+    batch[1]["title"] = json!("New reagent for water sampling");
+    batch[2]["title"] = json!("稀疏专家网络量化后可在手机上离线作答");
+    let choices = editor::select(&batch, &ai, now(), day(), &HashSet::new())?;
+    let edited = editor::render(None, &ai, day(), &choices, json!({"items":[pick(3)]}))?;
+    assert!(edited.text.contains("稀疏专家网络"));
+    assert!(!edited.text.contains("railway") && !edited.text.contains("reagent"));
+    assert!(
+        matches!(editor::render(None, &ai,day(),&choices,json!({"items":[]})),
+             Err(e) if e.to_string()=="news_editor_empty")
+    );
+    let mut row = article(1);
+    for headline in [
+        "开源小模型公布端侧推理配置",
+        "小语言模型发布本地运行指南",
+        "AI Agent 评测加入撤权场景",
+    ] {
+        row["title"] = json!(headline);
+        assert!(valid(&row, &ai), "{headline}");
+    }
+    row["title"] = json!("模拟开源 AI 工具发布");
+    assert!(valid(&row, &ai));
+    row["summary"] = json!("娱乐游戏专用。");
+    assert!(!valid(&row, &ai));
+    let phrase = base.changed(&json!({"exclude":["Open Source"]}))?;
+    let spaced = base.changed(&json!({"exclude":["Open  Source"]}))?;
+    row["title"] = json!("模拟项目 Open");
+    row["summary"] = json!("source materials available.");
+    assert!(valid(&row, &phrase), "phrase crossed a field boundary");
+    row["summary"] = json!("An open  source release.");
+    assert!(!valid(&row, &spaced));
+    assert!(valid(&row, &phrase));
+    row["summary"] = json!("An OPEN SOURCE release.");
+    assert!(!valid(&row, &phrase));
+    assert!(valid(&row, &spaced));
+    row["title"] = json!("模拟 Open Source 项目");
+    row["summary"] = json!("正常发布。");
+    assert!(!valid(&row, &phrase));
+    Ok(())
+}
+
+#[test]
+fn source_identity_title_and_history_are_independent() -> Result<()> {
+    let s = Settings::default();
+    let mut id = article(2);
+    id["id"] = json!("n1");
+    let mut title = article(3);
+    title["title"] = json!("模拟进展！第1项公共服务");
+    let mut url = article(4);
+    url["url"] = json!("https://example.invalid/n/1?utm_source=sim#fragment");
+    let choices = editor::select(
+        &[article(1), id, title, url],
+        &s,
+        now(),
+        day(),
+        &HashSet::new(),
+    )?;
+    assert_eq!(choices.len(), 1);
+    let edition = editor::render(None, &s, day(), &choices, json!({"items":[pick(1)]}))?;
+    assert_eq!(edition.keys.len(), 3);
+    let history = edition.keys.into_iter().collect();
+    assert!(
+        matches!(editor::select(&[article(1)],&s,now(),day(),&history),Err(e) if e.to_string()=="news_edition_duplicate")
+    );
+    assert!(editor::select(&[article(2)], &s, now(), day(), &history).is_ok());
+    Ok(())
+}
+
+#[test]
+fn syndicated_articles_match_across_titles_and_editions_without_merging_corrections() -> Result<()>
+{
+    let s = Settings::default();
+    let summary =
+        "模拟科技馆周末开放时间将延长两小时，新增三场科普讲座。每一场暂定开放 120 个预约名额。";
+    let mut original = article(1);
+    original["summary"] = json!(summary);
+    let mut reprint = article(2);
+    reprint["summary"] = json!(summary.replace("。每", "。\n每"));
+    reprint["author_name"] = json!("模拟地方报");
+    let mut corrected = article(3);
+    corrected["summary"] = json!(summary.replace("120", "102"));
+    let choices = editor::select(
+        &[original, reprint.clone(), corrected.clone()],
+        &s,
+        now(),
+        day(),
+        &HashSet::new(),
+    )?;
+    let edition = editor::render(
+        None,
+        &s,
+        day(),
+        &choices,
+        json!({"items":[pick(1),pick(3)]}),
+    )?;
+    assert_eq!(choices.len(), 2);
+    assert!(edition.text.contains("第 3 项"));
+    assert!(!edition.text.contains("模拟地方报"));
+    let first = editor::render(None, &s, day(), &choices, json!({"items":[pick(1)]}))?;
+    let history = first.keys.into_iter().collect();
+    assert!(
+        matches!(editor::select(&[reprint], &s, now(), day(), &history), Err(e) if e.to_string()=="news_edition_duplicate")
+    );
+    assert!(editor::select(&[corrected], &s, now(), day(), &history).is_ok());
+
+    let numeric = |index, value: &str| {
+        let mut row = article(index);
+        row["title"] = json!(format!("模拟本月变化 {value}"));
+        row["summary"] = json!(format!("本次修订为 {value}。"));
+        row
+    };
+    let revisions = [
+        numeric(1, "+5%"),
+        numeric(2, "-5%"),
+        numeric(3, "＋5％"),
+        numeric(4, "−5%"),
+        numeric(5, "1.5%"),
+        numeric(6, "15%"),
+    ];
+    let same = editor::select(&revisions, &s, now(), day(), &HashSet::new())?;
+    assert_eq!(same.len(), 4);
+    let first = editor::render(None, &s, day(), &same, json!({"items":[pick(1),pick(5)]}))?;
+    let history = first.keys.into_iter().collect();
+    let next = editor::select(&revisions[1..], &s, now(), day(), &history)?;
+    assert_eq!(next.len(), 2);
+    let next = editor::render(None, &s, day(), &next, json!({"items":[pick(2),pick(6)]}))?;
+    assert!(next.text.contains("-5%") && next.text.contains("15%"));
+    Ok(())
+}
+
+#[test]
+fn english_summary_keeps_complete_sentences() -> Result<()> {
+    let first =
+        "Dr. Lee measured a 3.14 percent change during the trial at the U.S. research center.";
+    let second = "The researchers used an AI model to check the results against independent field measurements.";
+    let mut a = article(1);
+    a["summary"] = json!(format!("{first} {second} Is it final? No!"));
+    let s = Settings::default().changed(&json!({"category":"ai","template":{"sentences":3}}))?;
+    a["type"] = json!(s.feed);
+    let c = editor::select(&[a], &s, now(), day(), &HashSet::new())?;
+    assert_eq!(
+        json!(c)[0]["sentences"],
+        json!([first, second, "Is it final?", "No!"])
+    );
+    let selected = json!({"items":[{"id":"n1","sentences":[0,1,2]}]});
+    let edition = editor::render(None, &s, day(), &c, selected)?;
+    assert!(edition
+        .text
+        .contains(&format!("{first} {second} Is it final?")));
+    assert!(!edition.text.contains("No!"));
+    Ok(())
+}
+
+#[test]
+fn editor_cannot_add_words_numbers_links_or_targets() -> Result<()> {
+    let s = Settings::default();
+    let choices = editor::select(&[article(1)], &s, now(), day(), &HashSet::new())?;
+    for selection in [
+        json!({"items":[]}),
+        json!({"items":[pick(2)]}),
+        json!({"items":[pick(1),pick(1)]}),
+        json!({"items":[pick(1)],"group":"other"}),
+        json!({"items":[{"id":"n1","sentences":[2]}]}),
+        json!({"items":[{"id":"n1","sentences":[0],"text":"变成 99 项"}]}),
+        json!({"items":[{"id":"n1","sentences":[1,0]}]}),
+    ] {
+        assert!(editor::render(None, &s, day(), &choices, selection).is_err());
+    }
+    let edition = editor::render(None, &s, day(), &choices, json!({"items":[pick(1)]}))?;
+    assert!(edition.text.contains("已公布 12 项服务。"));
+    assert!(!edition.text.contains("另有"));
+    assert!(edition
+        .text
+        .contains("来源：模拟新闻台 https://example.invalid/n/1"));
+    let external = serde_json::to_string(&choices)?;
+    assert!(!external.contains("example.invalid") && !external.contains("模拟新闻台"));
+    Ok(())
+}
+
+#[test]
+fn full_fifteen_item_template_and_short_edition() -> Result<()> {
+    let s = Settings::default()
+        .changed(&json!({"template":{"highlights":3,"layout":"spaced","sources":"footer"}}))?;
+    let choices = editor::select(
+        &(1..=16).map(article).collect::<Vec<_>>(),
+        &s,
+        now(),
+        day(),
+        &HashSet::new(),
+    )?;
+    let render = |n| {
+        editor::render(
+            None,
+            &s,
+            day(),
+            &choices,
+            json!({"items":(1..=n).map(pick).collect::<Vec<_>>()}),
+        )
+    };
+    let edition = render(15)?;
+    assert_eq!(edition.text.matches("https://example.invalid/").count(), 15);
+    assert!(
+        edition.text.contains("重点新闻")
+            && edition.text.contains("其他新闻")
+            && edition.text.contains("\n\n来源\n01 ")
+    );
+    assert!(render(16).is_err());
+    assert_eq!(render(3)?.text.matches("模拟新闻台").count(), 3);
+
+    let long = (1..=15)
+        .map(|i| {
+            let mut row = article(i);
+            row["url"] = json!(format!("https://example.invalid/{}/{i}", "a".repeat(150)));
+            row["summary"] = json!(format!("第{i}项{}。", "好".repeat(140)));
+            row["publish_date"] = json!(format!("2026-12-28 07:{:02}:00", 30 - i));
+            row
+        })
+        .collect::<Vec<_>>();
+    let choices = editor::select(&long, &s, now(), day(), &HashSet::new())?;
+    let selection = json!({"items": (1..=15).map(pick).collect::<Vec<_>>()});
+    for sources in ["inline", "footer"] {
+        let settings = s.changed(&json!({"template":{"sources":sources}}))?;
+        let edited = editor::render(None, &settings, day(), &choices, selection.clone())?;
+        let count = edited.text.matches("模拟新闻台").count();
+        assert!((1..15).contains(&count));
+        assert!(edited.text.chars().count() <= 4000);
+        let expected = editor::render(
+            None,
+            &settings,
+            day(),
+            &choices,
+            json!({"items":(1..=count).map(pick).collect::<Vec<_>>()}),
+        )?;
+        assert_eq!(edited.text, expected.text);
+        assert_eq!(edited.keys, expected.keys);
+        assert_eq!(edited.oldest, expected.oldest);
+        let remaining = editor::select(
+            &long,
+            &settings,
+            now(),
+            day(),
+            &edited.keys.into_iter().collect(),
+        )?;
+        assert_eq!(remaining.len(), 15 - count);
+        assert!(edited
+            .text
+            .contains(long[count - 1]["url"].as_str().unwrap()));
+        assert!(edited
+            .text
+            .contains(long[count - 1]["summary"].as_str().unwrap()));
+        assert!(!edited.text.contains(long[count]["url"].as_str().unwrap()));
+        let exact = edited.text.chars().count();
+        let same = editor::render(Some(exact), &settings, day(), &choices, selection.clone())?;
+        assert_eq!(same.text, edited.text);
+        let less = editor::render(
+            Some(exact - 1),
+            &settings,
+            day(),
+            &choices,
+            selection.clone(),
+        )?;
+        assert_eq!(less.text.matches("模拟新闻台").count(), count - 1);
+        assert!(
+            matches!(editor::render(Some(1), &settings, day(), &choices, selection.clone()),
+            Err(e) if e.to_string()=="news_preview_too_long")
+        );
+        let mut invalid = selection.clone();
+        invalid["items"][14]["sentences"] = json!([99]);
+        assert!(
+            matches!(editor::render(None, &settings, day(), &choices, invalid),
+            Err(e) if e.to_string()=="news_editor_invalid")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn numeric_boundaries_survive_normalization() -> Result<()> {
+    let s = Settings::default();
+    let mut rows = Vec::new();
+    for (i, change) in ["+.5%", "-.5%", "＋．5％", "1～5", "1–5", "15", "1 5"]
+        .iter()
+        .enumerate()
+    {
+        let mut row = article(i);
+        row["title"] = json!(format!("本月价格变化 {change}"));
+        rows.push(row);
+    }
+    let select = |r: &[Value]| editor::select(r, &s, now(), day(), &HashSet::new());
+    assert_eq!(select(&rows)?.len(), 5);
+    for (left, right) in [(0, 1), (3, 5), (4, 5), (5, 6)] {
+        let choices = select(&[rows[left].clone()])?;
+        let first = editor::render(None, &s, day(), &choices, json!({"items":[pick(left)]}))?;
+        assert_eq!(
+            editor::select(
+                &rows[right..=right],
+                &s,
+                now(),
+                day(),
+                &first.keys.into_iter().collect()
+            )?
+            .len(),
+            1
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn distinct_number_groups_are_not_reprints() -> Result<()> {
+    let mut rows = [article(1), article(2)];
+    for (row, code) in rows.iter_mut().zip(["12 3", "1 23"]) {
+        row["summary"] = json!(format!(
+            "本周交通枢纽更新现场服务指引，候车区与服务窗口的对应编号为 {code}，详情请查阅公告。"
+        ));
+    }
+    assert_eq!(
+        editor::select(&rows, &Settings::default(), now(), day(), &HashSet::new())?.len(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn attribution_keeps_article_routes() -> Result<()> {
+    let s = Settings::default();
+    let mut rows = [article(1), article(2)];
+    for (i, row) in rows.iter_mut().enumerate() {
+        row["url"] = json!(format!("https://example.invalid/#/news/{i}"));
+    }
+    let choices = editor::select(&rows, &s, now(), day(), &HashSet::new())?;
+    assert_eq!(choices.len(), 2);
+    let edition = editor::render(
+        None,
+        &s,
+        day(),
+        &choices,
+        json!({"items":[pick(1),pick(2)]}),
+    )?;
+    for row in rows {
+        assert!(edition.text.contains(row["url"].as_str().unwrap()));
+    }
+    Ok(())
+}
+
+#[test]
+fn only_object_records_and_ordered_excerpts_are_valid() -> Result<()> {
+    let s = Settings::default().changed(&json!({"template":{"sentences":2}}))?;
+    let choices = editor::select(&[article(1)], &s, now(), day(), &HashSet::new())?;
+    let render = |v| editor::render(None, &s, day(), &choices, v);
+    let mut selection = json!({"items":[{"id":"n1","sentences":[0,1]}]});
+    assert!(render(selection.clone())?.text.contains("服务。另有"));
+    for bad in [json!([1, 0]), json!([0, 0]), json!([0, 2])] {
+        selection["items"][0]["sentences"] = bad;
+        assert!(render(selection.clone()).is_err());
+    }
+    for bad in [
+        json!({"items":[["n1",[0]]]}),
+        json!([[pick(1)]]),
+        json!({"items":[{"id":"n1","sentences":[0],"source":"伪造来源"}]}),
+    ] {
+        assert!(render(bad.clone()).is_err(), "{bad}");
+    }
+    let titles = s.changed(&json!({"template":{"sentences":0}}))?;
+    let title = editor::render(
+        None,
+        &titles,
+        day(),
+        &choices,
+        json!({"items":[{"id":"n1","sentences":[]}]}),
+    )?;
+    assert!(!title.text.contains("已公布") && title.text.contains("来源："));
+    assert!(editor::render(None, &titles, day(), &choices, json!({"items":[pick(1)]})).is_err());
+    let a = article(1);
+    let array = json!([
+        a["id"],
+        a["title"],
+        a["author_name"],
+        a["url"],
+        a["publish_date"],
+        "tech",
+        a["summary"]
+    ]);
+    assert!(editor::select(&[array], &s, now(), day(), &HashSet::new()).is_err());
+    Ok(())
+}

@@ -1,6 +1,11 @@
 registry_version: 1
 domain: skills
 entries:
+  - id: skills/daily-news
+    path: skills/daily-news
+    manifest: skills/daily-news/manifest.yaml
+    status: draft
+    notes: Daily news content core with loopback fixtures only.
   - id: skills/resident-arrival
     path: skills/resident-arrival
     manifest: skills/resident-arrival/manifest.yaml
