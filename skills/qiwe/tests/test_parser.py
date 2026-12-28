@@ -55,6 +55,54 @@ from solitaire.llm_parser import HermesSolitaireContentParser
 from solitaire.parser import build_activity_record_from_fields, normalize_start_time_from_event, parse_activity_record, solitaire_created_at_from_event, stable_activity_body
 
 
+class TextDeliveryContractTests(unittest.TestCase):
+    def test_shared_text_contract(self):
+        from text_delivery import build_text_request, parse_text_response
+
+        cases = json.loads((Path(__file__).resolve().parents[3] / "fixtures/qiwe/text-send.json").read_text(encoding="utf-8"))
+        requests = cases["input"]["requests"]
+        self.assertEqual(len(requests), 2)
+        for group, expected in zip((False, True), requests):
+            request = build_text_request("sim-account", "42", "早安", group=group)
+            self.assertEqual(request, expected)
+            results = {}
+            for case in cases["input"]["responses"]:
+                with self.subTest(group=group, case=case["id"]):
+                    self.assertNotIn(case["id"], results)
+                    body = (case["body"] + case.get("repeat", "") * case.get("count", 0)).encode()
+                    body += bytes(case.get("octets", [])) + case.get("tail", "").encode()
+                    target = case.get("target", request["params"]["toId"])
+                    data = parse_text_response(case["http"], body, "sim-account", target)
+                    result = {"outcome": "unknown" if data is None else "accepted"}
+                    if data:
+                        if "msgServerId" in data:
+                            result["server_id"] = data["msgServerId"]
+                        if "msgUniqueIdentifier" in data:
+                            result["unique_id"] = data["msgUniqueIdentifier"]
+                    results[case["id"]] = result
+            self.assertEqual(results, cases["expected"])
+
+    def test_preserve_approved_text_and_limit_response(self):
+        from text_delivery import MAX_RESPONSE_BYTES, build_text_request, parse_text_response
+
+        text = " a\nb "
+        reply = {"msgServerId": 1}
+        params = build_text_request("g", "42", text, group=True, mentions=("7",), reply=reply)["params"]
+        self.assertEqual(params["content"], [{"subtype": 1, "text": "7"}, {"subtype": 0, "text": text}])
+        self.assertEqual(params["reply"], reply)
+        with self.assertRaises(ValueError):
+            build_text_request("g", " 42", text, group=True)
+        with self.assertRaises(ValueError):
+            build_text_request("g", "42", text, group=True, mentions=("7\n",))
+        for invalid in (" ", "a\0b"):
+            with self.assertRaises(ValueError):
+                build_text_request("g", "42", invalid, group=True)
+        with self.assertRaises(ValueError):
+            build_text_request("g", "42", text, group=False, mentions=("7",))
+        raw = b'{"code":0,"data":{"isSendSuccess":1}}'
+        self.assertIsNone(parse_text_response(200, raw.ljust(MAX_RESPONSE_BYTES + 1), "g", "42"))
+
+
 def source_field(event, name):
     source = event.source
     return source.get(name) if isinstance(source, dict) else getattr(source, name)

@@ -530,6 +530,30 @@
         "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"x\":\"",
         "octets": [195, 169],
         "tail": "\"}"
+      },
+      {
+        "id": "integer-match",
+        "http": 200,
+        "target": "9007199254740993",
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"toId\":9007199254740993}}"
+      },
+      {
+        "id": "integer-mismatch",
+        "http": 200,
+        "target": "9007199254740993",
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"toId\":9007199254740992}}"
+      },
+      {
+        "id": "temporary-redirect",
+        "http": 307,
+        "target": "9007199254740993",
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"toId\":9007199254740993}}"
+      },
+      {
+        "id": "permanent-redirect",
+        "http": 308,
+        "target": "9007199254740993",
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"toId\":9007199254740993}}"
       }
     ]
   },
@@ -817,6 +841,18 @@
     },
     "valid-utf8": {
       "outcome": "accepted"
+    },
+    "integer-match": {
+      "outcome": "accepted"
+    },
+    "integer-mismatch": {
+      "outcome": "unknown"
+    },
+    "temporary-redirect": {
+      "outcome": "unknown"
+    },
+    "permanent-redirect": {
+      "outcome": "unknown"
     }
   }
 }

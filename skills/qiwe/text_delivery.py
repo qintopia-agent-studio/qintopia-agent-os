@@ -1,0 +1,121 @@
+"""QiWe text wire contract. No I/O, authorization or retry policy."""
+
+from __future__ import annotations
+
+from typing import Any
+
+if __package__:
+    from .nats_capture import parse_strict_bounded_json
+else:
+    from nats_capture import parse_strict_bounded_json
+
+
+TEXT_METHODS = ("/msg/sendText", "/msg/sendHyperText")
+MAX_RESPONSE_BYTES = 65_536
+
+
+def build_text_request(
+    guid: str,
+    target: str,
+    text: str,
+    *,
+    group: bool,
+    no_need_read: bool = False,
+    mentions: tuple[str, ...] = (),
+    reply: dict | None = None,
+) -> dict:
+    """Serialize exactly the caller-approved text, including deliberate whitespace."""
+    if not isinstance(group, bool) or not isinstance(no_need_read, bool):
+        raise ValueError("invalid QiWe text flags")
+    identifiers = (target, *mentions) if guid == "" else (guid, target, *mentions)
+    if any(not isinstance(value, str) or not value or value != value.strip()
+           or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value) for value in identifiers):
+        raise ValueError("invalid QiWe identifier")
+    if any(c not in "\n\t" and (ord(c) < 32 or 127 <= ord(c) <= 159) for c in text):
+        raise ValueError("invalid QiWe text")
+    if not text.strip() or (not group and (mentions or reply is not None)):
+        raise ValueError("invalid QiWe text request")
+    params: dict[str, Any] = {"toId": target, "isNoNeedRead": no_need_read, "content": text}
+    if guid:
+        params["guid"] = guid
+    if group:
+        segments = [{"subtype": 1, "text": user_id} for user_id in mentions]
+        segments.append({"subtype": 0, "text": text})
+        params["content"] = segments
+        if reply:
+            params["reply"] = reply
+    return {"method": TEXT_METHODS[1 if group else 0], "params": params}
+
+
+def _identifier(value: Any) -> str | None:
+    if type(value) is int and 0 <= value < 2**64:
+        return str(value)
+    if isinstance(value, str) and value:
+        return value
+    return None
+
+
+def _consistent(row: dict, guid: str, target: str) -> bool:
+    for key, expected in (("code", 0), ("errorCode", 0), ("errcode", 0), ("isSendSuccess", 1)):
+        if key in row and (type(row[key]) is not int or row[key] != expected):
+            return False
+    if "guid" in row and (not guid or row["guid"] != guid):
+        return False
+    if any(key in row and row[key] is not False for key in ("dryRun", "skipped", "duplicate")):
+        return False
+    if "success" in row and row["success"] is not True:
+        return False
+    return all(
+        _identifier(row[key]) == target
+        for key in ("toId", "chatId", "chat_id", "roomId", "room_id", "to_id")
+        if key in row
+    )
+
+
+def confirmed_text_result(envelope: Any, guid: str, target: str) -> dict | None:
+    """Return minimal, normalized evidence from a decoded 2xx body, or None for unknown."""
+    if not target.strip() or not isinstance(envelope, dict) or "code" not in envelope:
+        return None
+    item = envelope.get("data")
+    if isinstance(item, list) and len(item) == 1:
+        item = item[0]
+    if not isinstance(item, dict) or "isSendSuccess" not in item:
+        return None
+    if not all(_consistent(row, guid, target) for row in (envelope, item)):
+        return None
+    result: dict[str, Any] = {"isSendSuccess": 1}
+    for row in (item, envelope):
+        if "msgServerId" in row:
+            value = _identifier(row["msgServerId"])
+            if not (value and value.isascii() and value.isdigit() and not value.startswith("0")
+                    and len(value) <= 20 and int(value) < 2**64):
+                return None
+            if result.setdefault("msgServerId", value) != value:
+                return None
+        if "msgUniqueIdentifier" in row:
+            value = row["msgUniqueIdentifier"]
+            if not (isinstance(value, str) and 0 < len(value) <= 240
+                    and value.isascii() and value.isprintable() and " " not in value):
+                return None
+            if result.setdefault("msgUniqueIdentifier", value) != value:
+                return None
+    return result
+
+
+def _parse_integer(literal: str) -> int | float:
+    # Preserve negative zero as a non-integer. Match serde_json's finite fallback.
+    return float(literal) if literal == "-0" or len(literal) > 20 else int(literal)
+
+
+def parse_text_response(status: int, raw: bytes, guid: str, target: str) -> dict | None:
+    if not 200 <= status < 300:
+        return None
+    try:
+        envelope = parse_strict_bounded_json(
+            raw, max_bytes=MAX_RESPONSE_BYTES, max_depth=32, max_nodes=5_000,
+            max_string_bytes=16_384, max_key_bytes=256,
+            parse_int=_parse_integer,
+        )
+    except (ValueError, RecursionError):
+        return None
+    return confirmed_text_result(envelope, guid, target)
