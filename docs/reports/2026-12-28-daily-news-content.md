@@ -9,7 +9,7 @@
 | [供稿](../../runtime/sidecar/src/daily_news/provider.rs)   | 沿用聚合数据 850 列表格式和受限 HTTP 客户端    | 只连接本机回环，逐页复查，异常不启动编辑 |
 | [新闻筛选](../../runtime/sidecar/src/daily_news/editor.rs) | 原字段排除、时效、来源、标题和摘要去重         | 数字更正保留，来源定位不丢失             |
 | [编辑和成稿](../../skills/daily-news/README.md)            | 模拟编辑选择原文，程序复核全部下标、条数和预算 | 两种模板均可出稿，非法选择停止           |
-| [隔离测试](../../runtime/sidecar/src/daily_news/tests.rs)  | 原 12 个场景和 26 个新增场景                   | 每个精确选择器实际运行一次               |
+| [隔离测试](../../runtime/sidecar/src/daily_news/tests.rs)  | 原 12 个场景和 29 个新增场景                   | 每个精确选择器实际运行一次               |
 
 `main.rs` 只在 `cfg(test)`
 编译内容模块。没有生产供稿地址、凭据读取、模型接入、群路由、数据库连接或发送调用。模拟请求仅有供稿和编辑两种路径。校验请求数量及编辑输入字段，来源链接、群目标和管理身份不进入编辑请求。供稿文字和配置偏好属于内容输入，仍需避免填入私密信息。
@@ -131,6 +131,19 @@ f19e991c 上新增三项反例修复前均失败。修复后专项 `202612280755
   同秒同版同链的不同编号均保留，正反序验证换链改题和摘要变化。
 - [words](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5071708609)
   标题与长摘要区分 now here 和 nowhere，中文换行重排仍去重。
+
+## 第七轮远端评审回归
+
+c9a35a66 上三个新反例在修改前失败，原筛选和编辑 32 项通过。专项
+`20261228084001-ff893ca868`
+的 41 项各执行一次，零失败、零跳过。综合、AI 两稿与基准相同。
+
+- [tied-time](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5071885694)
+  前一轮把同秒冲突过滤提前到了来源遍历，导致旧稿淘汰不一致。现先查全组最新时间，单独核对同秒同版证据。覆盖六种排列、历史重读及没有新版时的两份候选。
+- [units](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5071885697)
+  比对首个具体数量及其后文，覆盖时间、距离、容量和不等号更正，同链、换链和仅加标题前缀的对照。
+- [quote-end](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5071885701)
+  四种英文引号分别验证独立新句、合计超过 160 字和后接否定限定。此为保守分句规则，语义选句仍须编辑复核。
 
 ## 模拟成稿
 

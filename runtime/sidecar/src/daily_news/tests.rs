@@ -1271,3 +1271,123 @@ fn english_word_boundaries_survive_comparison() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn tied_sources_share_a_single_latest_time() -> Result<()> {
+    let first = version_row(1, "暂定开放。");
+    let mut other = version_row(1, "暂停开放。");
+    other["id"] = json!("n2");
+    let mut newest = version_row(2, "已经开放。");
+    newest["url"] = json!("https://example.invalid/new");
+    let rows = [first, other, newest];
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let batch = order.map(|i| rows[i].clone());
+        let edition = one_version(&batch, &HashSet::new())?;
+        assert!(edition.text.contains("已经开放"));
+        let history = edition.keys.into_iter().collect();
+        assert!(
+            matches!(editor::select(&batch,&Settings::default(),now(),day(),&history),Err(e) if e.to_string()=="news_edition_duplicate")
+        );
+    }
+    let tied = editor::select(
+        &rows[..2],
+        &Settings::default(),
+        now(),
+        day(),
+        &HashSet::new(),
+    )?;
+    assert_eq!(tied.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn quantities_include_their_units() -> Result<()> {
+    let s = Settings::default();
+    for (before, after) in [
+        ("5天", "5周"),
+        ("5个月", "5个季度"),
+        ("5 mL", "5 L"),
+        ("5小时", "5分钟"),
+        ("5公里", "5英里"),
+        ("<5天", ">5天"),
+    ] {
+        let mut a = version_row(
+            1,
+            "本次调整适用于所有预约服务，调整期间请不要前往现场。最新信息请关注后续通知。",
+        );
+        a["title"] = json!(format!("服务暂停{before}"));
+        let h = one_version(std::slice::from_ref(&a), &HashSet::new())?
+            .keys
+            .into_iter()
+            .collect();
+        for link in [a["url"].clone(), json!("https://example.invalid/other")] {
+            let mut b = a.clone();
+            b["id"] = json!("n2");
+            b["url"] = link;
+            b["title"] = json!(format!("公告：服务暂停{before}"));
+            assert!(
+                matches!(editor::select(std::slice::from_ref(&b),&s,now(),day(),&h),Err(e) if e.to_string()=="news_edition_duplicate")
+            );
+            b["title"] = json!(format!("服务暂停{after}"));
+            for batch in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
+                assert_eq!(
+                    editor::select(&batch, &s, now(), day(), &HashSet::new())?.len(),
+                    2
+                );
+                let c = editor::select(&batch, &s, now(), day(), &h)?;
+                assert_eq!(c.len(), 1);
+                assert!(
+                    editor::render(None, &s, day(), &c, json!({"items":[pick(2)]}))?
+                        .text
+                        .contains(after)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn closing_quotes_can_end_english_sentences() -> Result<()> {
+    let s = Settings::default();
+    for (start, end) in [('“', '”'), ('"', '"'), ('‘', '’'), ('\'', '\'')] {
+        for extra in [
+            "",
+            " for the public programme at our main office during the holiday period",
+        ] {
+            let first = format!("The editor said {start}Applications are open{extra}.{end}");
+            let second = format!("The office closes at noon{extra}.");
+            if !extra.is_empty() {
+                assert!(first.len() + second.len() > 160);
+            }
+            let c = editor::select(
+                &[version_row(1, &format!("{first} {second}"))],
+                &s,
+                now(),
+                day(),
+                &HashSet::new(),
+            )?;
+            assert_eq!(json!(c)[0]["sentences"], json!([first, second]));
+            let text = editor::render(
+                None,
+                &s,
+                day(),
+                &c,
+                json!({"items":[{"id":"n1","sentences":[1]}]}),
+            )?
+            .text;
+            assert!(text.contains(&second) && !text.contains(&first));
+        }
+        let claim = format!("The claim {start}Applications are open.{end} is false.");
+        let c = editor::select(&[version_row(1, &claim)], &s, now(), day(), &HashSet::new())?;
+        assert_eq!(json!(c)[0]["sentences"], json!([claim]));
+    }
+    Ok(())
+}

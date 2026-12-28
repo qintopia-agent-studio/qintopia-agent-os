@@ -151,6 +151,19 @@ fn sentence_marks(text: &str) -> impl Iterator<Item = (usize, &str)> {
                 return None;
             }
             closing.pop();
+            let tail = &text[i + c.len_utf8()..];
+            // The terminal belongs to the whole quoted sentence only
+            // at an outer boundary. Keep trailing qualifications intact.
+            if closing.is_empty()
+                && matches!(c, '”' | '’' | '"' | '\'')
+                && text[..i].ends_with(['.', '?', '!'])
+                && tail.starts_with(char::is_whitespace)
+                && tail
+                    .trim_start()
+                    .starts_with(|ch: char| ch.is_ascii_uppercase())
+            {
+                return Some((i, &text[i..i + c.len_utf8()]));
+            }
             return None;
         }
         // An apostrophe after a word (researchers') and an inch/foot
@@ -252,18 +265,16 @@ fn headline_quantities(title: &str) -> Option<String> {
         let value = r"[\d零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟萬億]+";
         // These are explicit quantitative operators. Other editorial
         // wording is not evidence that the reported quantity changed.
-        let bound = r"(?:[<>≤≥≈]=?|不超过|不少于|至少|至多|超过|不足|低于|高于|大于|小于|约)?";
-        regex::Regex::new(&format!(
-            r"第{value}项|({bound}[正负+-]?[.]?{value}(?:[.,:、~至到点/+-]{value})*[%‰]?(?:[千毫微纳厘公]?米|公斤|千克|克|吨|元|人|个|小时|分钟|秒|°[CF])?)"
-        ))
-        .unwrap()
+        let bound =
+            r"(?:[<>≤≥≈]=?|不超过|不少于|至少|至多|超过|不足|低于|高于|大于|小于|约|[¥￥$€£])?";
+        regex::Regex::new(&format!(r"第{value}项|({bound}[正负+-]?[.]?{value})")).unwrap()
     });
     let title = canonical_text(&compact(title));
-    let values: Vec<_> = QUANTITY
+    // No closed list of units is exhaustive. Keep the entire remainder,
+    // including compound units and relationships between quantities.
+    QUANTITY
         .captures_iter(&title)
-        .filter_map(|m| m.get(1).map(|n| n.as_str()))
-        .collect();
-    (!values.is_empty()).then(|| key("quantities", &values.join("|")))
+        .find_map(|m| m.get(1).map(|n| key("quantities", &title[n.start()..])))
 }
 
 // A general rewording may follow a specific claim, but cannot
@@ -383,7 +394,13 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
             id,
             revision,
         },
-        HistoryKey::Title(key("title", &format!("{norm}\0{summary_revision}"))),
+        HistoryKey::Title(key(
+            "title",
+            &format!(
+                "{norm}\0{summary_revision}\0{}",
+                headline.as_deref().unwrap_or_default()
+            ),
+        )),
     ];
     // A syndicated story can change its ID, title and URL. Compare only
     // substantial, complete summaries. Keep punctuation, signs and numbers.
@@ -469,15 +486,13 @@ fn inherit_sources(a: &mut Candidate, edges: &[SourceEdge]) -> bool {
     }) else {
         return false;
     };
-    // At the same instant, only identical content proves that two
-    // different links or supplier numbers are alternate identities.
-    let related = edges
-        .iter()
-        .filter(|(_, _, at, content)| *at != a.published || content == &revision.content);
+    // All connected IDs and links share the same latest timestamp,
+    // including conflicting versions at a tie. Content equality only
+    // affects which of those ties may contribute historical aliases.
     let mut origins = HashSet::from([key("id", &a.id), a.link.clone()]);
     loop {
         let count = origins.len();
-        for (id, url, at, _) in related.clone() {
+        for (id, url, at, _) in edges {
             if origins.contains(id) || origins.contains(url) {
                 if *at > a.published {
                     return false;
@@ -490,8 +505,8 @@ fn inherit_sources(a: &mut Candidate, edges: &[SourceEdge]) -> bool {
             break;
         }
     }
-    for (id, url, _, _) in related {
-        if !origins.contains(id) {
+    for (id, url, at, content) in edges {
+        if !origins.contains(id) || (*at == a.published && content != &revision.content) {
             continue;
         }
         for evidence in [
