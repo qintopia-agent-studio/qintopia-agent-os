@@ -160,7 +160,8 @@ pub(crate) enum HistoryKey {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Revision {
-    numbers: String,
+    content: String,
+    supplier_id: String,
     headline: Option<String>,
     published: DateTime<Utc>,
 }

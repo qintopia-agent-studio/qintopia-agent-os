@@ -1006,3 +1006,98 @@ fn terminal_runs_stay_with_their_sentence() -> Result<()> {
     assert!(editor::render(None, &s, day(), &c, json!({"items":[pick(1)]})).is_err());
     Ok(())
 }
+
+#[test]
+fn same_origin_revisions_preserve_meaning() -> Result<()> {
+    for (original, corrected) in [
+        ("项目获批。", "项目未获批。"),
+        ("暂未批准。", "已正式批准。"),
+        ("成人票120元，儿童票102元。", "儿童票120元，成人票102元。"),
+    ] {
+        for field in ["summary", "title"] {
+            let row = |minute, claim: &str| {
+                let mut r = version_row(minute, "详情以预约页面为准。");
+                r["title"] = json!("市政项目审批进展");
+                r[field] = json!(claim);
+                r
+            };
+            let old = row(1, original);
+            let new = row(2, corrected);
+            let mut history: HashSet<_> = one_version(std::slice::from_ref(&old), &HashSet::new())?
+                .keys
+                .into_iter()
+                .collect();
+            for batch in [
+                vec![old.clone(), new.clone()],
+                vec![new.clone(), old.clone()],
+                vec![new.clone()],
+            ] {
+                let e = one_version(&batch, &history)?;
+                assert!(e.text.contains(corrected));
+            }
+            history.extend(one_version(std::slice::from_ref(&new), &history)?.keys);
+            for row in [old, new, row(3, corrected)] {
+                assert!(one_version(&[row], &history).is_err());
+            }
+            assert!(one_version(&[row(4, original)], &history)?
+                .text
+                .contains(original));
+        }
+    }
+    let first = version_row(1, "本周上涨 +5%。");
+    let history = one_version(&[first], &HashSet::new())?
+        .keys
+        .into_iter()
+        .collect();
+    assert!(one_version(&[version_row(2, "本周上涨 ＋5％。")], &history).is_err());
+    assert!(one_version(&[version_row(3, "本周未上涨 ＋5％。")], &history).is_ok());
+    Ok(())
+}
+
+#[test]
+fn same_second_aliases_survive_either_order() -> Result<()> {
+    let first = version_row(10, "预约开放。");
+    let mut other = first.clone();
+    other["url"] = json!("https://example.invalid/alternate");
+    let s = Settings::default();
+    for batch in [
+        [first.clone(), other.clone()],
+        [other.clone(), first.clone()],
+    ] {
+        let edition = one_version(&batch, &HashSet::new())?;
+        assert_eq!(edition.text.matches("来源：").count(), 1);
+        let history = edition.keys.into_iter().collect();
+        for mut copy in batch {
+            copy["id"] = json!("new-id");
+            copy["title"] = json!("市图书馆新预约通告");
+            assert!(
+                editor::select(std::slice::from_ref(&copy), &s, now(), day(), &history).is_err()
+            );
+            copy["url"] = json!("https://example.invalid/unrelated");
+            assert!(editor::select(&[copy], &s, now(), day(), &history).is_ok());
+        }
+    }
+    other["summary"] = json!("预约取消。");
+    for batch in [[first.clone(), other.clone()], [other, first]] {
+        assert!(one_version(&batch, &HashSet::new()).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn prices_stay_with_their_subject() -> Result<()> {
+    let mut old = version_row(1, "详情以预约页面为准。");
+    old["title"] = json!("成人票120元，儿童票102元");
+    let history = one_version(std::slice::from_ref(&old), &HashSet::new())?
+        .keys
+        .into_iter()
+        .collect();
+    let mut next = old.clone();
+    next["publish_date"] = json!("2026-12-28 07:02:00");
+    next["title"] = json!("儿童票120元，成人票102元");
+    assert!(one_version(&[next], &history)?.text.contains("儿童票120元"));
+    old["title"] = json!("本周票价：成人票120元，儿童票102元");
+    old["id"] = json!("n2");
+    assert!(editor::select(&[old], &Settings::default(), now(), day(), &history).is_err());
+    Ok(())
+}

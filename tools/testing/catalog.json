@@ -343,6 +343,69 @@
           }
         },
         {
+          "id": "daily-news/meaning",
+          "name": "同源标题与摘要的否定和更正",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::same_origin_revisions_preserve_meaning",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["同源标题与摘要的否定和更正"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/prices",
+          "name": "票价与对象对应及改写转载",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::prices_stay_with_their_subject",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["票价与对象对应及改写转载"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/aliases",
+          "name": "同秒一致的多来源证据和冲突版本",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::same_second_aliases_survive_either_order",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["同秒一致的多来源证据和冲突版本"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
           "id": "daily-news/renumber",
           "name": "换编号后保留标题明确更正",
           "aliases": [],

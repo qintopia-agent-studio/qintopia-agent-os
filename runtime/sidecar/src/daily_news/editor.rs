@@ -229,15 +229,8 @@ fn sentences(summary: &str) -> Vec<String> {
 
 // Keep operators, qualifiers and units with the numbers. Extracting only
 // digit sequences cannot distinguish an enumeration from an interval.
-fn numeric_context(text: &str) -> String {
-    if !text.chars().any(|c| {
-        c.is_numeric()
-            || "零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟萬億".contains(c)
-    }) {
-        return String::new();
-    }
-    compact(text)
-        .replace('＋', "+")
+fn canonical_text(text: &str) -> String {
+    text.replace('＋', "+")
         .replace(['－', '−'], "-")
         .replace('．', ".")
         .replace(['～', '–', '—'], "~")
@@ -259,7 +252,7 @@ fn headline_quantities(title: &str) -> Option<String> {
         ))
         .unwrap()
     });
-    let title = numeric_context(title);
+    let title = canonical_text(&compact(title));
     let values: Vec<_> = QUANTITY
         .captures_iter(&title)
         .filter_map(|m| m.get(1).map(|n| n.as_str()))
@@ -358,38 +351,34 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
             .join("&");
         url.set_query((!kept.is_empty()).then_some(&kept));
     }
-    // An identity match alone cannot suppress a change in reported quantities.
-    // Compare quantities in rewritten headlines, retaining the original
-    // numeric context in the body for corrections to ranges and limits.
-    let summary_revision = numeric_context(&a.summary);
-    let headline = headline_quantities(&title);
-    let revision = key(
-        "numbers",
-        &format!(
-            "{}\0{summary_revision}",
-            headline.as_deref().unwrap_or_default()
-        ),
-    );
+    // A supplier update may change a subject, condition or negation while
+    // preserving all numbers. Never infer content equality from quantities.
+    let id = key("id", &a.id);
     let link = key("url", url.as_str());
+    let summary_revision = key("body", &canonical_text(&a.summary));
+    let headline = headline_quantities(&title);
     let revision = Revision {
-        numbers: revision,
+        content: key(
+            "content",
+            &format!("{}\0{summary_revision}", canonical_text(&title)),
+        ),
+        supplier_id: id.clone(),
         headline: headline.clone(),
         published,
     };
-    let id = key("id", &a.id);
     let mut keys = vec![
         HistoryKey::Id(id.clone(), revision.clone()),
         HistoryKey::Link {
             url: link.clone(),
             id,
-            summary: key("claims", &summary_revision),
+            summary: summary_revision.clone(),
             revision,
         },
         HistoryKey::Title(key("title", &format!("{norm}\0{summary_revision}"))),
     ];
     // A syndicated story can change its ID, title and URL. Compare only
     // substantial, complete summaries. Keep punctuation, signs and numbers.
-    let summary = compact(&a.summary);
+    let summary = canonical_text(&compact(&a.summary));
     if summary.chars().filter(|c| c.is_alphanumeric()).count() >= 32 {
         keys.push(HistoryKey::Summary(key("summary", &summary), headline));
     }
@@ -422,20 +411,20 @@ fn duplicate(keys: &[HistoryKey], seen: &HashSet<HistoryKey>) -> bool {
                 (
                     Link {
                         url,
-                        id,
                         summary,
                         revision: a,
+                        ..
                     },
                     Link {
                         url: old,
-                        id: old_id,
                         summary: old_summary,
                         revision: b,
+                        ..
                     },
                 ) if url == old => (
                     a,
                     b,
-                    id != old_id
+                    a.supplier_id != b.supplier_id
                         && summary == old_summary
                         && !conflicting_claims(&a.headline, &b.headline),
                 ),
@@ -455,7 +444,7 @@ fn duplicate(keys: &[HistoryKey], seen: &HashSet<HistoryKey>) -> bool {
                 latest = Some(previous.published);
                 duplicate_version = false;
             }
-            duplicate_version |= alias || current.numbers == previous.numbers;
+            duplicate_version |= alias || current.content == previous.content;
         }
     }
     if latest.is_some() {
@@ -513,6 +502,24 @@ fn inherit_sources(a: &mut Candidate, edges: &[(String, String, DateTime<Utc>)])
     true
 }
 
+// A list entry may have a second display ordinal on another page.
+// Distinct text or a shared canonical URL still requires disambiguation.
+fn list_renumbering(a: &Candidate, b: &Candidate) -> bool {
+    static ORDINAL: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"第\s*\d+\s*项").unwrap());
+    let same_body = a.keys.iter().any(|first| {
+        b.keys.iter().any(|second| {
+            matches!((first,second),
+        (HistoryKey::Link{summary:x,..},HistoryKey::Link{summary:y,..}) if x==y)
+        })
+    });
+    a.link != b.link
+        && same_body
+        && ORDINAL.is_match(&a.title)
+        && ORDINAL.is_match(&b.title)
+        && ORDINAL.replace_all(&a.title, "#") == ORDINAL.replace_all(&b.title, "#")
+}
+
 pub(super) fn select(
     raw: &[Value],
     s: &Settings,
@@ -547,10 +554,19 @@ pub(super) fn select(
         if !inherit_sources(&mut a, &edges) || duplicate(&a.keys, history) {
             continue;
         }
-        if let Some(prior) = candidates.iter().find(|c| c.id == a.id) {
-            // No ordering signal exists for two unseen versions with the
-            // same second and supplier ID. Never let page order choose one.
-            if !duplicate(&a.keys, &prior.keys.iter().cloned().collect()) {
+        if let Some(prior) = candidates.iter_mut().find(|c| c.id == a.id) {
+            // Only merge aliases on positive evidence of an identical
+            // publication. Never overwrite a conflict by page order.
+            if a.keys
+                .iter()
+                .any(|k| matches!(k, HistoryKey::Id(..)) && prior.keys.contains(k))
+            {
+                for k in a.keys {
+                    if !prior.keys.contains(&k) {
+                        prior.keys.push(k);
+                    }
+                }
+            } else if !list_renumbering(prior, &a) {
                 ambiguous.insert(a.id);
             }
         } else {
