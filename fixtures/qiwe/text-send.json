@@ -171,6 +171,66 @@
         "id": "no-body",
         "http": 200,
         "body": ""
+      },
+      {
+        "id": "duplicate-result-key",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":0,\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "duplicate-list-key",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":[{\"isSendSuccess\":0,\"isSendSuccess\":1}]}"
+      },
+      {
+        "id": "invalid-id-pair",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":true,\"msgUniqueIdentifier\":\"m1\"}}"
+      },
+      {
+        "id": "invalid-unique",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":123,\"msgUniqueIdentifier\":\"a b\"}}"
+      },
+      {
+        "id": "leading-zero",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":\"0123\"}}"
+      },
+      {
+        "id": "conflicting-id",
+        "http": 200,
+        "body": "{\"code\":0,\"msgServerId\":124,\"data\":{\"isSendSuccess\":1,\"msgServerId\":123}}"
+      },
+      {
+        "id": "conflicting-target",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":[{\"isSendSuccess\":1,\"toId\":42,\"chatId\":44}]}"
+      },
+      {
+        "id": "different-target-type",
+        "http": 200,
+        "body": "{\"code\":0,\"toId\":42.0,\"data\":{\"isSendSuccess\":1,\"toId\":\"42\"}}"
+      },
+      {
+        "id": "dry-run",
+        "http": 200,
+        "body": "{\"code\":0,\"dryRun\":true,\"data\":{\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "negative-success",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"success\":false}}"
+      },
+      {
+        "id": "id-boundary",
+        "http": 200,
+        "body": "{\"code\":0,\"msgServerId\":\"18446744073709551615\",\"roomId\":\"42\",\"data\":{\"isSendSuccess\":1,\"msgServerId\":18446744073709551615,\"toId\":42}}"
+      },
+      {
+        "id": "id-overflow",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":18446744073709551616}}"
       }
     ]
   },
@@ -266,6 +326,43 @@
       "outcome": "unknown"
     },
     "no-body": {
+      "outcome": "unknown"
+    },
+    "duplicate-result-key": {
+      "outcome": "unknown"
+    },
+    "duplicate-list-key": {
+      "outcome": "unknown"
+    },
+    "invalid-id-pair": {
+      "outcome": "unknown"
+    },
+    "invalid-unique": {
+      "outcome": "unknown"
+    },
+    "leading-zero": {
+      "outcome": "unknown"
+    },
+    "conflicting-id": {
+      "outcome": "unknown"
+    },
+    "conflicting-target": {
+      "outcome": "unknown"
+    },
+    "different-target-type": {
+      "outcome": "unknown"
+    },
+    "dry-run": {
+      "outcome": "unknown"
+    },
+    "negative-success": {
+      "outcome": "unknown"
+    },
+    "id-boundary": {
+      "outcome": "accepted",
+      "server_id": "18446744073709551615"
+    },
+    "id-overflow": {
       "outcome": "unknown"
     }
   }
