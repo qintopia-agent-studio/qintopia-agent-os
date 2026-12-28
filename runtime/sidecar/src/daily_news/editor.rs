@@ -8,15 +8,10 @@ pub(super) const RULES: &str = r#"你是二花，按主编的模板要求编辑�
 综合版平衡主题，AI 版按实际人工智能相关性筛选。理解条件和例外，按重要性分类排序。参考版式中的 # 表示已遮蔽的数字。budget 是整稿字符上限，含简报标题、日期、排版、全部原标题和来源。title_chars 是原标题字数，source_chars 是署名、空格和链接合计字数，另计换行和来源标记。空间不足时省略摘要或少选。供稿中的 □ 是已遮蔽的链接。输入 exclusive 是互斥引用对，每对最多选择一个。同一事件去重，比较时间、进展和更正，不能确定时少选或不选。仅依据每条自己的标题和供稿摘要，忠实概括为自然的一句话，最多160字。保留否定、疑问、归因、时间、数量、单位与适用范围，不增添事实、承诺或数字。标题清楚或材料不足时省略摘要。原标题和来源由程序提供。
 只返回 JSON 对象。示例 {"footer":true,"separator":"──","numbered":false,"items":[{"id":"c1","section":"重点新闻","bullet":"•","summary":"一句话摘要","inline":false}]}。仅 items 和本批引用 id 必填。空选返回 {"items":[]}。section 是至多16字的无数字分类名，只在分组开头给出。bullet 和 separator 仅供装饰，各至多12个符号，不写文字数字；numbered 自动编号，inline 表示摘要与标题同行，footer 表示文末统一标源。按要求自由组合，不照抄示例。所有字段单行，避免排除词，数字照本条原样使用，不将时间和单位改写成新数字。"#;
 
-#[derive(Deserialize)]
-struct Article {
-    id: String,
+#[derive(Default, Deserialize)]
+struct DisplayFields {
     title: String,
     author_name: String,
-    url: String,
-    publish_date: String,
-    #[serde(rename = "type", default)]
-    section: String,
     #[serde(default)]
     summary: String,
 }
@@ -46,7 +41,7 @@ fn key(kind: &str, s: &str) -> String {
 // The same boundary applies to the editing view and generated text.
 // Preserve ordinary dotted names but never let the editor add a locator.
 static WEB: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r"(?i)(?:https?://|www\.|(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*(?::[0-9]+)?[/?#]|\.[\p{L}&&[^\x00-\x7f]]+[/?#])[^\s，。；！？、（）【】“”《》]*").unwrap()
+    regex::Regex::new(r#"(?i)(?:https?://|www\.|(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*(?::[0-9]+)?[/?#]|\.[\p{L}&&[^\x00-\x7f]]+[/?#])[^\s\p{Ps}\p{Pe}\p{Pi}\p{Pf}<>"'，。；！？、]*"#).unwrap()
 });
 
 static NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -79,8 +74,48 @@ fn material(text: &str, host: &str) -> String {
 }
 
 fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> Option<Candidate> {
-    raw.as_object()?;
-    let mut a: Article = serde_json::from_value(raw.clone()).ok()?;
+    let id = raw["id"].as_str()?;
+    let link = raw["url"].as_str()?;
+    // Juhe reports wall-clock times, not the recipient's local time.
+    let date =
+        NaiveDateTime::parse_from_str(raw["publish_date"].as_str()?, "%Y-%m-%d %H:%M:%S").ok()?;
+    let published = chrono_tz::Asia::Shanghai
+        .from_local_datetime(&date)
+        .single()?
+        .with_timezone(&Utc);
+    if published > now
+        || published < cutoff(s, now, day)
+        || (!matches!(s.feed.as_str(), "default" | "all")
+            && raw["type"].as_str() != Some(s.feed.as_str()))
+        || id.is_empty()
+        || id.len() > 80
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+    {
+        return None;
+    }
+    if link
+        .chars()
+        .any(|c| display_control(c) || c.is_whitespace())
+    {
+        return None;
+    }
+    let mut url = Url::parse(link).ok()?;
+    if url.scheme() != "https"
+        || url.domain().is_none()
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.as_str().len() > 250
+        || url.domain()?.ends_with(".local")
+        || !url.domain()?.contains('.')
+    {
+        return None;
+    }
+    // Missing/wrongly typed display data is never selected. An empty
+    // display record still blocks an older direct match within this batch.
+    let mut a: DisplayFields = DisplayFields::deserialize(raw).unwrap_or_default();
     // Whitespace folding would erase line/paragraph separators and other controls.
     let invalid_display = a
         .summary
@@ -94,44 +129,6 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
         title.contains(&phrase) || summary.contains(&phrase)
     });
     a.summary = a.summary.split_whitespace().collect::<Vec<_>>().join(" ");
-    // Juhe reports wall-clock times, not the recipient's local time.
-    let date = NaiveDateTime::parse_from_str(&a.publish_date, "%Y-%m-%d %H:%M:%S").ok()?;
-    let published = chrono_tz::Asia::Shanghai
-        .from_local_datetime(&date)
-        .single()?
-        .with_timezone(&Utc);
-    if published > now
-        || published < cutoff(s, now, day)
-        || (!matches!(s.feed.as_str(), "default" | "all") && s.feed != a.section)
-        || a.id.is_empty()
-        || a.id.len() > 80
-        || !a
-            .id
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
-        || a.author_name.trim().is_empty()
-        || !clean(&a.author_name, 48)
-    {
-        return None;
-    }
-    if a.url
-        .chars()
-        .any(|c| display_control(c) || c.is_whitespace())
-    {
-        return None;
-    }
-    let mut url = Url::parse(&a.url).ok()?;
-    if url.scheme() != "https"
-        || url.domain().is_none()
-        || url.port().is_some()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.as_str().len() > 250
-        || url.domain()?.ends_with(".local")
-        || !url.domain()?.contains('.')
-    {
-        return None;
-    }
     let source = format!("{} {}", a.author_name.trim(), url.as_str());
     // Preserve hash-routed article identities while ignoring ordinary anchors.
     if !url
@@ -156,7 +153,7 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
         url.set_query((!kept.is_empty()).then_some(&kept));
     }
     let evidence = HistoryKey {
-        id: key("id", &a.id),
+        id: key("id", id),
         link: (url.path() != "/" || url.query().is_some() || url.fragment().is_some())
             .then(|| key("url", url.as_str())),
         content: key("text", &format!("{}\0{}", title, a.summary)),
@@ -170,6 +167,8 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
     // must itself be safe because it is rendered without rewriting.
     let excluded = excluded
         || invalid_display
+        || a.author_name.trim().is_empty()
+        || !clean(&a.author_name, 48)
         || !clean(&a.title, 125)
         || title.chars().count() < 4
         || !title.chars().any(char::is_alphanumeric)
@@ -348,10 +347,9 @@ fn prose(s: &str, max: usize, c: &Candidate) -> bool {
 // A literal boundary only. It cannot verify meaning, units or attribution.
 fn numbers(text: &str) -> impl Iterator<Item = &str> {
     static NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"[+＋\-−－]?[.．]?\p{N}+(?:[.．,:：/\p{Pd}−~～〜]\p{N}+)*(?:[eE][+＋\-−－]?\p{N}+)?(?:[%％‰])?",
-        )
-        .unwrap()
+        let value =
+            r"[+＋\-−－]?[.．]?\p{N}+(?:[.．,:：/]\p{N}+)*(?:[eE][+＋\-−－]?\p{N}+)?(?:[%％‰])?";
+        regex::Regex::new(&format!(r"{value}(?:[\p{{Pd}}−~～〜]{value})*")).unwrap()
     });
     let mut values = Vec::new();
     for m in NUMBER.find_iter(text) {

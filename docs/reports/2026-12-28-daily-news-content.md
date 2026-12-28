@@ -126,6 +126,17 @@ KiB，编辑响应最多 64 KiB，选择 JSON 最多 16 KiB。预算外的非法
 - [连续区间](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5074976877)
   连续数字使用破折号或波浪号连接时核对整体。5–10 与 20–30 不能拼成 5–30。用文字或分隔空白描述的数量关系仍由编辑判断。
 
+### 第十四轮集中复核
+
+在 7786e232 上加入反例后，21 项通过、3 项失败。修复后专项 20261228145018-9da7664d9a 执行 24 项，零失败、零跳过。五份模拟样稿逐字一致。
+
+- [展示字段](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5075191022)
+  独立读取并校验供稿编号、来源链接和发布时间。新版缺署名、类型无效或摘要为 null 时，两个顺序下均不选择两版，其他新闻可选。来源证据无效时不得据此淘汰旧稿。
+- [地址后文](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5075191036)
+  标题和摘要对照圆括号、方括号、引号和尖括号等分隔。编辑视图保留取消事实，能引用 12 场。标题含显式协议地址的新版仍按不宜展示处理。
+- [带符号区间](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5075191045)
+  区间两端复用相同数字格式。带符号整数、小数和科学计数法的连续区间可照录，不可拼接。程序不判定数字的适用对象。
+
 ## 当前模拟样稿
 
 固定模拟响应经真实回环处理和排版生成。下列链接均为模拟。综合与同批换模板使用同样两条新闻。反馈要求文化在前、圆点、标题清楚时省略摘要、逐条标源。
