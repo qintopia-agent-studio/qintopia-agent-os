@@ -9,7 +9,7 @@
 | [供稿](../../runtime/sidecar/src/daily_news/provider.rs)   | 沿用聚合数据 850 列表格式和受限 HTTP 客户端    | 只连接本机回环，逐页复查，异常不启动编辑 |
 | [新闻筛选](../../runtime/sidecar/src/daily_news/editor.rs) | 原字段排除、时效、来源、标题和摘要去重         | 数字更正保留，来源定位不丢失             |
 | [编辑和成稿](../../skills/daily-news/README.md)            | 模拟编辑选择原文，程序复核全部下标、条数和预算 | 两种模板均可出稿，非法选择停止           |
-| [隔离测试](../../runtime/sidecar/src/daily_news/tests.rs)  | 原 12 个场景和 11 个新增场景                   | 每个精确选择器实际运行一次               |
+| [隔离测试](../../runtime/sidecar/src/daily_news/tests.rs)  | 原 12 个场景和 15 个新增场景                   | 每个精确选择器实际运行一次               |
 
 `main.rs` 只在 `cfg(test)`
 编译内容模块。没有生产供稿地址、凭据读取、模型接入、群路由、数据库连接或发送调用。模拟请求仅有供稿和编辑两种路径。校验请求数量及编辑输入字段，来源链接、群目标和管理身份不进入编辑请求。供稿文字和配置偏好属于内容输入，仍需避免填入私密信息。
@@ -72,6 +72,21 @@ samples 补充正常稿件、异常 HTTP、业务拒绝、重复键、格式变�
   供稿编号或规范链接存在明确的新旧版本时，先排除过时版本，防止编辑选择旧稿。覆盖两种输入次序、历史重读、旧稿单独再次出现。
 
 P1 的 HistoryKey 仅表示内存中的来源、发布时间、数值及转载依据。P4 需要验证持久化往返和发布前复核采用相同判定，不能照搬旧版扁平字符串求交。未改数据库和执行入口。
+
+## 第三轮远端评审回归
+
+f5a00343 的四个新增反例在修复前均失败。补测发现引语后的普通所有格会使两句误合，随同修复。专项
+`20261228071114-861170fe53`
+共 27 项通过，零失败、零跳过。这里的 27 项仅指 P1 内容场景，包含原有 12 项和新增 15 项。
+
+- [restore](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5071234264)
+  以同源最新版本为准，验证 120、102、120、102 四次更正，以及重复稿与更早版本不再入选。
+- [same-second](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5071234278)
+  先排除历史中已知的同秒版本，再处理同编号、同标题或同链接的冲突。两种顺序均能保留唯一未见版本，均未见时不猜测。
+- [quoted-possessives](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5071234288)
+  验证英文引语内部的所有格、外部否定及后续独立句子。不能保证准确解释全部非规范引号及自然语言歧义。
+- [ranges](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5071234301)
+  保留数值上下文，区分枚举、范围、单位和限定条件。文字变化可能使带数字的稿件再次进入候选，仍需编辑判断事件是否重复。
 
 ## 模拟成稿
 

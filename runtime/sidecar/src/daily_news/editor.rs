@@ -104,6 +104,19 @@ fn sentence_marks(text: &str) -> impl Iterator<Item = (usize, &str)> {
             return None;
         }
         if closing.last() == Some(&c) {
+            // A word-final apostrophe can be internal to a quote. When a
+            // second potential closer follows, keep the assertion together.
+            if matches!(c, '\'' | '’')
+                && text[..i].ends_with(['s', 'S'])
+                && text[i + c.len_utf8()..]
+                    .split_once(['‘', '’', '\''])
+                    .is_some_and(|(before, after)| {
+                        !before.ends_with(char::is_whitespace)
+                            && !after.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+                    })
+            {
+                return None;
+            }
             closing.pop();
             return None;
         }
@@ -182,22 +195,23 @@ fn sentences(summary: &str) -> Vec<String> {
     out
 }
 
-fn quantities(text: &str) -> String {
-    static NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"[正负+-]?(?:\d+(?:[.,]\d+)*|\.\d+|[零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟萬億]+)[%‰]?"
-        ).unwrap()
-    });
-    let normalized = compact(text)
+// Keep operators, qualifiers and units with the numbers. Extracting only
+// digit sequences cannot distinguish an enumeration from an interval.
+fn numeric_context(text: &str) -> String {
+    if !text.chars().any(|c| {
+        c.is_numeric()
+            || "零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟萬億".contains(c)
+    }) {
+        return String::new();
+    }
+    compact(text)
         .replace('＋', "+")
         .replace(['－', '−'], "-")
         .replace('．', ".")
-        .replace('％', "%");
-    NUMBER
-        .find_iter(&normalized)
-        .map(|m| m.as_str())
-        .collect::<Vec<_>>()
-        .join("|")
+        .replace(['～', '–', '—'], "~")
+        .replace('％', "%")
+        .replace('／', "/")
+        .replace('：', ":")
 }
 
 fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> Option<Candidate> {
@@ -289,10 +303,10 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
     }
     // An identity match alone cannot suppress a change in reported quantities.
     // Keep the same keys for edits to wording that leave the numbers unchanged.
-    let summary_revision = quantities(&a.summary);
+    let summary_revision = numeric_context(&a.summary);
     let revision = key(
         "numbers",
-        &format!("{}\0{summary_revision}", quantities(&title)),
+        &format!("{}\0{summary_revision}", numeric_context(&title)),
     );
     let link = key("url", url.as_str());
     let revision = Revision {
@@ -333,12 +347,14 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
 // syndicate the complete summary under an unrelated headline.
 fn duplicate(keys: &[HistoryKey], seen: &HashSet<HistoryKey>) -> bool {
     use HistoryKey::*;
-    let mut same_source = false;
-    let mut reprint = false;
+    // Use only the most recent matching source evidence. Ties are a set:
+    // seeing either version again is a duplicate, independent of hash order.
+    let mut latest = None;
+    let mut duplicate_version = false;
     for item in keys {
         for prior in seen {
-            let (current, previous) = match (item, prior) {
-                (Id(id, a), Id(old, b)) if id == old => (a, b),
+            let (current, previous, alias) = match (item, prior) {
+                (Id(id, a), Id(old, b)) if id == old => (a, b, false),
                 (
                     Link {
                         url,
@@ -352,28 +368,30 @@ fn duplicate(keys: &[HistoryKey], seen: &HashSet<HistoryKey>) -> bool {
                         summary: old_summary,
                         revision: b,
                     },
-                ) if url == old => {
-                    // Changing an ID on the same publication, without an
-                    // updated summary, is a copy rather than a later version.
-                    if id != old_id && a.published == b.published && summary == old_summary {
-                        return true;
-                    }
-                    (a, b)
-                }
-                (Title(a), Title(b)) if a == b => return true,
-                (Summary(a), Summary(b)) if a == b => {
-                    reprint = true;
-                    continue;
-                }
+                ) if url == old => (
+                    a,
+                    b,
+                    id != old_id && a.published == b.published && summary == old_summary,
+                ),
                 _ => continue,
             };
-            if current.published < previous.published || current.numbers == previous.numbers {
+            if previous.published > current.published {
                 return true;
             }
-            same_source = true;
+            if latest.is_some_and(|at| previous.published < at) {
+                continue;
+            }
+            if latest != Some(previous.published) {
+                latest = Some(previous.published);
+                duplicate_version = false;
+            }
+            duplicate_version |= alias || current.numbers == previous.numbers;
         }
     }
-    reprint && !same_source
+    if latest.is_some() {
+        return duplicate_version;
+    }
+    keys.iter().any(|k| seen.contains(k))
 }
 
 pub(super) fn select(
@@ -384,7 +402,7 @@ pub(super) fn select(
     history: &HashSet<HistoryKey>,
 ) -> Result<Vec<Candidate>> {
     s.validate()?;
-    let mut seen = history.clone();
+    let mut seen = HashSet::new();
     // At most two pages of 20. Compare both stable identities before
     // filtering history or choosing one row for a repeated supplier ID.
     let valid: Vec<_> = raw
@@ -400,21 +418,26 @@ pub(super) fn select(
             *latest = (*latest).max(a.published);
         }
     }
+    let mut ambiguous = HashSet::new();
     for a in valid {
-        if a.published < newest[&a.id] || a.published < newest[&a.link] {
+        if a.published < newest[&a.id]
+            || a.published < newest[&a.link]
+            || duplicate(&a.keys, history)
+        {
             continue;
         }
-        if let Some(prior) = candidates.iter_mut().find(|c| c.id == a.id) {
-            // Same second and same ID: only a single choice can be addressed.
-            if a.title == prior.title || a.link == prior.link {
-                *prior = a;
+        if let Some(prior) = candidates.iter().find(|c| c.id == a.id) {
+            // No ordering signal exists for two unseen versions with the
+            // same second and supplier ID. Never let page order choose one.
+            if (a.title == prior.title || a.link == prior.link) && a.keys != prior.keys {
+                ambiguous.insert(a.id);
             }
         } else {
             candidates.push(a);
         }
     }
     candidates.retain(|a| {
-        if duplicate(&a.keys, &seen) {
+        if ambiguous.contains(&a.id) || duplicate(&a.keys, &seen) {
             return false;
         }
         seen.extend(a.keys.iter().cloned());

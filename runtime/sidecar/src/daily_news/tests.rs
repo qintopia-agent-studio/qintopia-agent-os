@@ -726,3 +726,122 @@ fn the_latest_source_version_supersedes_previous_ids() -> Result<()> {
     }
     Ok(())
 }
+
+fn version_row(minute: u8, summary: &str) -> Value {
+    let mut r = article(1);
+    r["title"] = json!("图书馆公布开放安排");
+    r["summary"] = json!(summary);
+    r["publish_date"] = json!(format!("2026-12-28 07:{minute:02}:00"));
+    r
+}
+
+fn one_version(rows: &[Value], history: &HashSet<HistoryKey>) -> Result<Edition> {
+    let s = Settings::default();
+    let c = editor::select(rows, &s, now(), day(), history)?;
+    assert_eq!(c.len(), 1);
+    editor::render(None, &s, day(), &c, json!({"items":[pick(1)]}))
+}
+
+#[test]
+fn restored_quantities_follow_the_latest_version() -> Result<()> {
+    let mut seen = HashSet::new();
+    for (i, num) in [120, 102, 120, 102].into_iter().enumerate() {
+        let summary = format!(
+            "每天提供 {num} 个名额，预约后可在当日入馆。请提前准备好预约凭证，在入口处出示。"
+        );
+        let row = version_row(10 + i as u8, &summary);
+        let edition = one_version(std::slice::from_ref(&row), &seen)?;
+        assert!(edition.text.contains(&num.to_string()));
+        seen.extend(edition.keys);
+        assert!(one_version(&[row], &seen).is_err());
+        assert!(one_version(&[version_row(30, &summary)], &seen).is_err());
+    }
+    assert!(one_version(&[version_row(9, "最早公布 90 个名额。")], &seen).is_err());
+    Ok(())
+}
+
+#[test]
+fn same_second_revisions_do_not_depend_on_page_order() -> Result<()> {
+    let a = version_row(10, "开放 120 个名额。");
+    let b = version_row(10, "开放 102 个名额。");
+    let original = one_version(std::slice::from_ref(&a), &HashSet::new())?;
+    let mut history = original.keys.into_iter().collect();
+    for rows in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
+        let next = one_version(&rows, &history)?;
+        assert!(next.text.contains("102 个名额"));
+    }
+    for rows in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
+        assert!(one_version(&rows, &HashSet::new()).is_err());
+    }
+    history.extend(one_version(std::slice::from_ref(&b), &history)?.keys);
+    assert!(one_version(&[a, b], &history).is_err());
+    Ok(())
+}
+
+#[test]
+fn numeric_context_distinguishes_ranges_and_lists() -> Result<()> {
+    for (before, after) in [
+        ("1、5", "1～5"),
+        ("一、五", "一至五"),
+        ("1:5", "1/5"),
+        ("1 5", "1.5"),
+        ("5万元", "5亿元"),
+        ("5千米", "5米"),
+        ("超过 5", "不足 5"),
+        ("1～5", "1、5"),
+    ] {
+        let old = version_row(10, &format!("公布的安排为 {before}。"));
+        let new = version_row(20, &format!("公布的安排为 {after}。"));
+        let history = one_version(&[old], &HashSet::new())?
+            .keys
+            .into_iter()
+            .collect();
+        let next = one_version(&[new], &history)?;
+        assert!(next.text.contains(after));
+    }
+    Ok(())
+}
+
+#[test]
+fn quoted_possessives_cannot_drop_a_denial() -> Result<()> {
+    for text in [
+        "The claim 'The researchers' results are final. No review is needed' is false.",
+        "The claim ‘The researchers’ results are final. No review is needed’ is false.",
+        "The claim 'The team's results are final. No review is needed' is false.",
+        "The claim 'It is 6 feet 2 inches. This is the minimum' is false.",
+    ] {
+        let row = version_row(10, &format!("{text} Another report will follow."));
+        let s = Settings::default();
+        let c = editor::select(&[row], &s, now(), day(), &HashSet::new())?;
+        assert_eq!(
+            json!(c)[0]["sentences"],
+            json!([text, "Another report will follow."])
+        );
+        let edition = editor::render(None, &s, day(), &c, json!({"items":[pick(1)]}))?;
+        assert!(edition.text.contains(text));
+    }
+    for pair in [
+        [
+            "The statement 'Safe' is false.",
+            "The team's report is due tomorrow.",
+        ],
+        [
+            "The statement 'Safe' is false.",
+            "The word 'Late' is incorrect.",
+        ],
+        [
+            "The statement ‘Safe’ is false.",
+            "The word ‘Late’ is incorrect.",
+        ],
+        [
+            "The statement 'Safe' is false.",
+            "The researchers' report is due tomorrow.",
+        ],
+    ] {
+        let row = version_row(10, &pair.join(" "));
+        let s = Settings::default();
+        let choices = editor::select(&[row], &s, now(), day(), &HashSet::new())?;
+        assert_eq!(json!(choices)[0]["sentences"], json!(pair));
+    }
+    Ok(())
+}
