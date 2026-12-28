@@ -3580,8 +3580,8 @@ class QiWeAdapter(BasePlatformAdapter):
         if location_body is None:
             return await self._post_qiwe_body(text_body)
 
-        if self.qiwe.send_enabled and not self.qiwe.token:
-            return SendResult(success=False, error="QIWE_TOKEN is not configured", retryable=False,
+        if self.qiwe.send_enabled and not _valid_api_token(self.qiwe.token):
+            return SendResult(success=False, error="QIWE_TOKEN is missing or invalid", retryable=False,
                               raw_response={"outcome": "not_submitted"})
         location_result = await self._post_qiwe_body(location_body)
         if not location_result.success:
@@ -3671,8 +3671,8 @@ class QiWeAdapter(BasePlatformAdapter):
         if require_send_enabled and not self.qiwe.send_enabled:
             logger.info("[qiwe] send disabled method=%s toId=%s", method, params.get("toId"))
             return SendResult(success=True, raw_response={"dryRun": True})
-        if not self.qiwe.token:
-            return SendResult(success=False, error="QIWE_TOKEN is not configured",
+        if not _valid_api_token(self.qiwe.token):
+            return SendResult(success=False, error="QIWE_TOKEN is missing or invalid", retryable=False,
                               raw_response={"outcome": "not_submitted"} if method in text_wire.TEXT_METHODS else None)
 
         body: Dict[str, Any] = {"method": method, "params": dict(params)}
@@ -3844,6 +3844,12 @@ class QiWeAdapter(BasePlatformAdapter):
             if data.get("isEnd"):
                 return SendResult(success=True, raw_response={"voiceId": voice_id, "text": _text(data.get("text")), "raw_response": query_result.raw_response})
         return SendResult(success=False, error="QiWe voice transcription did not finish", raw_response=last_response, retryable=True)
+
+
+def _valid_api_token(token: Any) -> bool:
+    """Check the configured API header before starting the transport."""
+    return (isinstance(token, str) and bool(token) and token == token.strip()
+            and token.isascii() and token.isprintable())
 
 
 def check_requirements() -> bool:

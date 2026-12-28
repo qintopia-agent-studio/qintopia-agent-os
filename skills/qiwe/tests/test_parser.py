@@ -1252,11 +1252,13 @@ class QiWeParserTests(unittest.TestCase):
             self.assertEqual(invalid.raw_response, {"outcome": "not_submitted"})
             submit.assert_not_called()
 
-            adapter.qiwe.send_enabled, adapter.qiwe.token = True, ""
-            blocked = asyncio.run(adapter._send_location_bundle("42", "附文", card))
-            self.assertEqual(blocked.raw_response, {"outcome": "not_submitted"})
-            self.assertIn("QIWE_TOKEN", blocked.error)
-            submit.assert_not_called()
+            adapter.qiwe.send_enabled = True
+            for invalid_token in ("", "bad\nheader"):
+                adapter.qiwe.token = invalid_token
+                blocked = asyncio.run(adapter._send_location_bundle("42", "附文", card))
+                self.assertEqual(blocked.raw_response, {"outcome": "not_submitted"})
+                self.assertIn("QIWE_TOKEN", blocked.error)
+                submit.assert_not_called()
             adapter.qiwe.token = "simulated"
             submit.return_value = SendResult(success=False, error="connection lost", retryable=True)
             unknown = asyncio.run(adapter._send_location_bundle("42", "附文", card))
@@ -3981,9 +3983,10 @@ class QiWeParserTests(unittest.TestCase):
 
     def test_direct_tool_releases_only_proven_non_submissions(self):
         args = {"recipient_user_id": "target", "message": "通知", "purpose": "notice"}
-        for enabled, expected in (("false", "simulated"), ("true", "blocked")):
-            with self.subTest(expected=expected), \
-                 patch.dict(os.environ, {"QIWE_SEND_ENABLED": enabled, "QIWE_TOKEN": "",
+        for enabled, token, expected in (("false", "", "simulated"), ("true", "", "blocked"),
+                                         ("true", "bad\nheader", "blocked"), ("true", "bad\rheader", "blocked")):
+            with self.subTest(expected=expected, token=token), \
+                 patch.dict(os.environ, {"QIWE_SEND_ENABLED": enabled, "QIWE_TOKEN": token,
                                          "QIWE_SPACE_TURN_POLICY_ENFORCEMENT_ENABLED": "0"}), \
                  patch.object(adapter_module, "AIOHTTP_AVAILABLE", True), \
                  patch.dict(_DIRECT_TOOL_SEEN, {}, clear=True), \

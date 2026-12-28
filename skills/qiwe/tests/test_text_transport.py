@@ -49,6 +49,13 @@ class TextTransportTests(unittest.TestCase):
                 adapter.qiwe.api_url, adapter.qiwe.token, adapter.qiwe.send_enabled = url, "simulated", True
                 for group in (True, False):
                     body = adapter._build_send_body("42", "早安", guid="g", is_group=group)
+                    calls.clear()
+                    adapter.qiwe.token = "bad\nheader"
+                    blocked = await adapter._post_qiwe_body(body)
+                    self.assertEqual(blocked.raw_response, {"outcome": "not_submitted"})
+                    self.assertFalse(blocked.retryable)
+                    self.assertEqual(calls, [])
+                    adapter.qiwe.token = "simulated"
                     for status in (307, 308, 503, 200, 201):
                         calls.clear()
                         release = asyncio.Event()
