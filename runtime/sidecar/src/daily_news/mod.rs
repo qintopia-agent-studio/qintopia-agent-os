@@ -154,7 +154,13 @@ pub(crate) enum HistoryKey {
         revision: Revision,
     },
     Title(String),
-    Summary(String, Option<String>),
+    Summary(String, Option<Claim>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Claim {
+    full: String,
+    without_label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -163,7 +169,7 @@ pub(crate) struct Revision {
     supplier_id: String,
     link: String,
     body: Option<String>,
-    headline: Option<String>,
+    headline: Option<Claim>,
     published: DateTime<Utc>,
 }
 

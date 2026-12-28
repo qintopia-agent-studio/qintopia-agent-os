@@ -48,7 +48,8 @@ fn key(kind: &str, s: &str) -> String {
 // Chinese layout can wrap between characters. Whitespace separating
 // words or digits in other scripts can instead change a claim.
 fn word_char(c: char) -> bool {
-    c.is_alphanumeric() && !matches!(c, '\u{3400}'..='\u{9fff}' | '\u{20000}'..='\u{323af}')
+    (c.is_alphanumeric() || matches!(c, '\u{0300}'..='\u{036f}'))
+        && !matches!(c, '\u{3400}'..='\u{9fff}' | '\u{20000}'..='\u{323af}')
 }
 
 fn compact(text: &str) -> String {
@@ -122,7 +123,7 @@ fn another_closer(rest: &str, mark: char) -> bool {
         {
             continue;
         }
-        if !after.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+        if !after.starts_with(word_char) {
             return true;
         }
     }
@@ -133,10 +134,11 @@ fn another_closer(rest: &str, mark: char) -> bool {
 // assertion. Keep ambiguous cases together instead of offering a fragment.
 fn sentence_marks(text: &str) -> impl Iterator<Item = (usize, &str)> {
     let mut closing = Vec::new();
+    let mut attributed = false;
     text.char_indices().filter_map(move |(i, c)| {
         if matches!(c, '\'' | '’')
-            && text[..i].ends_with(|c: char| c.is_ascii_alphanumeric())
-            && text[i + c.len_utf8()..].starts_with(|c: char| c.is_ascii_alphanumeric())
+            && text[..i].ends_with(word_char)
+            && text[i + c.len_utf8()..].starts_with(word_char)
         {
             return None;
         }
@@ -155,6 +157,7 @@ fn sentence_marks(text: &str) -> impl Iterator<Item = (usize, &str)> {
             // The terminal belongs to the whole quoted sentence only
             // at an outer boundary. Keep trailing qualifications intact.
             if closing.is_empty()
+                && attributed
                 && matches!(c, '”' | '’' | '"' | '\'')
                 && text[..i].ends_with(['.', '?', '!'])
                 && tail.starts_with(char::is_whitespace)
@@ -168,10 +171,31 @@ fn sentence_marks(text: &str) -> impl Iterator<Item = (usize, &str)> {
         }
         // An apostrophe after a word (researchers') and an inch/foot
         // mark after a number do not open a quotation.
-        if (c == '\'' && text[..i].ends_with(|ch: char| ch.is_ascii_alphanumeric()))
+        if (c == '\'' && text[..i].ends_with(word_char))
             || (c == '"' && text[..i].ends_with(|ch: char| ch.is_ascii_digit()))
         {
             return None;
+        }
+        if closing.is_empty() && matches!(c, '“' | '‘' | '"' | '\'') {
+            // A quote starting a sentence may be attributed only afterwards.
+            // Require an explicit reporting clause before splitting it.
+            let lead = text[..i].trim_end().trim_end_matches([',', ':']).trim_end();
+            attributed = lead.split_whitespace().next_back().is_some_and(|verb| {
+                matches!(
+                    verb.to_ascii_lowercase().as_str(),
+                    "said"
+                        | "says"
+                        | "wrote"
+                        | "writes"
+                        | "reported"
+                        | "stated"
+                        | "announced"
+                        | "added"
+                        | "asked"
+                        | "replied"
+                        | "explained"
+                )
+            });
         }
         match c {
             '“' => closing.push('”'),
@@ -260,27 +284,43 @@ fn canonical_text(text: &str) -> String {
 
 // A syndicator may renumber list entries. Retain quantitative claims
 // in the headline separately from these ordinal labels.
-fn headline_quantities(title: &str) -> Option<String> {
+fn headline_quantities(title: &str) -> Option<Claim> {
     static QUANTITY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         let value = r"[\d零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟萬億]+";
-        // These are explicit quantitative operators. Other editorial
-        // wording is not evidence that the reported quantity changed.
-        let bound =
-            r"(?:[<>≤≥≈]=?|不超过|不少于|至少|至多|超过|不足|低于|高于|大于|小于|约|[¥￥$€£])?";
-        regex::Regex::new(&format!(r"第{value}项|({bound}[正负+-]?[.]?{value})")).unwrap()
+        regex::Regex::new(&format!(r"第{value}项|({value})")).unwrap()
     });
-    let title = canonical_text(&compact(title));
-    // No closed list of units is exhaustive. Keep the entire remainder,
-    // including compound units and relationships between quantities.
-    QUANTITY
+    let mut title = canonical_text(&compact(title));
+    let start = QUANTITY
         .captures_iter(&title)
-        .find_map(|m| m.get(1).map(|n| key("quantities", &title[n.start()..])))
+        .find_map(|m| m.get(1).map(|n| n.start()))?;
+    // For an offer of places, the introductory verb may vary. Keep
+    // the entire subject, operators, units and all subsequent claims.
+    if title[start..].contains("名额") {
+        if let Some(pos) = title[..start].rfind("提供") {
+            title.replace_range(pos..pos + "提供".len(), "开放");
+        }
+    }
+    // An optional label must leave the other *whole* claim intact.
+    // Two different subjects followed by the same price are not aliases.
+    let without_label = title[..start]
+        .split_once(':')
+        .map(|(label, _)| key("claim", &title[label.len() + 1..]));
+    Some(Claim {
+        full: key("claim", &title),
+        without_label,
+    })
 }
 
-// A general rewording may follow a specific claim, but cannot
-// establish that a newly reported quantity has already been covered.
-fn covers(prior: &Option<String>, current: &Option<String>) -> bool {
-    current.is_none() || prior == current
+fn covers(prior: &Option<Claim>, current: &Option<Claim>) -> bool {
+    match (prior, current) {
+        (_, None) => true,
+        (None, Some(_)) => false,
+        (Some(a), Some(b)) => {
+            a.full == b.full
+                || a.without_label.as_ref() == Some(&b.full)
+                || b.without_label.as_ref() == Some(&a.full)
+        }
+    }
 }
 
 fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> Option<Candidate> {
@@ -398,7 +438,7 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
             "title",
             &format!(
                 "{norm}\0{summary_revision}\0{}",
-                headline.as_deref().unwrap_or_default()
+                headline.as_ref().map_or("", |claim| claim.full.as_str())
             ),
         )),
     ];
@@ -604,27 +644,23 @@ pub(super) fn select(
         }
     }
     candidates.retain(|a| !ambiguous.contains(&a.id));
-    // Decide which summaries have specific claims across the entire
-    // batch before dropping reprints. Preserve the supplier order.
-    let specific: HashSet<_> = candidates
-        .iter()
-        .flat_map(|a| &a.keys)
-        .filter_map(|k| match k {
-            HistoryKey::Summary(body, Some(_)) => Some(body.clone()),
-            _ => None,
-        })
-        .collect();
-    candidates.retain(|a| {
-        let broad = a
-            .keys
-            .iter()
-            .any(|k| matches!(k, HistoryKey::Summary(body, None) if specific.contains(body)));
-        if broad || duplicate(&a.keys, &seen) {
-            return false;
+    // Prefer specific claims before general rewrites for every
+    // identity (including short bodies on one link). Do not reorder
+    // the candidates offered to the editor.
+    let mut keep = HashSet::new();
+    for specific in [true, false] {
+        for a in &candidates {
+            let has_claim = a.keys.iter().any(|k| {
+                matches!(k,
+                HistoryKey::Id(_, revision) if revision.headline.is_some())
+            });
+            if has_claim == specific && !duplicate(&a.keys, &seen) {
+                seen.extend(a.keys.iter().cloned());
+                keep.insert(a.id.clone());
+            }
         }
-        seen.extend(a.keys.iter().cloned());
-        true
-    });
+    }
+    candidates.retain(|a| keep.contains(&a.id));
     ensure!(!candidates.is_empty(), "news_edition_duplicate");
     Ok(candidates)
 }

@@ -1391,3 +1391,122 @@ fn closing_quotes_can_end_english_sentences() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn amounts_keep_their_subject_and_direction() -> Result<()> {
+    let s = Settings::default();
+    for (from, to) in [
+        ("Adult tickets cost $120", "Child tickets cost $120"),
+        ("Adult tickets: $120", "Child tickets: $120"),
+        ("Over 5 days", "Under 5 days"),
+        ("票价上涨5元", "票价下降5元"),
+        ("成人票120元", "儿童票120元"),
+    ] {
+        let mut a = version_row(
+            1,
+            "本次调整适用于所有预约服务，调整期间请不要前往现场。最新信息请关注后续通知。",
+        );
+        a["title"] = json!(from);
+        let h = one_version(std::slice::from_ref(&a), &HashSet::new())?
+            .keys
+            .into_iter()
+            .collect();
+        for link in [a["url"].clone(), json!("https://example.invalid/other")] {
+            let mut b = a.clone();
+            b["id"] = json!("n2");
+            b["url"] = link;
+            b["title"] = json!(format!("News: {from}"));
+            assert!(
+                matches!(editor::select(std::slice::from_ref(&b),&s,now(),day(),&h),Err(e) if e.to_string()=="news_edition_duplicate")
+            );
+            b["title"] = json!(to);
+            assert_eq!(
+                editor::select(&[a.clone(), b.clone()], &s, now(), day(), &HashSet::new())?.len(),
+                2
+            );
+            let c = editor::select(&[b], &s, now(), day(), &h)?;
+            assert!(
+                editor::render(None, &s, day(), &c, json!({"items":[pick(2)]}))?
+                    .text
+                    .contains(to)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn short_body_reprints_prefer_specific_claims() -> Result<()> {
+    let s = Settings::default();
+    let mut broad = version_row(1, "详情以公告为准。");
+    broad["title"] = json!("服务安排有更新");
+    let mut exact = broad.clone();
+    exact["id"] = json!("n2");
+    exact["title"] = json!("服务暂停5天");
+    for batch in [
+        [broad.clone(), exact.clone()],
+        [exact.clone(), broad.clone()],
+    ] {
+        let c = editor::select(&batch, &s, now(), day(), &HashSet::new())?;
+        assert_eq!(c.len(), 1);
+        let e = editor::render(None, &s, day(), &c, json!({"items":[pick(2)]}))?;
+        assert!(e.text.contains("5天"));
+        assert!(editor::select(&batch, &s, now(), day(), &e.keys.into_iter().collect()).is_err());
+    }
+    exact["url"] = json!("https://example.invalid/unrelated");
+    assert_eq!(
+        editor::select(&[broad, exact], &s, now(), day(), &HashSet::new())?.len(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn unattributed_quotes_keep_the_following_context() -> Result<()> {
+    let s = Settings::default();
+    for text in [
+        "“Applications are open!” Alice read aloud from the forged notice.",
+        "\"Applications are open.\" Alice read aloud from the forged notice.",
+        "‘Applications are open!’ José read aloud from the forged notice.",
+    ] {
+        let c = editor::select(
+            &[version_row(1, &format!("Context follows. {text}"))],
+            &s,
+            now(),
+            day(),
+            &HashSet::new(),
+        )?;
+        assert_eq!(json!(c)[0]["sentences"], json!(["Context follows.", text]));
+        let edition = one_version(&[version_row(1, text)], &HashSet::new())?;
+        assert!(edition.text.contains(text));
+    }
+    Ok(())
+}
+
+#[test]
+fn unicode_possessives_preserve_excerpt_indices() -> Result<()> {
+    let s = Settings::default();
+    for name in ["José's", "José’s", "Renée's", "Jose\u{301}'s"] {
+        let first=format!("{name} report is final and ready for publication after several rounds of independent review.");
+        let second="The office closes at noon and will reopen after the holiday period for the next round of applications.";
+        assert!(first.chars().count() + second.chars().count() > 160);
+        let c = editor::select(
+            &[version_row(1, &format!("{first} {second}"))],
+            &s,
+            now(),
+            day(),
+            &HashSet::new(),
+        )?;
+        assert_eq!(json!(c)[0]["sentences"], json!([first, second]));
+        assert!(editor::render(
+            None,
+            &s,
+            day(),
+            &c,
+            json!({"items":[{"id":"n1","sentences":[1]}]})
+        )?
+        .text
+        .contains(second));
+    }
+    Ok(())
+}
