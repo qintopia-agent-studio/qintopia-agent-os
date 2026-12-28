@@ -98,6 +98,21 @@ KiB，编辑响应最多 64 KiB，选择 JSON 最多 16 KiB。预算外的非法
 - [来源回显](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5074513925)
   仅编辑视图遮蔽供稿回显的来源域名和带路径的域名链接，包括中文路径。路径内的 42、93 不能作为摘要数字依据。保留 Node.js 名称，成稿保留原标题和完整出处。未建设通用脱敏服务。
 
+### 第十二轮集中复核
+
+在 c79e452c 上新增对照，19 项通过、5 项失败。修复后独立复核发现紧邻域名的正文被误遮蔽，单项复现。修正后专项 20261228140722-7c543a5d5e 实际执行 24 项，零失败、零跳过。样稿逐字一致。
+
+- [更正](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5074742221)
+  更正稿带网页链接时仍按直接来源比较时间。两个输入顺序都保留取消开放的消息。编辑输入中仅链接被遮蔽，内容依据仍来自供稿。
+- [国际化域名](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5074742235)
+  用现有 URL 库核对来源域名。回环验证中文、ASCII 写法，成稿仍绑定完整出处。无空格输入保留取消的场次。限定为普通网页链接和供稿来源，不覆盖任意混淆文本。
+- [科学计数法](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5074742244)
+  原样引用 1e3、2e4、-1.2E-06 通过。重组或单独提取指数拒绝，未增加单位换算或语义推断。
+- [点分名称](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5074742252)
+  同条文字中的 Node.js 可原样引用。新造域名、追加路径或查询拒绝。不维护产品名列表，也不根据名称判定网站信誉。
+- [换行](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5074742258)
+  LF、CRLF 和 CR 的参考样稿得到相同版式，空行和末尾换行均保留。
+
 ## 当前模拟样稿
 
 固定模拟响应经真实回环处理和排版生成。下列链接均为模拟。综合与同批换模板使用同样两条新闻。反馈要求文化在前、圆点、标题清楚时省略摘要、逐条标源。

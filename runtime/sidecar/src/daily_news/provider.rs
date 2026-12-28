@@ -105,6 +105,7 @@ struct Client {
 fn layout(reference: &str) -> String {
     let mut out = String::new();
     let mut mask = None;
+    let reference = reference.replace("\r\n", "\n").replace('\r', "\n");
     for ch in reference.chars() {
         // Preserve typography, never the value of an old number or word.
         let next = if ch.is_numeric() {
@@ -476,6 +477,13 @@ mod tests {
     async fn round_trip(preview: Option<usize>) -> Result<()> {
         let pages = if preview.is_some() { 1 } else { 2 };
         let short = preview == Some(84);
+        let idn = preview == Some(6000);
+        let link = if idn {
+            "https://新闻.中国/公告"
+        } else {
+            "https://example.invalid/n"
+        };
+        let origin = format!("模拟编辑部 {}", Url::parse(link)?);
         use tokio::io::{AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -492,9 +500,13 @@ mod tests {
                     assert!(!head.contains("Authorization") && !head.contains("sim-editor"));
                     assert_eq!(data,format!("key=sim-supplier&page_size=20&page={stage}&type=tech"));
                     if stage == pages { clock.set(start + Duration::seconds(2)); }
-                    let article=json!({"id":"sim","title":"模拟大模型应用发布 example.invalid/n",
+                    let mut article=json!({"id":"sim","title":"模拟大模型应用发布 example.invalid/n",
                         "url":"https://example.invalid/n","publish_date":"2026-12-26 08:00:01",
                         "author_name":"模拟编辑部","chat_id":"sim-group","admin":"sim-actor","summary":"本期包含 3 个案例。原文见 EXAMPLE.invalid/公告/42，参考 other.invalid/93。"});
+                    if idn {
+                        article["url"]=json!(link);
+                        article["summary"]=json!(format!("本期包含 3 个案例。原文见 新闻.中国/公告，参考 {}。", &origin.split_once("://").unwrap().1));
+                    }
                     let future=json!({"id":"later","title":"模拟明日科技报道",
                         "url":"https://example.invalid/later","publish_date":"2026-12-26 08:00:03",
                         "author_name":"模拟资讯社","summary":"稍后发布。"});
@@ -517,7 +529,7 @@ mod tests {
                         "template":Settings::default().template,
                         "exclusive":[["c1","c2"]],
                         "candidates":[{"id":"c1","title":"模拟大模型应用发布 □","summary":"本期包含 3 个案例。原文见 □，参考 □。",
-                            "source_chars":"模拟编辑部 https://example.invalid/n".chars().count(),"title_chars":"模拟大模型应用发布 example.invalid/n".chars().count(),"published":"2026-12-26T00:00:01Z"},
+                            "source_chars":origin.chars().count(),"title_chars":"模拟大模型应用发布 example.invalid/n".chars().count(),"published":"2026-12-26T00:00:01Z"},
                         {"id":"c2","title":"模拟小模型应用发布","summary":"本期包含 3 个案例。","source_chars":"模拟编辑部 https://example.invalid/alternate".chars().count(),"title_chars":"模拟小模型应用发布".chars().count(),"published":"2026-12-26T00:00:01Z"}]}));
                     assert!(!data.contains("sim-group") && !data.contains("sim-actor"));
                     assert_eq!(fields["candidates"][0]["id"],"c1");
@@ -564,9 +576,7 @@ mod tests {
                         > 84
             );
         }
-        assert!(edition
-            .text
-            .contains("模拟编辑部 https://example.invalid/n"));
+        assert!(edition.text.contains(&origin));
         for bad in [
             json!({"choices":[{"message":{"content":"{}"}}]}),
             json!({"choices":[{"finish_reason":"stop","message":{"content":"{\"items\":[],\"items\":[]}"}}]}),
@@ -597,6 +607,12 @@ mod tests {
 
     #[test]
     fn source_paging_and_credentials_never_enter_catalog_or_plan() -> Result<()> {
+        for sep in ["\r\n", "\r", "\n"] {
+            assert_eq!(
+                layout(&["1. 标题", "", "• 正文", ""].join(sep)),
+                layout("1. 标题\n\n• 正文\n")
+            );
+        }
         assert_ne!(layout("1. 标题"), layout("- 标题"));
         assert_eq!(layout("1. 标题"), layout("32. 旧闻"));
         assert_eq!(layout("• 旧闻"), "• □");
