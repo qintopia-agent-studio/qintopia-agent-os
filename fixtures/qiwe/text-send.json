@@ -245,7 +245,14 @@
       {
         "id": "negative-target-zero",
         "http": 200,
-        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"toId\":-0}"
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"toId\":-0}",
+        "target": "0"
+      },
+      {
+        "id": "zero-target",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"toId\":0}",
+        "target": "0"
       },
       {
         "id": "invalid-scalar",
@@ -340,6 +347,16 @@
         "repeat": " ",
         "count": 65500,
         "tail": ""
+      },
+      {
+        "id": "non-finite-extra",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"extra\":1e400}"
+      },
+      {
+        "id": "finite-extra",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"extra\":1e300}"
       }
     ]
   },
@@ -524,6 +541,15 @@
     },
     "bytes-over": {
       "outcome": "unknown"
+    },
+    "zero-target": {
+      "outcome": "accepted"
+    },
+    "non-finite-extra": {
+      "outcome": "unknown"
+    },
+    "finite-extra": {
+      "outcome": "accepted"
     }
   }
 }
