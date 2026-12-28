@@ -81,6 +81,7 @@ fn title_key(title: &str) -> Option<String> {
         let previous = value.ends_with(char::is_numeric);
         match c {
             ' ' => value.push(c),
+            '?' | '？' => value.push('?'),
             '+' | '＋' if signed => value.push('+'),
             '-' | '－' | '−' if signed => value.push('-'),
             '.' | '．' if number => value.push('.'),
@@ -241,15 +242,18 @@ fn sentences(summary: &str) -> Vec<String> {
                     .unwrap_or("")
                     .trim_start_matches(|c: char| !c.is_alphanumeric())
                     .to_ascii_lowercase();
-                if word.is_empty()
+                let next_word = tail.split_whitespace().next().unwrap_or("");
+                let company = matches!(word.as_str(), "inc" | "ltd" | "corp" | "co");
+                if (company && !next_word.starts_with(|ch: char| ch.is_uppercase()))
+                    || word.is_empty()
                     || word.ends_with('.')
                     || word.split('.').all(|part| {
                         part.len() == 1 && part.starts_with(|c: char| c.is_ascii_alphabetic())
                     })
                     || [
                         "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "vs", "st", "no", "fig",
-                        "etc", "inc", "ltd", "gen", "rev", "approx", "dept", "jan", "feb", "mar",
-                        "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+                        "etc", "gen", "rev", "approx", "dept", "jan", "feb", "mar", "apr", "jun",
+                        "jul", "aug", "sep", "sept", "oct", "nov", "dec",
                     ]
                     .contains(&word.as_str())
                 {
@@ -273,7 +277,8 @@ fn sentences(summary: &str) -> Vec<String> {
 // Keep operators, qualifiers and units with the numbers. Extracting only
 // digit sequences cannot distinguish an enumeration from an interval.
 fn canonical_text(text: &str) -> String {
-    text.replace('＋', "+")
+    text.replace('？', "?")
+        .replace('＋', "+")
         .replace(['－', '−'], "-")
         .replace('．', ".")
         .replace(['～', '–', '—'], "~")
@@ -282,45 +287,58 @@ fn canonical_text(text: &str) -> String {
         .replace('：', ":")
 }
 
-// A syndicator may renumber list entries. Retain quantitative claims
-// in the headline separately from these ordinal labels.
-fn headline_quantities(title: &str) -> Option<Claim> {
-    static QUANTITY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        let value = r"[\d零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟萬億]+";
-        regex::Regex::new(&format!(r"第{value}项|({value})")).unwrap()
+// Limit ordinal folding to the leading label of a list entry. Never
+// remove ordinals in the rest of a headline.
+static LIST_LABEL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"^(?:[^:：!?！？\d]+[:：!！])?\s*第\s*\d+\s*项").unwrap()
+});
+
+// Use the whole assertion for alias decisions, including non-numeric
+// corrections. Do not infer that arbitrary text before a colon is metadata.
+fn headline_claim(title: &str, body: &str) -> Option<String> {
+    static NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[\d零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟萬億]")
+            .unwrap()
     });
-    let mut title = canonical_text(&compact(title));
-    let start = QUANTITY
-        .captures_iter(&title)
-        .find_map(|m| m.get(1).map(|n| n.start()))?;
-    // For an offer of places, the introductory verb may vary. Keep
-    // the entire subject, operators, units and all subsequent claims.
-    if title[start..].contains("名额") {
-        if let Some(pos) = title[..start].rfind("提供") {
-            title.replace_range(pos..pos + "提供".len(), "开放");
+    let title = canonical_text(&compact(title));
+    let title = match title.split_once(':') {
+        Some(("公告" | "News" | "新闻" | "快讯" | "本周票价" | "开放在即", rest)) => {
+            rest
+        }
+        _ => &title,
+    };
+    let mut claim = title.to_owned();
+    if let Some(label) = LIST_LABEL.find(title) {
+        let start = label.as_str().rfind('第')?;
+        claim.replace_range(start..label.end(), "第#项");
+        claim = claim.replace(['!', '！'], ":");
+    }
+    if let Some(n) = NUMBER.find(&claim) {
+        if claim[n.start()..].contains("名额") {
+            if let Some(pos) = claim[..n.start()].rfind("提供") {
+                claim.replace_range(pos..pos + "提供".len(), "开放");
+            }
+        }
+    } else {
+        // A notice heading can point back to its body instead of making
+        // an additional statement. Only that limited case can be covered
+        // by a more specific headline on the same source or long summary.
+        let body = body.trim_end_matches(['。', '.', '!', '！']);
+        let notice = ["有更新", "通告", "公布开放安排"]
+            .iter()
+            .any(|ending| claim.ends_with(ending));
+        let repeats_body = body.chars().count() >= 4 && claim.ends_with(body);
+        if (notice || repeats_body)
+            && !claim.contains(['?', ':', '不', '未', '否', '无', '仅', '限', '禁'])
+        {
+            return None;
         }
     }
-    // An optional label must leave the other *whole* claim intact.
-    // Two different subjects followed by the same price are not aliases.
-    let without_label = title[..start]
-        .split_once(':')
-        .map(|(label, _)| key("claim", &title[label.len() + 1..]));
-    Some(Claim {
-        full: key("claim", &title),
-        without_label,
-    })
+    Some(key("claim", &claim))
 }
 
-fn covers(prior: &Option<Claim>, current: &Option<Claim>) -> bool {
-    match (prior, current) {
-        (_, None) => true,
-        (None, Some(_)) => false,
-        (Some(a), Some(b)) => {
-            a.full == b.full
-                || a.without_label.as_ref() == Some(&b.full)
-                || b.without_label.as_ref() == Some(&a.full)
-        }
-    }
+fn covers(prior: &Option<String>, current: &Option<String>) -> bool {
+    current.is_none() || prior == current
 }
 
 fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> Option<Candidate> {
@@ -415,7 +433,7 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
     let id = key("id", &a.id);
     let link = key("url", url.as_str());
     let summary_revision = key("body", &canonical_text(&a.summary));
-    let headline = headline_quantities(&title);
+    let headline = headline_claim(&title, &a.summary);
     let revision = Revision {
         content: key(
             "content",
@@ -438,7 +456,7 @@ fn candidate(raw: &Value, s: &Settings, now: DateTime<Utc>, day: NaiveDate) -> O
             "title",
             &format!(
                 "{norm}\0{summary_revision}\0{}",
-                headline.as_ref().map_or("", |claim| claim.full.as_str())
+                headline.as_deref().unwrap_or_default()
             ),
         )),
     ];
@@ -565,11 +583,18 @@ fn inherit_sources(a: &mut Candidate, edges: &[SourceEdge]) -> bool {
     true
 }
 
+fn list_text(title: &str) -> String {
+    LIST_LABEL
+        .replace(title, |m: &regex::Captures<'_>| {
+            let prefix = m[0].rsplit_once('第').map_or("", |(p, _)| p);
+            format!("{prefix}第#项")
+        })
+        .into_owned()
+}
+
 // A list entry may have a second display ordinal on another page.
 // Distinct text or a shared canonical URL still requires disambiguation.
 fn list_renumbering(a: &Candidate, b: &Candidate) -> bool {
-    static ORDINAL: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"第\s*\d+\s*项").unwrap());
     let same_body = a.keys.iter().any(|first| {
         b.keys.iter().any(|second| {
             matches!((first,second),
@@ -578,9 +603,9 @@ fn list_renumbering(a: &Candidate, b: &Candidate) -> bool {
     });
     a.link != b.link
         && same_body
-        && ORDINAL.is_match(&a.title)
-        && ORDINAL.is_match(&b.title)
-        && ORDINAL.replace_all(&a.title, "#") == ORDINAL.replace_all(&b.title, "#")
+        && LIST_LABEL.is_match(&a.title)
+        && LIST_LABEL.is_match(&b.title)
+        && list_text(&a.title) == list_text(&b.title)
 }
 
 pub(super) fn select(

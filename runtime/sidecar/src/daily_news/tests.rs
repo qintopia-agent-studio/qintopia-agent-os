@@ -1510,3 +1510,186 @@ fn unicode_possessives_preserve_excerpt_indices() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn source_aliases_distinguish_substantive_changes() -> Result<()> {
+    let s = Settings::default();
+    for (before, after) in [
+        ("市政项目获批", "市政项目未获批"),
+        ("市政项目未获批", "市政项目获批"),
+        ("市政项目获批", "市政项目被撤销"),
+        ("City permit granted", "City permit denied"),
+    ] {
+        for same_link in [true, false] {
+            let body = if same_link {
+                "详情以公告为准。"
+            } else {
+                "审批记录可以到市民中心窗口申请查询，请携带有效身份证明并按照现场规定依次办理。"
+            };
+            let mut old = version_row(1, body);
+            old["title"] = json!(before);
+            let h = one_version(std::slice::from_ref(&old), &HashSet::new())?
+                .keys
+                .into_iter()
+                .collect();
+            let mut new = old.clone();
+            new["id"] = json!("n2");
+            new["publish_date"] = json!("2026-12-28 07:02:00");
+            if !same_link {
+                new["url"] = json!("https://example.invalid/new");
+            }
+            new["title"] = json!(format!("公告：{before}"));
+            assert!(
+                matches!(editor::select(std::slice::from_ref(&new),&s,now(),day(),&h),Err(e) if e.to_string()=="news_edition_duplicate")
+            );
+            new["title"] = json!(after);
+            for batch in [[old.clone(), new.clone()], [new.clone(), old.clone()]] {
+                let c = editor::select(&batch, &s, now(), day(), &HashSet::new())?;
+                assert_eq!(c.len(), if same_link { 1 } else { 2 });
+                assert!(
+                    editor::render(None, &s, day(), &c, json!({"items":[pick(2)]}))?
+                        .text
+                        .contains(after)
+                );
+            }
+            let c = editor::select(&[new], &s, now(), day(), &h)?;
+            assert!(
+                editor::render(None, &s, day(), &c, json!({"items":[pick(2)]}))?
+                    .text
+                    .contains(after)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn introductory_scope_is_not_decoration() -> Result<()> {
+    let s = Settings::default();
+    let mut a = version_row(
+        1,
+        "本次活动需提前预约，入场时请携带身份证件核对预约信息。现场不办理临时预约。",
+    );
+    a["title"] = json!("门票120元");
+    let h = one_version(std::slice::from_ref(&a), &HashSet::new())?
+        .keys
+        .into_iter()
+        .collect();
+    for (label, distinct) in [
+        ("仅限成人", true),
+        ("仅限儿童", true),
+        ("周末", true),
+        ("公告", false),
+        ("News", false),
+    ] {
+        let mut b = a.clone();
+        b["id"] = json!("n2");
+        b["url"] = json!("https://example.invalid/new");
+        b["title"] = json!(format!("{label}：门票120元"));
+        assert_eq!(
+            editor::select(std::slice::from_ref(&b), &s, now(), day(), &h).is_ok(),
+            distinct
+        );
+        for batch in [[a.clone(), b.clone()], [b, a.clone()]] {
+            assert_eq!(
+                editor::select(&batch, &s, now(), day(), &HashSet::new())?.len(),
+                if distinct { 2 } else { 1 }
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn questions_and_assertions_are_distinct() -> Result<()> {
+    let s = Settings::default();
+    for summary in [
+        "详情以公告为准。",
+        "审批记录可以到市民中心窗口申请查询，请携带有效身份证明并按照现场规定依次办理。",
+    ] {
+        let row = |n, mark: &str| {
+            let mut r = article(n);
+            r["title"] = json!(format!("市政项目获批{mark}"));
+            r["summary"] = json!(summary);
+            r
+        };
+        let h = one_version(&[row(1, "？")], &HashSet::new())?
+            .keys
+            .into_iter()
+            .collect();
+        assert!(
+            matches!(editor::select(&[row(2,"?")],&s,now(),day(),&h),Err(e) if e.to_string()=="news_edition_duplicate")
+        );
+        assert!(editor::select(&[row(2, "！")], &s, now(), day(), &h).is_ok());
+        assert_eq!(
+            editor::select(
+                &[row(1, "？"), row(2, "！"), row(3, "?")],
+                &s,
+                now(),
+                day(),
+                &HashSet::new()
+            )?
+            .len(),
+            2
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn list_ordinals_must_be_labels() -> Result<()> {
+    for (prefix, conflict) in [("暂停", true), ("公告：暂停", true), ("进展：", false)] {
+        let row = |i| {
+            let mut r = version_row(1, "详情以公告为准。");
+            r["title"] = json!(format!("{prefix}第{i}项服务"));
+            r["url"] = json!(format!("https://example.invalid/news/{i}"));
+            r
+        };
+        for batch in [[row(1), row(2)], [row(2), row(1)]] {
+            let result = one_version(&batch, &HashSet::new());
+            if conflict {
+                assert!(matches!(result,Err(e) if e.to_string()=="news_edition_duplicate"));
+            } else {
+                assert!(result?.text.contains("项服务"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn end_of_sentence_company_suffixes() -> Result<()> {
+    let s = Settings::default();
+    for suffix in ["Inc.", "Ltd."] {
+        let first=format!("The committee awarded the contract to the only bidder meeting its published criteria, Harbor {suffix}");
+        let second="The award is subject to regulatory approval after independent review of the financial statements.";
+        assert!(first.len() + second.len() > 160);
+        let c = editor::select(
+            &[version_row(1, &format!("{first} {second}"))],
+            &s,
+            now(),
+            day(),
+            &HashSet::new(),
+        )?;
+        assert_eq!(json!(c)[0]["sentences"], json!([first, second]));
+        assert!(editor::render(
+            None,
+            &s,
+            day(),
+            &c,
+            json!({"items":[{"id":"n1","sentences":[1]}]})
+        )?
+        .text
+        .contains(second));
+        let middle = format!("Harbor {suffix} won the contract.");
+        let c = editor::select(
+            &[version_row(1, &middle)],
+            &s,
+            now(),
+            day(),
+            &HashSet::new(),
+        )?;
+        assert_eq!(json!(c)[0]["sentences"], json!([middle]));
+    }
+    Ok(())
+}

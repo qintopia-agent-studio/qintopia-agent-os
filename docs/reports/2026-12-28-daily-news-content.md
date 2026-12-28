@@ -9,7 +9,7 @@
 | [供稿](../../runtime/sidecar/src/daily_news/provider.rs)   | 沿用聚合数据 850 列表格式和受限 HTTP 客户端    | 只连接本机回环，逐页复查，异常不启动编辑 |
 | [新闻筛选](../../runtime/sidecar/src/daily_news/editor.rs) | 原字段排除、时效、来源、标题和摘要去重         | 数字更正保留，来源定位不丢失             |
 | [编辑和成稿](../../skills/daily-news/README.md)            | 模拟编辑选择原文，程序复核全部下标、条数和预算 | 两种模板均可出稿，非法选择停止           |
-| [隔离测试](../../runtime/sidecar/src/daily_news/tests.rs)  | 原 12 个场景和 33 个新增场景                   | 每个精确选择器实际运行一次               |
+| [隔离测试](../../runtime/sidecar/src/daily_news/tests.rs)  | 原 12 个场景和 38 个新增场景                   | 每个精确选择器实际运行一次               |
 
 `main.rs` 只在 `cfg(test)`
 编译内容模块。没有生产供稿地址、凭据读取、模型接入、群路由、数据库连接或发送调用。模拟请求仅有供稿和编辑两种路径。校验请求数量及编辑输入字段，来源链接、群目标和管理身份不进入编辑请求。供稿文字和配置偏好属于内容输入，仍需避免填入私密信息。
@@ -160,6 +160,22 @@ c9a35a66 上三个新反例在修改前失败，原筛选和编辑 32 项通过�
   带重音字母及组合重音的姓名不再误开引号，两句合计超长仍可单选第二句。
 
 内容层只做有限的结构判断。不同来源的改写、含糊的栏目引导语、引语及事件是否等价仍须编辑判断。无充分依据时允许保留多个候选供编辑选择，不能作为真实语义去重率或编辑质量的验收结论。
+
+## 第九轮远端评审回归
+
+3861c3c3 上新增五项反例在修改前均失败，原筛选和编辑 39 项通过。专项
+`20261228092328-62173fe869` 的 50 项各执行一次，零失败、零跳过。两稿与基准一致。
+
+- [statements](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5072244971)
+  换号稿同时检查非数量标题的陈述，验证准许、否定、撤回及原文仅增加栏目名的对照。
+- [scope](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5072244982)
+  收紧上轮冒号前缀处理，保留成人、儿童、周末等范围变化。
+- [questions](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5072244990)
+  全半角问号等价，疑问和断言不合并，覆盖短摘要与长摘要。
+- [ordinals](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5072244996)
+  正反两序下，正文里的服务编号有冲突时不任选其一。保留明确的列表标签对照。
+- [suffixes](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/829#discussion_r5072245009)
+  公司缩写在句中的用法不拆分；句末另起英文新句时可摘录后句。
 
 ## 模拟成稿
 
