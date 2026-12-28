@@ -101,6 +101,44 @@ struct Client {
     model: String,
 }
 
+// Only layout crosses the example boundary, never last issue's facts or URLs.
+fn layout(reference: &str) -> String {
+    let mut out = String::new();
+    let mut text = false;
+    for ch in reference.chars() {
+        if matches!(
+            ch,
+            '\n' | ' '
+                | '\t'
+                | '•'
+                | '·'
+                | '—'
+                | '─'
+                | '|'
+                | '｜'
+                | '【'
+                | '】'
+                | '['
+                | ']'
+                | '。'
+                | '：'
+                | '*'
+                | '◆'
+                | '○'
+                | '●'
+                | '★'
+                | '▪'
+        ) {
+            text = false;
+            out.push(ch);
+        } else if !text {
+            out.push('□');
+            text = true;
+        }
+    }
+    out
+}
+
 impl Client {
     fn fetch(
         &self,
@@ -147,11 +185,13 @@ impl Client {
         let client =
             HttpClient::test_only_with_timeout(Timeout::from_secs(if preview { 5 } else { 30 }));
         let data = json!({"category":s.category,"preference":s.preference,"exclude":s.exclude,
-            "limit":s.limit,"template":s.template,"candidates":items});
+            "limit":s.limit,"template":{"title":s.template.title,"instructions":s.template.instructions,
+            "reference":layout(&s.template.reference)},"candidates":items});
         let body = json!({"model":self.model,"messages":[{"role":"system","content":editor::RULES},
             {"role":"user","content":data.to_string()}],"response_format":{"type":"json_object"}});
         let auth = Zeroizing::new(format!("Bearer {}", self.model_key.as_str()));
         let body = serde_json::to_vec(&body)?;
+        ensure!(body.len() <= 512 * 1024, "news_editor_input_too_large");
         check()?;
         let response = client
             .request(
@@ -482,11 +522,11 @@ mod tests {
                     let fields:Value=serde_json::from_str(payload["messages"][1]["content"].as_str().unwrap())?;
                     assert_eq!(fields, json!({"category":"ai","preference":"","exclude":[],"limit":15,
                         "template":Settings::default().template,
-                        "candidates":[{"id":"sim","title":"模拟大模型应用发布","sentences":["本期包含 3 个案例。"]}]}));
+                        "candidates":[{"id":"c1","title":"模拟大模型应用发布","summary":"本期包含 3 个案例。","published":"2026-12-26T00:00:01Z"}]}));
                     assert!(!data.contains("sim-group") && !data.contains("sim-actor"));
-                    assert_eq!(fields["candidates"][0]["id"],"sim");
+                    assert_eq!(fields["candidates"][0]["id"],"c1");
                     assert_eq!(fields["limit"],15);
-                    json!({"choices":[{"finish_reason":"stop","message":{"content":json!({"items":[{"id":"sim","sentences":[0]}]}).to_string()}}]})
+                    json!({"choices":[{"finish_reason":"stop","message":{"content":json!({"items":[{"id":"c1","summary":"本次发布涵盖 3 个案例。"}]}).to_string()}}]})
                 }.to_string();
                 let response=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len());
                 stream.get_mut().write_all(response.as_bytes()).await?;
@@ -517,7 +557,7 @@ mod tests {
             "each page and the editor need distinct grants"
         );
         assert!(edition.text.contains("12月26日"));
-        assert!(edition.text.contains("本期包含 3 个案例。"));
+        assert!(edition.text.contains("本次发布涵盖 3 个案例。"));
         assert!(edition
             .text
             .contains("模拟编辑部 https://example.invalid/n"));
@@ -576,11 +616,25 @@ mod tests {
             let client = loopback(listener.local_addr()?)?;
             let at = "2026-12-28T00:00:00Z".parse()?;
             let count = responses.len();
+            let expected = s.template.clone();
             let server = async {
                 for (i, (status, body)) in responses.into_iter().enumerate() {
                     let (stream, _) = listener.accept().await?;
                     let mut reader = BufReader::new(stream);
-                    let (head, _) = request(&mut reader).await?;
+                    let (head, input) = request(&mut reader).await?;
+                    if i > 0 {
+                        let body: Value = serde_json::from_str(&input)?;
+                        let data: Value =
+                            serde_json::from_str(body["messages"][1]["content"].as_str().unwrap())?;
+                        assert!(
+                            !input.contains("昨日旧闻")
+                                && !input.contains("99999")
+                                && !input.contains("old.invalid")
+                        );
+                        assert_eq!(data["template"]["instructions"], expected.instructions);
+                        assert_eq!(data["template"]["reference"], layout(&expected.reference));
+                        assert!(body["tools"].is_null());
+                    }
                     assert!(head.starts_with(if i == 0 {
                         "POST /news "
                     } else {
@@ -643,29 +697,91 @@ mod tests {
         "url":format!("https://news.example.invalid/20261228/{i}"),"publish_date":"2026-12-28 07:30:00"
     })).collect();
         let feed = json!({"error_code":0,"result":{"list":rows}}).to_string();
-        for (start, patch) in [
-            (0, json!({"template":{"title":"综合新闻（模拟）"}})),
+        let answer = |selection: Value| {
+            json!({"choices":[{"finish_reason":"stop","message":{"content":selection.to_string()}}]}).to_string()
+        };
+        let bus = "河岸线从周五起延长运营，末班车改为 23 时。";
+        let library = "可按年代查找首批 36 段街巷录音。";
+        let standard = json!({"numbered":true,"items":[{"id":"c1","summary":bus},{"id":"c2","summary":library}]});
+        let mut samples = Vec::new();
+        for (name, patch, selection, ids) in [
             (
-                2,
-                json!({"category":"ai","preference":"关注端侧与推理成本","limit":2,
-            "template":{"title":"AI 新闻（模拟）","sources":"footer","highlights":1}}),
+                "综合",
+                json!({"template":{"title":"综合新闻","instructions":"按顺序编号，逐条标源。"}}),
+                standard.clone(),
+                [0, 1],
+            ),
+            (
+                "AI",
+                json!({"category":"ai","preference":"关注端侧与推理成本","limit":2,"template":{"title":"AI 简报","instructions":"分组，来源集中放到最后。"}}),
+                json!({"footer":true,"items":[{"id":"c3","section":"端侧应用","bullet":"◆","summary":"手机可离线转写方言，暂不支持多人对话。"},{"id":"c4","section":"推理成本","bullet":"◆","summary":"评测同时列出单次推理耗电量与响应时间。"}]}),
+                [2, 3],
+            ),
+            (
+                "同批换模板",
+                json!({"template":{"title":"城市速读","instructions":"按栏目分组，摘要同行，分隔线，统一标源。"}}),
+                json!({"footer":true,"separator":"──","items":[{"id":"c1","section":"出行","summary":bus,"inline":true},{"id":"c2","section":"文化","summary":library,"inline":true}]}),
+                [0, 1],
+            ),
+            (
+                "反馈后",
+                json!({"template":{"title":"城市速读","reference":"昨日旧闻 99999\n◆ 旧闻 https://old.invalid","instructions":"文化放前面，用圆点，标题清楚就不加摘要，来源放每条下面。"}}),
+                json!({"items":[{"id":"c2","bullet":"•"},{"id":"c1","bullet":"•","summary":bus}]}),
+                [1, 0],
             ),
         ] {
             let settings = Settings::default().changed(&patch)?;
-            let selection = json!({"items":(start..start+2).map(|i|json!({"id":format!("r{i}"),"sentences":[0]})).collect::<Vec<_>>()});
-            let response = json!({"choices":[{"finish_reason":"stop","message":{"content":selection.to_string()}}]});
             let edition = simulate(
                 settings,
-                vec![(200, feed.clone()), (200, response.to_string())],
+                vec![(200, feed.clone()), (200, answer(selection))],
             )
             .await??;
-            for (i, (title, summary, source)) in data.iter().enumerate() {
-                let included = (start..start + 2).contains(&i);
-                for part in [*title, *summary, *source, &format!("/20261228/{i}")] {
-                    assert_eq!(edition.text.contains(part), included);
-                }
+            for (i, (title, _, source)) in data.iter().enumerate() {
+                let attribution = format!("模拟{source} https://news.example.invalid/20261228/{i}");
+                assert_eq!(edition.text.contains(title), ids.contains(&i));
+                assert_eq!(edition.text.contains(&attribution), ids.contains(&i));
             }
-            println!("--- SAMPLE ---\n{}\n--- END ---", edition.text);
+            assert!(
+                edition.text.find(data[ids[0]].0).unwrap()
+                    < edition.text.find(data[ids[1]].0).unwrap()
+            );
+            println!("--- SAMPLE {name} ---\n{}\n--- END ---", edition.text);
+            samples.push(edition.text);
+        }
+        assert!(samples[0].contains("1. 夜间公交") && samples[0].contains(bus));
+        assert!(samples[1].contains("暂不支持多人对话") && samples[1].contains("\n\n来源\n[1]"));
+        assert!(
+            samples[2].contains("──") && samples[2].contains(" — ") && samples[2].contains(bus)
+        );
+        assert!(
+            samples[3].contains("• 图书馆开放声音档案\n来源：") && !samples[3].contains("99999")
+        );
+        let dupe = json!({"error_code":0,"result":{"list":[rows[0],rows[0]]}}).to_string();
+        let single = simulate(
+            Settings::default(),
+            vec![
+                (200, dupe.clone()),
+                (200, answer(json!({"items":[{"id":"c1"}]}))),
+            ],
+        )
+        .await??;
+        assert_eq!(single.text.matches("来源：").count(), 1);
+        assert!(!single.text.contains("23 时"));
+        println!(
+            "--- SAMPLE 供稿不足及重复 ---\n{}\n--- END ---",
+            single.text
+        );
+        for (selection, reason) in [
+            (json!({"items":[]}), "news_editor_empty"),
+            (standard, "news_editor_invalid"),
+        ] {
+            let error = simulate(
+                Settings::default(),
+                vec![(200, dupe.clone()), (200, answer(selection))],
+            )
+            .await?
+            .unwrap_err();
+            assert_eq!(error.to_string(), reason);
         }
         for (status, body, reason) in [
             (503, feed.as_str(), "news_source_failed"),

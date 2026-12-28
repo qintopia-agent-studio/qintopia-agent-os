@@ -28,11 +28,8 @@ pub(crate) struct Settings {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Template {
     pub title: String,
-    pub style: String,
-    pub sources: String,
-    pub sentences: usize,
-    pub highlights: usize,
-    pub layout: String,
+    pub instructions: String,
+    pub reference: String,
 }
 
 impl Default for Settings {
@@ -48,11 +45,8 @@ impl Default for Settings {
             monday_hours: 0,
             template: Template {
                 title: "每日新闻".into(),
-                style: "简洁、客观".into(),
-                sources: "inline".into(),
-                sentences: 1,
-                highlights: 0,
-                layout: "compact".into(),
+                instructions: "简洁客观，重点在前，每条至多一句摘要，逐条标源。".into(),
+                reference: String::new(),
             },
         }
     }
@@ -70,7 +64,7 @@ fn clean(s: &str, max: usize) -> bool {
         && !s.chars().any(display_control)
         && !s.contains("://")
         && !s.contains("@")
-        && !s.contains("www.")
+        && !s.to_ascii_lowercase().contains("www.")
 }
 
 impl Settings {
@@ -90,11 +84,12 @@ impl Settings {
                     .all(|s| !s.trim().is_empty() && clean(s, 40))
                 && clean(&t.title, 40)
                 && !t.title.trim().is_empty()
-                && clean(&t.style, 120)
-                && t.sentences <= 3
-                && t.highlights <= 20
-                && matches!(t.layout.as_str(), "compact" | "spaced")
-                && matches!(t.sources.as_str(), "inline" | "footer"),
+                && clean(&t.instructions, 600)
+                && t.reference.chars().count() <= MAX_EDITION_CHARS
+                && !t
+                    .reference
+                    .chars()
+                    .any(|c| display_control(c) && !matches!(c, '\n' | '\r' | '\t')),
             "news_invalid_settings"
         );
         Ok(())
@@ -146,25 +141,17 @@ impl RequestEnd {
 
 // Content evidence only. A source can publish multiple dated revisions.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum HistoryKey {
-    Id(String, Revision),
-    Link {
-        url: String,
-        id: String,
-        revision: Revision,
-    },
-    Title(String),
-    Summary(String, Option<String>),
+pub(crate) struct HistoryKey {
+    id: String,
+    link: Option<String>,
+    content: String,
+    published: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct Revision {
-    content: String,
-    supplier_id: String,
-    link: String,
-    body: Option<String>,
-    headline: Option<String>,
-    published: DateTime<Utc>,
+impl HistoryKey {
+    fn same_source(&self, other: &Self) -> bool {
+        self.id == other.id || (self.link.is_some() && self.link == other.link)
+    }
 }
 
 #[derive(Debug, Clone)]
