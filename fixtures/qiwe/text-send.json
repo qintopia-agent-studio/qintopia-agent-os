@@ -231,6 +231,115 @@
         "id": "id-overflow",
         "http": 200,
         "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"msgServerId\":18446744073709551616}}"
+      },
+      {
+        "id": "negative-zero",
+        "http": 200,
+        "body": "{\"code\":-0,\"data\":{\"isSendSuccess\":1}}"
+      },
+      {
+        "id": "negative-item-zero",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1,\"errorCode\":-0}}"
+      },
+      {
+        "id": "negative-target-zero",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"toId\":-0}"
+      },
+      {
+        "id": "invalid-scalar",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"extra\":\"\\uD800\"}"
+      },
+      {
+        "id": "invalid-key",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"\\uDC00\":0}"
+      },
+      {
+        "id": "unicode-pair",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"extra\":\"\\uD83D\\uDE00\"}"
+      },
+      {
+        "id": "duplicate-escape",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"\\u0063ode\":0}"
+      },
+      {
+        "id": "depth-limit",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"x\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[0]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}"
+      },
+      {
+        "id": "nodes-limit",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"x\":[0",
+        "repeat": ",0",
+        "count": 4994,
+        "tail": "]}"
+      },
+      {
+        "id": "key-limit",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"",
+        "repeat": "\\u0061",
+        "count": 256,
+        "tail": "\":0}"
+      },
+      {
+        "id": "string-limit",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"x\":\"",
+        "repeat": "a",
+        "count": 16384,
+        "tail": "\"}"
+      },
+      {
+        "id": "bytes-limit",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1}}",
+        "repeat": " ",
+        "count": 65499,
+        "tail": ""
+      },
+      {
+        "id": "depth-over",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"x\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[0]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}"
+      },
+      {
+        "id": "nodes-over",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"x\":[0",
+        "repeat": ",0",
+        "count": 4995,
+        "tail": "]}"
+      },
+      {
+        "id": "key-over",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"",
+        "repeat": "\\u0061",
+        "count": 257,
+        "tail": "\":0}"
+      },
+      {
+        "id": "string-over",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1},\"x\":\"",
+        "repeat": "a",
+        "count": 16385,
+        "tail": "\"}"
+      },
+      {
+        "id": "bytes-over",
+        "http": 200,
+        "body": "{\"code\":0,\"data\":{\"isSendSuccess\":1}}",
+        "repeat": " ",
+        "count": 65500,
+        "tail": ""
       }
     ]
   },
@@ -363,6 +472,57 @@
       "server_id": "18446744073709551615"
     },
     "id-overflow": {
+      "outcome": "unknown"
+    },
+    "negative-zero": {
+      "outcome": "unknown"
+    },
+    "negative-item-zero": {
+      "outcome": "unknown"
+    },
+    "negative-target-zero": {
+      "outcome": "unknown"
+    },
+    "invalid-scalar": {
+      "outcome": "unknown"
+    },
+    "invalid-key": {
+      "outcome": "unknown"
+    },
+    "unicode-pair": {
+      "outcome": "accepted"
+    },
+    "duplicate-escape": {
+      "outcome": "unknown"
+    },
+    "depth-limit": {
+      "outcome": "accepted"
+    },
+    "nodes-limit": {
+      "outcome": "accepted"
+    },
+    "key-limit": {
+      "outcome": "accepted"
+    },
+    "string-limit": {
+      "outcome": "accepted"
+    },
+    "bytes-limit": {
+      "outcome": "accepted"
+    },
+    "depth-over": {
+      "outcome": "unknown"
+    },
+    "nodes-over": {
+      "outcome": "unknown"
+    },
+    "key-over": {
+      "outcome": "unknown"
+    },
+    "string-over": {
+      "outcome": "unknown"
+    },
+    "bytes-over": {
       "outcome": "unknown"
     }
   }
