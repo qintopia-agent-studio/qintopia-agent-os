@@ -3564,6 +3564,7 @@ class QiWeAdapter(BasePlatformAdapter):
         guid: str = "",
         is_group: bool = True,
     ) -> SendResult:
+        account = self.qiwe.guid
         if not is_group:
             guard_result = await self._ensure_direct_recipient_sendable(chat_id, guid=guid)
             if not guard_result.success:
@@ -3575,7 +3576,10 @@ class QiWeAdapter(BasePlatformAdapter):
             location_body = None
         text = _text(content) if location_body else self._location_text_fallback(content, location_card)
         # A caption belongs to the card. Never silently clamp it to a different message.
-        if text and len(text) > self.qiwe.max_reply_chars:
+        if account != self.qiwe.guid:
+            return SendResult(success=False, error="QiWe account changed", retryable=False,
+                              raw_response={"outcome": "not_submitted"})
+        if location_body is not None and text and len(text) > self.qiwe.max_reply_chars:
             return SendResult(success=False, error="QiWe caption exceeds limit", retryable=False,
                               raw_response={"outcome": "not_submitted"})
         try:
@@ -3597,8 +3601,9 @@ class QiWeAdapter(BasePlatformAdapter):
             return SendResult(success=False, error="QiWe location acceptance unknown", retryable=False,
                               raw_response={"outcome": "unknown"})
         if text_body is not None:
-            if len(text) > self.qiwe.max_reply_chars:
-                return SendResult(success=False, error="QiWe caption exceeds limit", retryable=False,
+            if account != self.qiwe.guid or len(text) > self.qiwe.max_reply_chars:
+                error = "QiWe account changed" if account != self.qiwe.guid else "QiWe caption exceeds limit"
+                return SendResult(success=False, error=error, retryable=False,
                                   raw_response={"location": location_result.raw_response,
                                                 "text": {"outcome": "not_submitted"}})
             text_result = await self._post_qiwe_body(text_body)
@@ -5078,6 +5083,11 @@ async def _handle_qiwe_voice_to_text(args: Dict[str, Any], **kwargs: Any) -> str
     )
 
 
+def _blocked_text_error(message: str, reason: str = "invalid_request") -> str:
+    return _tool_error(message, success=False, retryable=False,
+                       execution="blocked", outcome="not_submitted", reason=reason)
+
+
 def _text_tool_result(method: str, execution: str, outcome: str, reason: str,
                       *, has_reference: bool = False) -> str:
     # Expose the evidence category only. Never echo provider fields, dedupe keys or recipient IDs.
@@ -5150,30 +5160,31 @@ async def _handle_qiwe_send_direct_message(args: Dict[str, Any], **kwargs: Any) 
     idempotency_key = _text(args.get("idempotency_key"))
     purpose = _text(args.get("purpose"))
     if not recipient_user_id:
-        return _tool_error("recipient_user_id is required", success=False)
+        return _blocked_text_error("recipient_user_id is required")
     if not message:
-        return _tool_error("message is required", success=False)
+        return _blocked_text_error("message is required")
     if not idempotency_key:
-        return _tool_error("idempotency_key is required", success=False)
+        return _blocked_text_error("idempotency_key is required")
     if not purpose:
-        return _tool_error("purpose is required", success=False)
+        return _blocked_text_error("purpose is required")
     _, prior = _text_attempt("/msg/sendText", idempotency_key, _DIRECT_TOOL_SEEN)
     if prior:
         return prior
 
     adapter = QiWeAdapter(type("Config", (), {"extra": {}})())
     if adapter.qiwe.send_enabled and not AIOHTTP_AVAILABLE:
-        return _tool_error("aiohttp is not installed", success=False)
+        return _blocked_text_error("aiohttp is not installed", "transport_unavailable")
     if args.get("guid") and args["guid"] != adapter.qiwe.guid:
         return _text_tool_result("/msg/sendText", "blocked", "not_submitted", "account_mismatch")
     if (recipient_user_id != (args.get("recipient_user_id") or args.get("chat_id"))
             or message != args.get("message") or len(message) > adapter.qiwe.max_reply_chars):
         return _text_tool_result("/msg/sendText", "blocked", "not_submitted", "content_changed")
+    account = adapter.qiwe.guid
     try:
-        text_wire.validate_text_account(adapter.qiwe.guid)
+        text_wire.validate_text_account(account)
     except text_wire.InvalidTextRequest:
         return _text_tool_result("/msg/sendText", "blocked", "not_submitted", "invalid_request")
-    guard_result = await adapter._ensure_direct_recipient_sendable(recipient_user_id, guid=adapter.qiwe.guid)
+    guard_result = await adapter._ensure_direct_recipient_sendable(recipient_user_id, guid=account)
     authorization_error = await _space_turn_authorization_error(
         QIWE_SPACE_TURN_CAPABILITIES["direct_message"], current_speaker_target=recipient_user_id,
     )
@@ -5200,8 +5211,12 @@ async def _handle_qiwe_send_direct_message(args: Dict[str, Any], **kwargs: Any) 
             execution="blocked", outcome="not_submitted", reason="contact_guard",
             suggestedNextTool=suggestion,
         )
+    if adapter.qiwe.guid != account:
+        return _text_tool_result("/msg/sendText", "blocked", "not_submitted", "account_mismatch")
+    if len(message) > adapter.qiwe.max_reply_chars:
+        return _text_tool_result("/msg/sendText", "blocked", "not_submitted", "content_changed")
     try:
-        body = adapter._build_send_body(recipient_user_id, message, guid=adapter.qiwe.guid, is_group=False)
+        body = adapter._build_send_body(recipient_user_id, message, guid=account, is_group=False)
     except ValueError:
         return _text_tool_result("/msg/sendText", "blocked", "not_submitted", "invalid_request")
     return await _submit_text_tool(adapter, body, idempotency_key, _DIRECT_TOOL_SEEN,
@@ -5224,26 +5239,22 @@ async def _handle_qiwe_handoff_to_human(args: Dict[str, Any], **kwargs: Any) -> 
     original_content = _text(resolved_args.get("original_content"))
 
     if not chat_id:
-        return _tool_error("chat_id is required", success=False)
+        return _blocked_text_error("chat_id is required")
     if not message:
-        return _tool_error("message is required", success=False)
+        return _blocked_text_error("message is required")
     if not purpose:
-        return _tool_error("purpose is required", success=False)
+        return _blocked_text_error("purpose is required")
 
     adapter = QiWeAdapter(type("Config", (), {"extra": {}})())
     if adapter.qiwe.send_enabled and not AIOHTTP_AVAILABLE:
-        return _tool_error("aiohttp is not installed", success=False)
+        return _blocked_text_error("aiohttp is not installed", "transport_unavailable")
     if not adapter.qiwe.human_handoff_enabled:
-        return _tool_error("QiWe human handoff is disabled", success=False, retryable=False)
+        return _blocked_text_error("QiWe human handoff is disabled", "disabled")
 
     target = _resolve_human_handoff_target(adapter.qiwe, chat_id)
     support_user_id = _text(target.get("user_id"))
     if not support_user_id:
-        return _tool_error(
-            "no human handoff target configured for this group",
-            success=False,
-            retryable=False, execution="blocked", outcome="not_submitted", reason="missing_route",
-        )
+        return _blocked_text_error("no human handoff target configured for this group", "missing_route")
 
     resolved_args["support_user_id"] = support_user_id
     key = _human_handoff_tool_key(resolved_args)
