@@ -118,7 +118,7 @@ class _FakeQiweHandler(http.server.BaseHTTPRequestHandler):
                 self.connection.close()
                 return
 
-            response = b'{"code":0,"data":{"msgUniqueIdentifier":"synthetic-message-id"}}'
+            response = b'{"code":0,"data":{"isSendSuccess":1,"msgUniqueIdentifier":"synthetic-message-id"}}'
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(response)))
@@ -562,7 +562,7 @@ def _assert_fake_request(
         assert payload["method"] == "/msg/sendHyperText"
         params = payload["params"]
         assert params["toId"] == target_group_id
-        assert params["content"] == [{"type": "text", "text": brief_text}]
+        assert params["content"] == [{"subtype": 0, "text": brief_text}]
 
 
 @allure.epic("Agent OS 本地业务测试")

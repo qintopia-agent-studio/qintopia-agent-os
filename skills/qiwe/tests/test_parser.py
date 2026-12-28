@@ -8,7 +8,7 @@ import tempfile
 import time
 from types import ModuleType
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
@@ -56,6 +56,78 @@ from solitaire.parser import build_activity_record_from_fields, normalize_start_
 
 
 class TextDeliveryContractTests(unittest.TestCase):
+    def test_text_validation_stops_before_transport(self):
+        adapter = QiWeAdapter(type("Config", (), {"extra": {}})())
+        with patch.object(adapter, "_post_qiwe_body") as submit:
+            for invalid in ("bad\nguid", " g ", "\ud800"):
+                adapter.qiwe.guid = invalid
+                with self.assertRaises(ValueError):
+                    adapter._build_send_body("42", "通知")
+                attempt = asyncio.run(adapter.send("42", "通知", metadata={"chat_type": "group"}))
+                self.assertEqual(attempt.raw_response, {"outcome": "not_submitted"})
+            adapter.qiwe.guid = "configured"
+            self.assertEqual(adapter._build_send_body("42", "通知")["params"]["guid"], "configured")
+            result = asyncio.run(adapter.send("42", "bad\ud800", metadata={"chat_type": "group"}))
+            submit.assert_not_called()
+        self.assertFalse(result.success)
+        self.assertEqual(result.raw_response, {"outcome": "not_submitted"})
+        self.assertFalse(result.retryable)
+
+    def test_direct_tool_rejects_changed_request_before_contact_or_send(self):
+        args = {"recipient_user_id": "target", "message": "通知", "purpose": "notice",
+                "idempotency_key": "one-attempt"}
+        with patch.dict(os.environ, {"QIWE_GUID": "simulated", "QIWE_SEND_ENABLED": "true",
+                                     "QIWE_SPACE_TURN_POLICY_ENFORCEMENT_ENABLED": "0"}), \
+             patch.object(adapter_module, "AIOHTTP_AVAILABLE", True), \
+             patch.dict(_DIRECT_TOOL_SEEN, {}, clear=True), \
+             patch.object(QiWeAdapter, "_ensure_direct_recipient_sendable") as contact, \
+             patch.object(QiWeAdapter, "_post_qiwe_body") as post:
+            for change in ({"guid": "other"}, {"recipient_user_id": " target"},
+                           {"message": " 通知 "}, {"message": "文" * 100_000}):
+                result = json.loads(asyncio.run(_handle_qiwe_send_direct_message({**args, **change})))
+                self.assertFalse(result["success"])
+                self.assertEqual(result["outcome"], "not_submitted")
+            contact.assert_not_called()
+            post.assert_not_called()
+            self.assertFalse(_DIRECT_TOOL_SEEN)
+
+    def test_text_client_does_not_replay_redirects(self):
+        # The registered parser scenario has a simulated network boundary.
+        # Also run test_text_transport.py with the actual client on loopback.
+        sender = QiWeAdapter(type("Config", (), {"extra": {}})())
+        sender.qiwe.api_url, sender.qiwe.send_enabled, sender.qiwe.token = "http://simulated.invalid", True, "simulated"
+        raw = b'{"code":0,"data":{"isSendSuccess":1,"msgServerId":7}}'
+        for group in (True, False):
+            body = sender._build_send_body("42", "早安", guid="g", is_group=group)
+            for status, encoding, payload, accepted in (
+                (307, [], raw, False), (308, [], raw, False), (503, [], raw, False),
+                (200, ["gzip"], raw, False), (201, ["identity"], raw, True),
+                (200, [], raw.replace(b'"code":0', b'"code":1,"code":0'), False),
+                (200, [], raw + b" " * 65536, False),
+            ):
+                response = MagicMock(status=status)
+                response.headers.getall.return_value = encoding
+                response.content.iter_chunked.return_value.__aiter__.return_value = [payload[:7], payload[7:]]
+                with self.subTest(group=group, status=status, encoding=encoding), \
+                     patch.object(adapter_module, "ClientTimeout"), \
+                     patch.object(adapter_module, "ClientSession") as session:
+                    post = MagicMock()
+                    session.return_value.__aenter__.return_value.post = post
+                    post.return_value.__aenter__.return_value = response
+                    result = asyncio.run(sender._post_qiwe_body(body))
+                    post.assert_called_once()
+                    self.assertEqual(post.call_args.args, (sender.qiwe.api_url,))
+                    self.assertEqual(json.loads(post.call_args.kwargs["data"]), body)
+                    self.assertIs(post.call_args.kwargs["allow_redirects"], False)
+                    self.assertEqual(post.call_args.kwargs["headers"]["Accept-Encoding"], "identity")
+                    self.assertIs(session.call_args.kwargs["auto_decompress"], False)
+                    self.assertFalse(result.retryable)
+                    self.assertIs(result.success, accepted)
+                    if accepted:
+                        self.assertEqual(result.message_id, "7")
+                    else:
+                        self.assertEqual(result.raw_response, {"outcome": "unknown"})
+
     def test_shared_text_contract(self):
         from text_delivery import build_text_request, parse_text_response
 
@@ -1178,6 +1250,39 @@ class QiWeParserTests(unittest.TestCase):
         self.assertEqual(body["method"], "/msg/sendText")
         self.assertEqual(body["params"]["toId"], "7881303308049798")
         self.assertEqual(body["params"]["content"], "王羽 我发你一下")
+
+    def test_location_bundle_preflights_text_before_either_part(self):
+        card = {"title": "位置", "latitude": 30, "longitude": 105}
+        adapter = QiWeAdapter(type("Config", (), {"extra": {}})())
+        with patch.object(adapter, "_post_qiwe_body") as submit:
+            invalid = asyncio.run(adapter.send("42", "\ud800", metadata={"location_card": card, "chat_type": "group"}))
+            self.assertFalse(invalid.success)
+            self.assertEqual(invalid.raw_response, {"outcome": "not_submitted"})
+            submit.assert_not_called()
+
+            adapter.qiwe.send_enabled = True
+            for invalid_token in ("", "bad\nheader"):
+                adapter.qiwe.token = invalid_token
+                blocked = asyncio.run(adapter._send_location_bundle("42", "附文", card))
+                self.assertEqual(blocked.raw_response, {"outcome": "not_submitted"})
+                self.assertIn("QIWE_TOKEN", blocked.error)
+                submit.assert_not_called()
+            adapter.qiwe.token = "simulated"
+            submit.return_value = SendResult(success=False, error="connection lost", retryable=True)
+            unknown = asyncio.run(adapter._send_location_bundle("42", "附文", card))
+            self.assertEqual(unknown.raw_response, {"outcome": "unknown"})
+            self.assertFalse(unknown.retryable)
+            self.assertEqual(submit.await_count, 1)
+            self.assertEqual(submit.await_args.args[0]["method"], "/msg/sendLocation")
+
+            submit.reset_mock()
+            submit.side_effect = [SendResult(success=True, raw_response={"code": 0}),
+                                  SendResult(success=False, raw_response={"outcome": "unknown"})]
+            partial = asyncio.run(adapter._send_location_bundle("42", "附文", card))
+            self.assertFalse(partial.success)
+            self.assertFalse(partial.retryable)
+            self.assertEqual(partial.raw_response, {"location": {"code": 0}, "text": {"outcome": "unknown"}})
+            self.assertEqual(submit.await_count, 2)
 
     def test_group_location_fallback_strips_duplicate_sender_display_name(self) -> None:
         class RecordingAdapter(QiWeAdapter):
@@ -2441,7 +2546,8 @@ class QiWeParserTests(unittest.TestCase):
         finally:
             _DIRECT_TOOL_SEEN.clear()
 
-        self.assertTrue(payload["success"])
+        self.assertFalse(payload["success"])
+        self.assertEqual(payload["execution"], "simulated")
         self.assertEqual(payload["conversation_type"], "direct")
         authorize.assert_not_called()
 
@@ -3593,13 +3699,14 @@ class QiWeParserTests(unittest.TestCase):
                 )
             )
 
-            self.assertTrue(payload["success"])
-            self.assertEqual(payload["recipient_user_id"], "7881303308049798")
+            self.assertFalse(payload["success"])
+            self.assertEqual(payload["execution"], "simulated")
+            self.assertEqual(payload["outcome"], "not_submitted")
             self.assertEqual(payload["conversation_type"], "direct")
             self.assertEqual(payload["method"], "/msg/sendText")
-            self.assertEqual(payload["purpose"], "complaint_followup")
-            self.assertIs(payload["duplicate"], False)
-            self.assertEqual(payload["raw_response"], {"dryRun": True})
+            self.assertFalse(payload["duplicate"])
+            self.assertNotIn("raw_response", payload)
+            self.assertNotIn("recipient_user_id", payload)
         finally:
             os.environ.clear()
             os.environ.update(old_env)
@@ -3862,6 +3969,7 @@ class QiWeParserTests(unittest.TestCase):
                     )
                 )
             )
+            self.assertFalse(_DIRECT_TOOL_SEEN)
         finally:
             adapter_module.QiWeAdapter = original
             adapter_module.AIOHTTP_AVAILABLE = original_aiohttp_available
@@ -3870,39 +3978,181 @@ class QiWeParserTests(unittest.TestCase):
             _DIRECT_TOOL_SEEN.clear()
 
         self.assertIs(payload["success"], False)
-        self.assertEqual(payload["error"], "QiWe direct recipient was not found in external contacts")
-        suggestion = payload["raw_response"]["suggestedNextTool"]
+        self.assertEqual(payload["reason"], "contact_guard")
+        self.assertEqual(payload["execution"], "blocked")
+        self.assertEqual(payload["outcome"], "not_submitted")
+        self.assertNotIn("raw_response", payload)
+        suggestion = payload["suggestedNextTool"]
         self.assertEqual(suggestion["name"], "qiwe_request_direct_contact")
         self.assertEqual(suggestion["mode"], "room_member")
-        self.assertEqual(suggestion["user_id"], "7881302006036777")
-        self.assertEqual(suggestion["room_id"], "10789255155259073")
-        self.assertEqual(suggestion["purpose"], "complaint_followup")
+        self.assertNotIn("user_id", suggestion)
+        self.assertNotIn("room_id", suggestion)
         self.assertIs(suggestion["requiresApproval"], True)
 
-    def test_direct_message_tool_is_idempotent(self) -> None:
-        old_env = dict(os.environ)
-        args = {
-            "recipient_user_id": "7881303308049798",
-            "message": "投诉处理结果已确认。",
-            "idempotency_key": "complaint-direct-duplicate",
-            "purpose": "complaint_resolution",
-        }
-        try:
-            os.environ["QIWE_SEND_ENABLED"] = "false"
-            os.environ["QIWE_TOKEN"] = "test-token"
-            _DIRECT_TOOL_SEEN.clear()
+    def test_direct_tool_releases_only_proven_non_submissions(self):
+        args = {"recipient_user_id": "target", "message": "通知", "purpose": "notice"}
+        for enabled, token, expected in (("false", "", "simulated"), ("true", "", "blocked"),
+                                         ("true", "bad\nheader", "blocked"), ("true", "bad\rheader", "blocked")):
+            with self.subTest(expected=expected, token=token), \
+                 patch.dict(os.environ, {"QIWE_SEND_ENABLED": enabled, "QIWE_TOKEN": token,
+                                         "QIWE_SPACE_TURN_POLICY_ENFORCEMENT_ENABLED": "0"}), \
+                 patch.object(adapter_module, "AIOHTTP_AVAILABLE", True), \
+                 patch.dict(_DIRECT_TOOL_SEEN, {}, clear=True), \
+                 patch.object(QiWeAdapter, "_ensure_direct_recipient_sendable", return_value=SendResult(success=True)), \
+                 patch.object(QiWeAdapter, "_submit_text", return_value=SendResult(
+                     success=True, raw_response={"code": 0, "data": {"isSendSuccess": 1}})) as post:
+                def invoke():
+                    return json.loads(asyncio.run(_handle_qiwe_send_direct_message(
+                        dict(args, idempotency_key="approved-attempt"))))
 
+                first = invoke()
+                self.assertFalse(first["success"])
+                self.assertEqual(first["execution"], expected)
+                self.assertEqual(first["outcome"], "not_submitted")
+                self.assertFalse(_DIRECT_TOOL_SEEN)
+                post.assert_not_called()
+                os.environ.update(QIWE_SEND_ENABLED="true", QIWE_TOKEN="simulated")
+                self.assertTrue(invoke()["success"])
+                duplicate = invoke()
+                self.assertTrue(duplicate["duplicate"])
+                self.assertFalse(duplicate["success"])
+                self.assertEqual(duplicate["outcome"], "unknown")
+                post.assert_awaited_once()
+
+    def test_text_connection_failure_precedes_submission(self):
+        class ConnectionSetupError(Exception):
+            pass
+
+        sender = QiWeAdapter(type("Config", (), {"extra": {}})())
+        sender.qiwe.send_enabled, sender.qiwe.token = True, "simulated"
+        for group in (True, False):
+            body = sender._build_send_body("42", "早安", guid="g", is_group=group)
+            for error, outcome in ((ConnectionSetupError(), "not_submitted"), (TimeoutError(), "unknown")):
+                with self.subTest(group=group, outcome=outcome), \
+                     patch.object(adapter_module, "_PRE_CONNECT_ERRORS", (ConnectionSetupError,)), \
+                     patch.object(adapter_module, "ClientTimeout"), \
+                     patch.object(adapter_module, "ClientSession") as session:
+                    post = MagicMock()
+                    session.return_value.__aenter__.return_value.post = post
+                    post.return_value.__aenter__.side_effect = error
+                    result = asyncio.run(sender._post_qiwe_body(body))
+                    post.assert_called_once()
+                    self.assertFalse(result.success)
+                    self.assertFalse(result.retryable)
+                    self.assertEqual(result.raw_response, {"outcome": outcome})
+
+    def test_direct_tool_prior_unknown_precedes_later_contact_failure(self):
+        args = {"recipient_user_id": "target", "message": "通知", "purpose": "notice",
+                "idempotency_key": "one-attempt"}
+        with patch.dict(os.environ, {"QIWE_SEND_ENABLED": "true", "QIWE_SPACE_TURN_POLICY_ENFORCEMENT_ENABLED": "0"}), \
+             patch.object(adapter_module, "AIOHTTP_AVAILABLE", True), \
+             patch.dict(_DIRECT_TOOL_SEEN, {}, clear=True), \
+             patch.object(QiWeAdapter, "_ensure_direct_recipient_sendable",
+                          side_effect=[SendResult(success=True), SendResult(success=False)]) as contact, \
+             patch.object(QiWeAdapter, "_post_qiwe_body", side_effect=TimeoutError()) as post:
             first = json.loads(asyncio.run(_handle_qiwe_send_direct_message(args)))
             second = json.loads(asyncio.run(_handle_qiwe_send_direct_message(args)))
-        finally:
-            os.environ.clear()
-            os.environ.update(old_env)
-            _DIRECT_TOOL_SEEN.clear()
+            self.assertEqual(first["outcome"], "unknown")
+            self.assertEqual(second["execution"], "duplicate")
+            self.assertEqual(second["outcome"], "unknown")
+            self.assertNotIn("suggestedNextTool", second)
+            contact.assert_awaited_once()
+            post.assert_awaited_once()
 
-        self.assertIs(first["success"], True)
-        self.assertIs(first["duplicate"], False)
-        self.assertIs(second["success"], True)
-        self.assertIs(second["duplicate"], True)
+    def test_direct_tool_in_flight_cannot_expire_or_replay(self):
+        async def run():
+            started, finish = asyncio.Event(), asyncio.Event()
+            calls = []
+            args = {"recipient_user_id": "target", "message": "通知", "purpose": "notice",
+                    "idempotency_key": "stable"}
+
+            async def submit(self, body):
+                calls.append(body)
+                started.set()
+                await finish.wait()
+                return SendResult(success=True, raw_response={
+                    "code": 0, "data": {"isSendSuccess": 1, "msgServerId": 42}})
+
+            with patch.dict(os.environ, {"QIWE_SEND_ENABLED": "true", "QIWE_SPACE_TURN_POLICY_ENFORCEMENT_ENABLED": "0"}), \
+                 patch.object(adapter_module, "AIOHTTP_AVAILABLE", True), \
+                 patch.dict(_DIRECT_TOOL_SEEN, {}, clear=True), \
+                 patch.object(QiWeAdapter, "_ensure_direct_recipient_sendable", return_value=SendResult(success=True)), \
+                 patch.object(QiWeAdapter, "_post_qiwe_body", submit), \
+                 patch.object(adapter_module, "time", wraps=adapter_module.time) as clock:
+                clock.monotonic.return_value = 10.0
+                task = asyncio.create_task(_handle_qiwe_send_direct_message(args))
+                await asyncio.wait_for(started.wait(), timeout=2)
+                clock.monotonic.return_value += 10**12
+                second = json.loads(await asyncio.wait_for(_handle_qiwe_send_direct_message(args), timeout=2))
+                finish.set()
+                first = json.loads(await task)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(second["execution"], "duplicate")
+                self.assertFalse(second["success"])
+                self.assertEqual(first["outcome"], "accepted")
+                self.assertTrue(first["has_reference"])
+                self.assertNotIn("msgServerId", str(first))
+
+        asyncio.run(run())
+
+    def test_direct_tool_unknown_is_not_retried_or_exposed(self):
+        args = {"recipient_user_id": "target", "message": "已批准的通知",
+                "purpose": "notice", "idempotency_key": "attempt-42"}
+        calls = []
+
+        class RecordingAdapter(QiWeAdapter):
+            async def _ensure_direct_recipient_sendable(self, user_id, *, guid=""):
+                return SendResult(success=True)
+
+            async def _post_qiwe_body(self, body):
+                calls.append(body)
+                return SendResult(success=True, raw_response={"code": 0, "msg": "private",
+                                  "data": {"msgUniqueIdentifier": "private-id"}})
+
+        env = {"QIWE_SEND_ENABLED": "true", "QIWE_GUID": "g", "QIWE_SPACE_TURN_POLICY_ENFORCEMENT_ENABLED": "0"}
+        with patch.dict(os.environ, env), patch.dict(_DIRECT_TOOL_SEEN, {}, clear=True), \
+             patch.object(adapter_module, "AIOHTTP_AVAILABLE", True), \
+             patch.object(adapter_module, "QiWeAdapter", RecordingAdapter):
+            first = json.loads(asyncio.run(_handle_qiwe_send_direct_message(args)))
+            second = json.loads(asyncio.run(_handle_qiwe_send_direct_message(args)))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(first["execution"], "attempted")
+        self.assertEqual(second["execution"], "duplicate")
+        for result in (first, second):
+            self.assertFalse(result["success"])
+            self.assertFalse(result["retryable"])
+            self.assertEqual(result["outcome"], "unknown")
+            self.assertNotIn("private", str(result))
+            self.assertNotIn("attempt-42", str(result))
+            self.assertNotIn("target", str(result))
+
+    def test_direct_tool_rechecks_policy_after_contact_lookup(self):
+        args = {"recipient_user_id": "target", "message": "测试", "purpose": "notice",
+                "idempotency_key": "one-attempt"}
+        denied = json.dumps({"success": False, "authorized": False})
+        env = {"QIWE_SEND_ENABLED": "true", "HERMES_SESSION_CHAT_ID": "room", "HERMES_SESSION_USER_ID": "target"}
+        for contact in (True, False):
+            revoked = False
+
+            async def lookup(*args, **kwargs):
+                nonlocal revoked
+                revoked = True
+                return SendResult(success=contact)
+
+            def authorize(*args, **kwargs):
+                return denied if revoked else None
+
+            with self.subTest(contact=contact), patch.dict(os.environ, env), \
+                 patch.object(adapter_module, "AIOHTTP_AVAILABLE", True), \
+                 patch.dict(_DIRECT_TOOL_SEEN, {}, clear=True), \
+                 patch.object(adapter_module, "_space_turn_authorization_error", side_effect=authorize), \
+                 patch.object(QiWeAdapter, "_ensure_direct_recipient_sendable", side_effect=lookup) as guard, \
+                 patch.object(QiWeAdapter, "_post_qiwe_body") as post:
+                result = json.loads(asyncio.run(_handle_qiwe_send_direct_message(args)))
+                guard.assert_awaited_once()
+                self.assertEqual(result, json.loads(denied))
+                self.assertFalse(_DIRECT_TOOL_SEEN)
+                post.assert_not_called()
 
     def test_contact_request_tool_room_member_calls_add_room_contact(self) -> None:
         calls = []
@@ -5584,7 +5834,7 @@ class QiWeParserTests(unittest.TestCase):
 
         async def send_func(group_id, text, source_message_ref=None):
             calls.append((group_id, text, source_message_ref))
-            return SendResult(success=True, message_id="reminder-1")
+            return SendResult(success=True, message_id="reminder-1", raw_response={"code": 0, "data": {"isSendSuccess": 1}})
 
         with tempfile.TemporaryDirectory() as tmp:
             service = ActivityService(ActivityRepository(tmp), FeishuActivityWriter(FeishuActivityMapping()), FakeSolitaireContentParser())
@@ -5621,7 +5871,7 @@ class QiWeParserTests(unittest.TestCase):
                 self.assertEqual(job["attempt_count"], 1)
                 self.assertIn("sending_at", job)
                 self.assertIn("last_attempt_at", job)
-                return SendResult(success=True, message_id="reminder-1")
+                return SendResult(success=True, message_id="reminder-1", raw_response={"code": 0, "data": {"isSendSuccess": 1}})
 
             worker = ReminderWorker(ReminderWorkerConfig(enabled=True, dry_run=False), service, send_func)
             result = asyncio.run(worker.run_once(datetime(2026, 6, 11, 15, 30, tzinfo=timezone.utc)))

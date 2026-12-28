@@ -42,7 +42,7 @@ class ReplyReminderTests(unittest.IsolatedAsyncioTestCase):
         self.complete = AsyncMock()
         self.service.content_parser = HermesSolitaireContentParser(SimpleNamespace(acomplete=self.complete))
         self.enterContext(patch.object(self.service, 'schedule_feishu_sync'))
-        self.adapter.send = AsyncMock(return_value=SimpleNamespace(success=True, message_id='simulated-send'))
+        self.adapter.send = AsyncMock(return_value=SimpleNamespace(success=True, message_id="simulated-send", raw_response={"code": 0, "data": {"isSendSuccess": 1}}))
 
     def event(self, token=APPROX, *, minute=0, group=GROUP, author='simulated-author', created=CREATED,
               body=None, clock='', reply='今晚读书会，一起来吧！', date='今晚', name='模拟甲'):

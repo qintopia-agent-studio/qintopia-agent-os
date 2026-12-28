@@ -463,7 +463,7 @@ class ReminderLifecycleTests(unittest.TestCase):
         calls = []
         async def send(*args, **kwargs):
             calls.append(args)
-            return SimpleNamespace(success=True, message_id="synthetic")
+            return SimpleNamespace(success=True, message_id="simulated", raw_response={"code": 0, "data": {"isSendSuccess": 1}})
         worker = self.worker(send)
         self.assertEqual(asyncio.run(worker.run_once(DUE - timedelta(seconds=1))).scanned, 0)
         self.assertEqual(asyncio.run(worker.run_once(DUE)).sent, 1)

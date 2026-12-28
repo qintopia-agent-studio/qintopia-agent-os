@@ -2,6 +2,9 @@
 
 Status: adopting source snapshot
 
+[文字投递契约](docs/text-delivery.md)
+约定群文字与私聊请求、平台受理依据、工具的有限回执和禁止重发的情况。
+
 二花的[私聊管理](../person-foundation/README.md#二花私聊管理)默认关闭。启用后，普通私聊交给 Hermes 选择工具。
 
 插件并行核对通道、会话、发信人、接收账号、设备与平台消息标识。模型不能传入来源身份、原始回调或确认凭据。

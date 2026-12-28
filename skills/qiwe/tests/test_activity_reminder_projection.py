@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import adapter
 from solitaire.activity_service import ActivityService
 from solitaire.feishu_writer import FeishuActivityMapping, FeishuActivityWriter, FeishuWriteResult
 from solitaire.parser import ActivityRecord
@@ -36,7 +37,7 @@ class ReminderProjectionTests(unittest.IsolatedAsyncioTestCase):
         mapping = FeishuActivityMapping(enabled=True, fields={"activity_id": "活动ID", AT: "活动前提醒时间", STATUS: "活动前提醒状态"},
                                         field_types={AT: "datetime"})
         self.service = ActivityService(self.repo, FeishuActivityWriter(mapping))
-        self.send = AsyncMock(return_value=SimpleNamespace(success=True, message_id="simulated-send"))
+        self.send = AsyncMock(return_value=SimpleNamespace(success=True, message_id="simulated-send", raw_response={"code": 0, "data": {"isSendSuccess": 1}}))
         self.worker = ReminderWorker(ReminderWorkerConfig(enabled=True, dry_run=False), self.service, self.send)
 
     def project(self):
@@ -57,10 +58,54 @@ class ReminderProjectionTests(unittest.IsolatedAsyncioTestCase):
         self.send.assert_awaited_once()
         self.assertEqual(self.project()[STATUS], "已发送")
 
+    @unittest.skipUnless(adapter.AIOHTTP_AVAILABLE, "requires aiohttp for loopback transport")
+    async def test_gateway_receipt_reaches_internal_attempt_and_ledger(self):
+        from aiohttp import web
+
+        calls = []
+
+        async def receive(request):
+            calls.append((await request.json())["params"]["toId"])
+            return web.json_response({"code": 0, "data": {"isSendSuccess": 1, "msgServerId": 734}})
+
+        app = web.Application()
+        app.router.add_post("/simulated", receive)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        self.addAsyncCleanup(runner.cleanup)
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        gateway = adapter.QiWeAdapter(type("Config", (), {"extra": {}})())
+        gateway.qiwe.api_url = f"http://127.0.0.1:{runner.addresses[0][1]}/simulated"
+        gateway.qiwe.send_enabled, gateway.qiwe.token = True, "simulated"
+        self.service.upsert_activity(self.activity)
+        self.worker.send_func = gateway._send_activity_reminder
+        with patch.object(self.service, "schedule_feishu_sync"):
+            self.assertEqual((await self.worker.run_once(DUE)).sent, 1)
+            self.assertEqual((await self.worker.run_once(DUE)).scanned, 0)
+        self.assertEqual(calls, ["simulated-room"])
+        ledger = json.loads((self.logs / "reminders.json").read_text())
+        saved = next(iter(ledger.values()))["send_result"]
+        self.assertEqual(saved["message_id"], "734")
+        self.assertEqual(saved["outcome"], "accepted")
+        self.assertEqual(json.loads((self.logs / "reminder_sends.jsonl").read_text())["result"], saved)
+
+    async def test_local_refusal_is_recorded_separately_without_replay(self):
+        self.service.upsert_activity(self.activity)
+        self.send.return_value = SimpleNamespace(success=False, raw_response={"outcome": "not_submitted"})
+        self.assertEqual((await self.worker.run_once(DUE)).failed, 1)
+        ledger = json.loads((self.logs / "reminders.json").read_text())
+        self.assertEqual(next(iter(ledger.values()))["send_result"]["outcome"], "not_submitted")
+        self.assertNotIn(STATUS, self.project())
+        self.assertEqual((await self.worker.run_once(DUE)).scanned, 0)
+        self.send.assert_awaited_once()
+
     async def test_unknown_and_malformed_ack_preserve_no_status_and_never_replay(self):
         for i, response in enumerate([None, SimpleNamespace(success="false"), SimpleNamespace(success=True, dry_run=True),
                                       SimpleNamespace(success=True, raw_response={"dryRun": True}),
                                       SimpleNamespace(success=True, raw_response={"skipped": "NO_REPLY"}),
+                                      SimpleNamespace(success=True, message_id="only"),
+                                      SimpleNamespace(success=True, raw_response={"code": 0, "data":{"msgServerId": 123}}),
+                                      SimpleNamespace(success=True, raw_response={"code": 0, "data":{"isSendSuccess": 1, "toId":"other"}}),
                                       SimpleNamespace(success=True, raw_response={"code": 0}),
                                       SimpleNamespace(success=True, raw_response={"code": 0, "data": [{"isSendSuccess": 0}]}),
                                       TimeoutError("simulated lost response")]):

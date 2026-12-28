@@ -11,7 +11,9 @@
 use std::collections::BTreeSet;
 
 use anyhow::{anyhow, bail, Context, Result};
-use serde::{Deserialize, Serialize};
+#[cfg(all(test, feature = "postgres-integration-tests"))]
+use serde::Deserialize;
+use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{postgres::PgPool, Row};
@@ -32,9 +34,7 @@ const WORK_ITEM_TYPE: &str = "group_message_request";
 const CAPABILITY_KEY: &str = "erhua.send_group_message";
 const WORKFLOW_TYPE: &str = "text_activity_announcement";
 const ARTIFACT_TYPE: &str = "text_announcement";
-const SEND_METHOD: &str = "/msg/sendHyperText";
 const MAX_SEND_ATTEMPTS: i32 = 3;
-const MAX_JSON_RESPONSE_BYTES: usize = 64 * 1024;
 #[cfg(any(feature = "qiwe-staging-adapter", feature = "qiwe-production-adapter"))]
 const PRODUCTION_APPROVAL_ENV: &str = "QINTOPIA_QIWE_TEXT_SEND_PRODUCTION_APPROVAL";
 #[cfg(any(feature = "qiwe-staging-adapter", feature = "qiwe-production-adapter"))]
@@ -127,46 +127,16 @@ impl Drop for AdapterConfig {
     }
 }
 
-#[derive(Serialize)]
-struct ApiRequest<T> {
-    method: &'static str,
-    params: T,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SendTextParams<'a> {
-    guid: &'a str,
-    #[serde(rename = "toId")]
-    to_id: &'a str,
-    #[serde(rename = "isNoNeedRead")]
-    is_no_need_read: bool,
-    content: Vec<HyperTextSegment<'a>>,
-}
-
-#[derive(Serialize)]
-struct HyperTextSegment<'a> {
-    #[serde(rename = "type")]
-    segment_type: &'static str,
-    text: &'a str,
-}
-
-#[derive(Deserialize)]
-struct ApiResponse {
-    code: Option<i64>,
-    data: Option<Value>,
-    msg: Option<String>,
-}
-
-enum SendOutcome {
+#[derive(Debug)]
+pub(crate) enum SendOutcome {
     Sent {
         response_summary: Value,
     },
     FailedBeforeSend {
-        reason: &'static str,
+        failure_code: &'static str,
     },
     Ambiguous {
-        reason: &'static str,
+        failure_code: &'static str,
         response_summary: Option<Value>,
     },
 }
@@ -344,7 +314,9 @@ async fn run_apply_core(
                 &plan,
             )
         }
-        SendOutcome::FailedBeforeSend { reason } => {
+        SendOutcome::FailedBeforeSend {
+            failure_code: reason,
+        } => {
             record_failed(&mut tx, &work_item, reason, None).await?;
             report_from_plan(
                 ReportStatus {
@@ -360,7 +332,7 @@ async fn run_apply_core(
             )
         }
         SendOutcome::Ambiguous {
-            reason,
+            failure_code: reason,
             response_summary,
         } => {
             record_ambiguous(&mut tx, &work_item, reason, response_summary).await?;
@@ -580,46 +552,100 @@ fn request_send_text_with(
     plan: &TextSendPlan,
     client: &HttpClient,
 ) -> SendOutcome {
-    let body =
-        match build_send_text_request(&config.guid, &plan.target_group_id, &plan.message_text) {
-            Ok(body) => Zeroizing::new(body),
-            Err(_) => {
-                return SendOutcome::FailedBeforeSend {
-                    reason: "send_text_request_build",
-                }
-            }
-        };
-    let response = match client.request(
-        "POST",
+    send_group_text(
         &config.api_url,
+        &config.token,
+        &config.guid,
+        &plan.target_group_id,
+        &plan.message_text,
+        client,
+    )
+}
+
+#[cfg(any(
+    test,
+    feature = "qiwe-staging-adapter",
+    feature = "qiwe-production-adapter"
+))]
+pub(crate) fn send_group_text(
+    url: &Url,
+    token: &str,
+    guid: &str,
+    target: &str,
+    text: &str,
+    client: &HttpClient,
+) -> SendOutcome {
+    let Ok(body) = crate::qiwe_text_protocol::text_request(guid, target, text, true) else {
+        return SendOutcome::FailedBeforeSend {
+            failure_code: "qiwe_text_request_build_failed",
+        };
+    };
+    let body = Zeroizing::new(body);
+    match client.request(
+        "POST",
+        url,
         &[
             ("Content-Type", "application/json".to_string()),
             ("Accept", "application/json".to_string()),
-            ("x-qiwei-token", config.token.clone()),
+            ("Accept-Encoding", "identity".to_string()),
+            ("x-qiwei-token", token.to_owned()),
         ],
         &body,
-        MAX_JSON_RESPONSE_BYTES,
+        crate::qiwe_text_protocol::MAX_RESPONSE_BYTES,
     ) {
-        Ok(response) => response,
-        Err(error) => {
-            if error.request_may_have_been_sent() {
-                return SendOutcome::Ambiguous {
-                    reason: "http_request_after_send",
-                    response_summary: None,
-                };
-            }
-            return SendOutcome::FailedBeforeSend {
-                reason: "http_request_not_sent",
-            };
-        }
-    };
-    if !(200..300).contains(&response.status) {
+        Ok(response) => classify_send_response(&response, guid, target),
+        Err(error) if error.request_may_have_been_sent() => SendOutcome::Ambiguous {
+            failure_code: "qiwe_text_transport_ambiguous",
+            response_summary: None,
+        },
+        Err(_) => SendOutcome::FailedBeforeSend {
+            failure_code: "qiwe_text_transport_not_sent",
+        },
+    }
+}
+
+#[cfg(any(
+    test,
+    feature = "qiwe-staging-adapter",
+    feature = "qiwe-production-adapter"
+))]
+pub(crate) fn classify_send_response(
+    response: &crate::bounded_http::HttpResponse,
+    guid: &str,
+    target: &str,
+) -> SendOutcome {
+    use crate::qiwe_text_protocol::{parse_text_response, Unconfirmed};
+    if response
+        .headers
+        .get("content-encoding")
+        .is_some_and(|encoding| !encoding.eq_ignore_ascii_case("identity"))
+    {
         return SendOutcome::Ambiguous {
-            reason: "http_status",
-            response_summary: Some(json!({"status": response.status})),
+            failure_code: "qiwe_text_response_parse_ambiguous",
+            response_summary: None,
         };
     }
-    parse_send_text_response(&response.body)
+    match parse_text_response(response.status, &response.body, guid, target) {
+        Ok(receipt) => SendOutcome::Sent {
+            response_summary: json!({
+                "code": 0, "qiwe_code": 0, "outcome": "accepted",
+                "message_id_present": receipt.unique_id.is_some(),
+                "server_id_present": receipt.server_id.is_some(),
+            }),
+        },
+        Err(Unconfirmed::Http) => SendOutcome::Ambiguous {
+            failure_code: "qiwe_text_http_status_ambiguous",
+            response_summary: Some(json!({"status":response.status})),
+        },
+        Err(Unconfirmed::Invalid) => SendOutcome::Ambiguous {
+            failure_code: "qiwe_text_response_parse_ambiguous",
+            response_summary: None,
+        },
+        Err(Unconfirmed::Unverified(code)) => SendOutcome::Ambiguous {
+            failure_code: "qiwe_text_business_response_ambiguous",
+            response_summary: Some(json!({"code": code, "outcome": "unknown"})),
+        },
+    }
 }
 
 #[cfg(not(any(
@@ -633,63 +659,7 @@ fn request_send_text_with(
     _client: &(),
 ) -> SendOutcome {
     SendOutcome::FailedBeforeSend {
-        reason: "qiwe_text_adapter_not_compiled",
-    }
-}
-
-fn build_send_text_request(
-    guid: &str,
-    target_group_id: &str,
-    message_text: &str,
-) -> Result<Vec<u8>> {
-    let guid = guid.trim();
-    let target_group_id = target_group_id.trim();
-    let message_text = message_text.trim();
-    if guid.is_empty() || target_group_id.is_empty() || message_text.is_empty() {
-        bail!("QiWe text-send request requires guid, target_group_id, and message_text");
-    }
-    if contains_control(guid) || contains_control(target_group_id) || contains_control(message_text)
-    {
-        bail!("QiWe text-send request contains control characters");
-    }
-    Ok(serde_json::to_vec(&ApiRequest {
-        method: SEND_METHOD,
-        params: SendTextParams {
-            guid,
-            to_id: target_group_id,
-            is_no_need_read: false,
-            content: vec![HyperTextSegment {
-                segment_type: "text",
-                text: message_text,
-            }],
-        },
-    })?)
-}
-
-fn parse_send_text_response(body: &[u8]) -> SendOutcome {
-    if body.len() > MAX_JSON_RESPONSE_BYTES {
-        return SendOutcome::Ambiguous {
-            reason: "response_too_large",
-            response_summary: None,
-        };
-    }
-    let Ok(response) = serde_json::from_slice::<ApiResponse>(body) else {
-        return SendOutcome::Ambiguous {
-            reason: "invalid_json",
-            response_summary: None,
-        };
-    };
-    let code = response.code.unwrap_or(-1);
-    let summary = safe_response_summary(code, response.msg.as_deref(), response.data.as_ref());
-    if matches!(code, 0 | 200) {
-        SendOutcome::Sent {
-            response_summary: summary,
-        }
-    } else {
-        SendOutcome::Ambiguous {
-            reason: "business_response",
-            response_summary: Some(summary),
-        }
+        failure_code: "qiwe_text_adapter_not_compiled",
     }
 }
 
@@ -1054,17 +1024,6 @@ fn trim_error(value: &str) -> String {
     text
 }
 
-fn safe_response_summary(code: i64, msg: Option<&str>, data: Option<&Value>) -> Value {
-    let message = data
-        .and_then(|data| data.get("msgUniqueIdentifier"))
-        .and_then(Value::as_str);
-    json!({
-        "qiwe_code": code,
-        "qiwe_msg": msg.unwrap_or_default(),
-        "message_id_present": message.map(|value| !value.is_empty()).unwrap_or(false),
-    })
-}
-
 fn sha256_hex(value: &str) -> String {
     format!("sha256:{:x}", Sha256::digest(value.as_bytes()))
 }
@@ -1072,12 +1031,6 @@ fn sha256_hex(value: &str) -> String {
 fn database_hash_matches(database_url: &str, expected: &str) -> bool {
     let actual = sha256_hex(database_url);
     expected == actual || actual.strip_prefix("sha256:") == Some(expected)
-}
-
-fn contains_control(value: &str) -> bool {
-    value
-        .chars()
-        .any(|character| character.is_control() && character != '\n' && character != '\t')
 }
 
 fn env_flag(name: &str) -> Result<bool> {
@@ -1334,13 +1287,18 @@ mod tests {
 
     #[test]
     fn build_send_text_request_uses_hypertext_group_shape() {
-        let body = build_send_text_request("guid-1", "group-1", "早上好，二花早报来啦。")
-            .expect("request builds");
+        let body = crate::qiwe_text_protocol::text_request(
+            "guid-1",
+            "group-1",
+            "早上好，二花早报来啦。",
+            true,
+        )
+        .expect("request builds");
         let value: Value = serde_json::from_slice(&body).expect("request parses");
-        assert_eq!(value["method"], SEND_METHOD);
+        assert_eq!(value["method"], "/msg/sendHyperText");
         assert_eq!(value["params"]["guid"], "guid-1");
         assert_eq!(value["params"]["toId"], "group-1");
-        assert_eq!(value["params"]["content"][0]["type"], "text");
+        assert_eq!(value["params"]["content"][0]["subtype"], 0);
         assert_eq!(
             value["params"]["content"][0]["text"],
             "早上好，二花早报来啦。"
@@ -1378,16 +1336,111 @@ mod tests {
     }
 
     #[test]
-    fn parse_send_text_response_requires_success_code() {
-        match parse_send_text_response(br#"{"code":0,"data":{"msgUniqueIdentifier":"m1"}}"#) {
-            SendOutcome::Sent { response_summary } => {
-                assert_eq!(response_summary["message_id_present"], true);
-            }
-            _ => panic!("code 0 should be sent"),
+    fn text_receipts_are_bound_to_the_actual_target_and_redacted() {
+        let result = |body: &[u8]| {
+            classify_send_response(
+                &crate::bounded_http::HttpResponse {
+                    status: 200,
+                    headers: Default::default(),
+                    body: body.to_vec(),
+                },
+                "guid-1",
+                "group-1",
+            )
+        };
+        let SendOutcome::Sent { response_summary } = result(br#"{"code":0,"msg":"private","data":{"isSendSuccess":1,"msgUniqueIdentifier":"m1","toId":"group-1"}}"#)
+        else {panic!("confirmed reply must be accepted")};
+        assert_eq!(response_summary["message_id_present"], true);
+        assert!(!response_summary.to_string().contains("private"));
+        assert!(!response_summary.to_string().contains("m1"));
+        for body in [
+            br#"{"code":0,"data":{"msgUniqueIdentifier":"m1"}}"#.as_slice(),
+            br#"{"code":0,"data":{"isSendSuccess":1,"toId":"group-2"}}"#,
+            br#"{"code":0,"guid":"other","data":{"isSendSuccess":1}}"#,
+            br#"{"code":500,"msg":"maybe failed"}"#,
+        ] {
+            assert!(matches!(result(body), SendOutcome::Ambiguous { .. }));
         }
-        match parse_send_text_response(br#"{"code":500,"msg":"maybe failed"}"#) {
-            SendOutcome::Ambiguous { .. } => {}
-            _ => panic!("non-success code should be ambiguous"),
+    }
+    #[test]
+    fn encoded_text_receipts_cannot_prove_acceptance() {
+        let response = crate::bounded_http::HttpResponse {
+            status: 200,
+            headers: [("content-encoding".to_string(), "gzip".to_string())].into(),
+            body: br#"{"code":0,"data":{"isSendSuccess":1}}"#.to_vec(),
+        };
+        assert!(matches!(
+            classify_send_response(&response, "g", "42"),
+            SendOutcome::Ambiguous { .. }
+        ));
+    }
+
+    #[test]
+    fn text_redirect_cannot_forward_the_request() {
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            net::TcpListener,
+            time::Duration,
+        };
+
+        for status in [307, 308] {
+            let entry = TcpListener::bind("127.0.0.1:0").unwrap();
+            let target = TcpListener::bind("127.0.0.1:0").unwrap();
+            target.set_nonblocking(true).unwrap();
+            let url = Url::parse(&format!("http://{}/send", entry.local_addr().unwrap())).unwrap();
+            let other = target.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                entry.set_nonblocking(true).unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match entry.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                && std::time::Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("expected initial QiWe request: {error}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut size = 0usize;
+                for line in reader.by_ref().lines() {
+                    let header = line.unwrap();
+                    if header.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = header.strip_prefix("Content-Length: ") {
+                        size = value.parse().unwrap();
+                    }
+                }
+                let mut body = vec![0u8; size];
+                reader.read_exact(&mut body).unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(
+                    request["params"]["content"],
+                    json!([{"subtype":0,"text":"hello"}])
+                );
+                write!(stream,"HTTP/1.1 {status} Redirect\r\nLocation: http://{other}/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            });
+            let client = HttpClient::test_only_with_timeout(Duration::from_secs(2));
+            let outcome = send_group_text(&url, "simulated", "guid", "group", "hello", &client);
+            server.join().unwrap();
+            assert!(matches!(
+                outcome,
+                SendOutcome::Ambiguous {
+                    failure_code: "qiwe_text_http_status_ambiguous",
+                    ..
+                }
+            ));
+            assert_eq!(
+                target.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
         }
     }
 

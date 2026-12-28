@@ -15,6 +15,25 @@ TEXT_METHODS = ("/msg/sendText", "/msg/sendHyperText")
 MAX_RESPONSE_BYTES = 65_536
 
 
+class InvalidTextRequest(ValueError):
+    """Request validation failed before transport."""
+
+
+def _validate_identifier(value: Any) -> None:
+    if (not isinstance(value, str) or not value or value != value.strip()
+            or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value)):
+        raise InvalidTextRequest("invalid QiWe identifier")
+    try:
+        value.encode("utf-8")
+    except UnicodeError as exc:
+        raise InvalidTextRequest("invalid QiWe identifier") from exc
+
+
+def validate_text_account(guid: str) -> None:
+    if guid != "":
+        _validate_identifier(guid)
+
+
 def build_text_request(
     guid: str,
     target: str,
@@ -27,19 +46,18 @@ def build_text_request(
 ) -> dict:
     """Serialize exactly the caller-approved text, including deliberate whitespace."""
     if not isinstance(group, bool) or not isinstance(no_need_read, bool):
-        raise ValueError("invalid QiWe text flags")
+        raise InvalidTextRequest("invalid QiWe text flags")
     if not isinstance(text, str) or isinstance(mentions, (str, bytes)) or not isinstance(mentions, (list, tuple)):
-        raise ValueError("invalid QiWe text or mentions")
+        raise InvalidTextRequest("invalid QiWe text or mentions")
     if reply is not None and not isinstance(reply, dict):
-        raise ValueError("invalid QiWe reply")
-    identifiers = (target, *mentions) if guid == "" else (guid, target, *mentions)
-    if any(not isinstance(value, str) or not value or value != value.strip()
-           or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value) for value in identifiers):
-        raise ValueError("invalid QiWe identifier")
+        raise InvalidTextRequest("invalid QiWe reply")
+    validate_text_account(guid)
+    for value in (target, *mentions):
+        _validate_identifier(value)
     if any(c not in "\n\t" and (ord(c) < 32 or 127 <= ord(c) <= 159) for c in text):
-        raise ValueError("invalid QiWe text")
+        raise InvalidTextRequest("invalid QiWe text")
     if not text.strip() or (not group and (mentions or reply is not None)):
-        raise ValueError("invalid QiWe text request")
+        raise InvalidTextRequest("invalid QiWe text request")
     params: dict[str, Any] = {"toId": target, "isNoNeedRead": no_need_read, "content": text}
     if guid:
         params["guid"] = guid
@@ -51,8 +69,6 @@ def build_text_request(
     # quote, so a quote never changes the validation limits of the approved text.
     try:
         text.encode("utf-8")
-        for value in identifiers:
-            value.encode("utf-8")
         if reply is not None:
             encoded = json.dumps(reply, ensure_ascii=False, allow_nan=False).encode("utf-8")
             snapshot = json.loads(encoded)
@@ -60,7 +76,7 @@ def build_text_request(
                 raise ValueError("lossy QiWe quote")
             params["reply"] = snapshot
     except (ValueError, TypeError, RecursionError) as exc:
-        raise ValueError("invalid QiWe wire payload") from exc
+        raise InvalidTextRequest("invalid QiWe wire payload") from exc
     return {"method": TEXT_METHODS[1 if group else 0], "params": params}
 
 
@@ -137,3 +153,25 @@ def parse_text_response(status: int, raw: bytes, guid: str, target: str) -> dict
     except (ValueError, RecursionError):
         return None
     return _confirmed_text_result(envelope, guid, target)
+
+
+def adapter_receipt(result: Any, target: str, guid: str = "") -> dict | None:
+    """Read a trusted adapter's normalized SendResult. Wire bytes go to parse_text_response."""
+    if (getattr(result, "success", None) is not True or getattr(result, "error", None)
+            or getattr(result, "dry_run", False) is not False):
+        return None
+    return _confirmed_text_result(getattr(result, "raw_response", None), guid, target)
+
+
+def unsubmitted_execution(result: Any) -> str | None:
+    """Only the adapter's explicit local markers can release an attempt reservation."""
+    raw = getattr(result, "raw_response", None)
+    if not isinstance(raw, dict):
+        return None
+    if set(raw) == {"dryRun"} and raw["dryRun"] is True:
+        return "simulated"
+    if set(raw) == {"skipped"} and raw["skipped"]:
+        return "skipped"
+    if raw == {"outcome": "not_submitted"} and getattr(result, "success", None) is False:
+        return "blocked"
+    return None

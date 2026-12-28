@@ -1,11 +1,7 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use anyhow::{anyhow, bail, Context, Result};
-#[cfg(any(
-    test,
-    feature = "qiwe-staging-adapter",
-    feature = "qiwe-production-adapter"
-))]
+#[cfg(any(feature = "qiwe-staging-adapter", feature = "qiwe-production-adapter"))]
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -74,8 +70,6 @@ const DATABASE_URL_SHA256_ENV: &str = "QINTOPIA_SPACE_AUTOMATION_EXECUTION_DATAB
 const QIWE_ALLOWED_HOSTS_ENV: &str = "QINTOPIA_SPACE_AUTOMATION_QIWE_ALLOWED_HOSTS";
 #[cfg(any(feature = "qiwe-staging-adapter", feature = "qiwe-production-adapter"))]
 const QIWE_ROOM_DETAIL_METHOD: &str = "/room/batchGetRoomDetail";
-#[cfg(any(feature = "qiwe-staging-adapter", feature = "qiwe-production-adapter"))]
-const QIWE_TEXT_SEND_METHOD: &str = "/msg/sendHyperText";
 
 #[derive(Debug, Clone)]
 pub struct ExecutionWorkerOptions {
@@ -236,19 +230,7 @@ struct RoomRoster {
     feature = "qiwe-staging-adapter",
     feature = "qiwe-production-adapter"
 ))]
-#[derive(Debug)]
-enum SendOutcome {
-    Sent {
-        response_summary: Value,
-    },
-    FailedBeforeSend {
-        failure_code: &'static str,
-    },
-    Ambiguous {
-        failure_code: &'static str,
-        response_summary: Option<Value>,
-    },
-}
+use crate::qiwe_text_send::SendOutcome;
 
 #[derive(Debug, Clone, Copy)]
 enum LiveAuthorizationGate {
@@ -337,46 +319,10 @@ struct RoomDetailParams<'a> {
 }
 
 #[cfg(any(feature = "qiwe-staging-adapter", feature = "qiwe-production-adapter"))]
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SendTextParams<'a> {
-    guid: &'a str,
-    #[serde(rename = "toId")]
-    to_id: &'a str,
-    #[serde(rename = "isNoNeedRead")]
-    is_no_need_read: bool,
-    content: [HyperTextSegment<'a>; 1],
-}
-
-#[cfg(any(feature = "qiwe-staging-adapter", feature = "qiwe-production-adapter"))]
-#[derive(Serialize)]
-struct HyperTextSegment<'a> {
-    #[serde(rename = "type")]
-    segment_type: &'static str,
-    text: &'a str,
-}
-
-#[cfg(any(
-    test,
-    feature = "qiwe-staging-adapter",
-    feature = "qiwe-production-adapter"
-))]
 #[derive(Deserialize)]
 struct QiweApiResponse {
     code: Option<i64>,
     data: Option<Value>,
-    msg: Option<String>,
-}
-
-#[cfg(any(
-    test,
-    feature = "qiwe-staging-adapter",
-    feature = "qiwe-production-adapter"
-))]
-#[derive(Deserialize)]
-struct QiweTextSendResult {
-    #[serde(rename = "isSendSuccess")]
-    is_send_success: i64,
 }
 
 pub async fn run(cli: &Cli, options: ExecutionWorkerOptions) -> Result<()> {
@@ -2337,52 +2283,14 @@ fn send_qiwe_text(
     message_text: &str,
     client: &HttpClient,
 ) -> SendOutcome {
-    let request = QiweApiRequest {
-        method: QIWE_TEXT_SEND_METHOD,
-        params: SendTextParams {
-            guid: &config.guid,
-            to_id: chat_id,
-            is_no_need_read: false,
-            content: [HyperTextSegment {
-                segment_type: "text",
-                text: message_text,
-            }],
-        },
-    };
-    let body = match serde_json::to_vec(&request) {
-        Ok(body) => Zeroizing::new(body),
-        Err(_) => {
-            return SendOutcome::FailedBeforeSend {
-                failure_code: "qiwe_text_request_build_failed",
-            };
-        }
-    };
-    let response = match client.request(
-        "POST",
+    crate::qiwe_text_send::send_group_text(
         &config.api_url,
-        &[
-            ("Content-Type", "application/json".to_string()),
-            ("Accept", "application/json".to_string()),
-            ("x-qiwei-token", config.token.clone()),
-        ],
-        &body,
-        MAX_JSON_RESPONSE_BYTES,
-    ) {
-        Ok(response) => response,
-        Err(error) => {
-            return if error.request_may_have_been_sent() {
-                SendOutcome::Ambiguous {
-                    failure_code: "qiwe_text_transport_ambiguous",
-                    response_summary: None,
-                }
-            } else {
-                SendOutcome::FailedBeforeSend {
-                    failure_code: "qiwe_text_transport_not_sent",
-                }
-            };
-        }
-    };
-    classify_send_response(&response)
+        &config.token,
+        &config.guid,
+        chat_id,
+        message_text,
+        client,
+    )
 }
 
 #[cfg(any(feature = "qiwe-staging-adapter", feature = "qiwe-production-adapter"))]
@@ -2419,53 +2327,6 @@ fn parse_success_envelope(response: &HttpResponse) -> Result<QiweApiResponse> {
         bail!("QiWe API returned a non-success business code");
     }
     Ok(envelope)
-}
-
-#[cfg(any(
-    test,
-    feature = "qiwe-staging-adapter",
-    feature = "qiwe-production-adapter"
-))]
-fn classify_send_response(response: &HttpResponse) -> SendOutcome {
-    if !(200..300).contains(&response.status) {
-        return SendOutcome::Ambiguous {
-            failure_code: "qiwe_text_http_status_ambiguous",
-            response_summary: Some(json!({"status": response.status})),
-        };
-    }
-    let Ok(envelope) = serde_json::from_slice::<QiweApiResponse>(&response.body) else {
-        return SendOutcome::Ambiguous {
-            failure_code: "qiwe_text_response_parse_ambiguous",
-            response_summary: None,
-        };
-    };
-    let code = envelope.code.unwrap_or(-1);
-    let summary = safe_qiwe_response_summary(code, envelope.msg.as_deref(), envelope.data.as_ref());
-    let result = single_qiwe_text_send_result(envelope.data.as_ref());
-    if code == 0 && result.is_some_and(|result| result.is_send_success == 1) {
-        SendOutcome::Sent {
-            response_summary: summary,
-        }
-    } else {
-        SendOutcome::Ambiguous {
-            failure_code: "qiwe_text_business_response_ambiguous",
-            response_summary: Some(summary),
-        }
-    }
-}
-
-#[cfg(any(
-    test,
-    feature = "qiwe-staging-adapter",
-    feature = "qiwe-production-adapter"
-))]
-fn single_qiwe_text_send_result(data: Option<&Value>) -> Option<QiweTextSendResult> {
-    let value = match data? {
-        Value::Object(_) => data?,
-        Value::Array(results) if results.len() == 1 => &results[0],
-        _ => return None,
-    };
-    serde_json::from_value(value.clone()).ok()
 }
 
 #[cfg(any(
@@ -2557,19 +2418,6 @@ fn value_text(value: Option<&Value>) -> Option<String> {
         Value::Number(number) => Some(number.to_string()),
         _ => None,
     }
-}
-
-#[cfg(any(
-    test,
-    feature = "qiwe-staging-adapter",
-    feature = "qiwe-production-adapter"
-))]
-fn safe_qiwe_response_summary(code: i64, message: Option<&str>, data: Option<&Value>) -> Value {
-    json!({
-        "code": code,
-        "message_present": message.is_some_and(|value| !value.trim().is_empty()),
-        "data_present": data.is_some_and(|value| !value.is_null())
-    })
 }
 
 fn validate_execution_boundary(database_url: &str) -> Result<()> {
@@ -3040,6 +2888,9 @@ mod tests {
 
     #[test]
     fn business_failure_after_send_is_ambiguous_and_non_retryable() {
+        let classify_send_response = |response: &HttpResponse| {
+            crate::qiwe_text_send::classify_send_response(response, "g", "42")
+        };
         let response = HttpResponse {
             status: 200,
             headers: Default::default(),
