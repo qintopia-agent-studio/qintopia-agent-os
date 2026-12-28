@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 if __package__:
@@ -27,6 +28,10 @@ def build_text_request(
     """Serialize exactly the caller-approved text, including deliberate whitespace."""
     if not isinstance(group, bool) or not isinstance(no_need_read, bool):
         raise ValueError("invalid QiWe text flags")
+    if not isinstance(text, str) or isinstance(mentions, (str, bytes)) or not isinstance(mentions, (list, tuple)):
+        raise ValueError("invalid QiWe text or mentions")
+    if reply is not None and not isinstance(reply, dict):
+        raise ValueError("invalid QiWe reply")
     identifiers = (target, *mentions) if guid == "" else (guid, target, *mentions)
     if any(not isinstance(value, str) or not value or value != value.strip()
            or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value) for value in identifiers):
@@ -44,6 +49,12 @@ def build_text_request(
         params["content"] = segments
         if reply:
             params["reply"] = reply
+    # Validate the complete payload, including nested quote keys/values. Some encoders
+    # would otherwise escape an unpaired surrogate and pass the failure to the channel.
+    try:
+        json.dumps(params, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise ValueError("invalid QiWe wire payload") from exc
     return {"method": TEXT_METHODS[1 if group else 0], "params": params}
 
 

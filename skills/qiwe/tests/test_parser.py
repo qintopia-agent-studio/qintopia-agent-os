@@ -82,6 +82,20 @@ class TextDeliveryContractTests(unittest.TestCase):
                     results[case["id"]] = result
             self.assertEqual(results, cases["expected"])
 
+    def test_text_request_rejects_unpaired_surrogates_before_submission(self):
+        from text_delivery import build_text_request
+
+        for group in (False, True):
+            for bad in ("\ud800", "\udfff"):
+                for args in ((bad, "42", "hi"), ("g", bad, "hi"), ("g", "42", bad)):
+                    with self.assertRaises(ValueError):
+                        build_text_request(*args, group=group)
+                with self.assertRaises(ValueError):
+                    build_text_request("g", "42", "hi", group=True, mentions=(bad,))
+                with self.assertRaises(ValueError):
+                    build_text_request("g", "42", "hi", group=True, reply={"msgData": {"content": bad}})
+            self.assertIn("😀", json.dumps(build_text_request("g", "42", "😀", group=group), ensure_ascii=False))
+
     def test_preserve_approved_text_and_limit_response(self):
         from text_delivery import MAX_RESPONSE_BYTES, build_text_request, parse_text_response
 
