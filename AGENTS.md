@@ -23,9 +23,12 @@ README/manifest before editing. Consult the
 | Cron ownership and migration                          | [Cron source of truth](docs/operations/hermes-cron-source-of-truth.md)     |
 | QiWe ingress, replies and media                       | [QiWe](skills/qiwe/README.md)                                              |
 
-Cross-package work requires reading each affected package's rules. Historical conditions
-and exceptions remain binding until separately reviewed. Current operational facts
-belong in [production status](docs/operations/production-current-status.md) and reports.
+Cross-package work requires reading each affected package's rules. Apply the
+[minimum necessary complexity rule](docs/engineering/programming-agent-guardrails.md#minimum-necessary-complexity).
+When the owner changes a requirement, review which old constraints still apply. Retire
+superseded behavior and its obsolete checks together. Preserve unrelated conditions,
+exceptions and safeguards until explicitly reviewed. Current operational facts belong in
+[production status](docs/operations/production-current-status.md) and reports.
 
 ## Working rules
 

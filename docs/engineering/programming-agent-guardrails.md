@@ -17,6 +17,16 @@ Before editing, an agent must read:
 For runtime, server, deployment, Hermes profile, Feishu, QiWe, or database work, also
 read the relevant document under `docs/operations/` or `docs/engineering/`.
 
+## Minimum Necessary Complexity
+
+以负责人当前确认的用户结果和业务底线为准。先看删除、合并、复用、配置或调整提示词能否满足需求。新增状态、分支、接口、依赖或校验前，能说明省掉它会发生什么具体后果、现有机制为什么不够即可。依据不足就暂缓，无需另建清单或评分。
+
+需求变更时，沿受影响路径区分仍有效的约束、已取消的行为和旧实现细节。同步检查代码、配置、接口、文档和[测试](../testing/agent-guide.md#2-发现已有测试)。已取消的职责不通过解析器、兼容层或兜底逻辑重新引入。确有独立依据时，只保留满足该依据的最小机制。历史数据兼容、授权及事故防护仍须逐项核实。
+
+模型负责语义理解、取舍与表达。程序独立保证可信身份、权限、隐私、数据范围、明确的业务限制、执行预算、外部动作及结果一致性。风格、语义忠实度等用有代表性的实际输出验收，模拟响应只证明程序行为。例如取消程序排版后，仍核验引用和总长度，无需从终稿还原每个排版开关。
+
+按[评审处置规则](pr-agent-review.md#评审处置与收口)判断是否改动。精简不降低必要验证、资金安全、防重、撤权、恢复或发布要求。
+
 ## Branch Rule
 
 Do not develop directly on `master`.
