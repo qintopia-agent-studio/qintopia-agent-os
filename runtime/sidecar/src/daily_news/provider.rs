@@ -4,7 +4,7 @@ use crate::bounded_http::HttpClient;
 use crate::strict_json::{
     parse_strict_bounded_slice, parse_strict_bounded_str, registry_json_limits,
 };
-use std::{collections::HashSet, time::Duration as Timeout};
+use std::time::Duration as Timeout;
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -32,26 +32,32 @@ pub(super) fn resolve(s: &Settings) -> Result<&'static Provider> {
         .context("news_provider_unavailable")
 }
 
-fn form_body(key: &str, s: &Settings, page: u8) -> Zeroizing<String> {
+// One supplier allocation for the whole batch, never per plan or preview.
+const PAGES: [(&str, u8); 8] = [
+    ("all", 1),
+    ("all", 2),
+    ("all", 3),
+    ("hot", 1),
+    ("hot", 2),
+    ("money", 1),
+    ("tech", 1),
+    ("tech", 2),
+];
+
+fn form_body(key: &str, feed: &str, page: u8) -> Zeroizing<String> {
     let mut form = url::form_urlencoded::Serializer::new(String::new());
     form.append_pair("key", key)
         .append_pair("page_size", "20")
         .append_pair("page", &page.to_string());
-    match s.feed.as_str() {
-        "default" if s.category == "ai" => {
-            form.append_pair("type", "tech");
-        }
-        "all" | "default" => {}
-        feed => {
-            form.append_pair("type", feed);
-        }
+    if feed != "all" {
+        form.append_pair("type", feed);
     }
     Zeroizing::new(form.finish())
 }
 
 // The budget includes time spent waiting for a blocking worker. A dropped
 // caller closes the result channel. Check it again before every HTTP request,
-// including a potential second supplier page. Never retry in-flight requests.
+// including each supplier page. Never retry in-flight requests.
 async fn within<T: Send + 'static>(
     budget: Timeout,
     failure: &'static str,
@@ -124,18 +130,12 @@ fn layout(reference: &str) -> String {
 }
 
 impl Client {
-    fn fetch(
-        &self,
-        s: &Settings,
-        preview: bool,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<Vec<Value>> {
+    fn fetch(&self, preview: bool, check: &dyn Fn() -> Result<()>) -> Result<Vec<Value>> {
         let mut result = vec![];
         let client =
             HttpClient::test_only_with_timeout(Timeout::from_secs(if preview { 2 } else { 5 }));
-        let pages = if s.category == "ai" && !preview { 2 } else { 1 };
-        for page in 1..=pages {
-            let body = form_body(&self.key, s, page);
+        for (feed, page) in PAGES {
+            let body = form_body(&self.key, feed, page);
             check()?;
             let response = client
                 .request(
@@ -152,9 +152,6 @@ impl Client {
                     .context("news_source_failed")?;
             let rows = list(&data)?;
             result.extend_from_slice(rows);
-            if rows.len() < 20 {
-                break;
-            }
         }
         Ok(result)
     }
@@ -163,6 +160,7 @@ impl Client {
         &self,
         s: &Settings,
         items: &[editor::Candidate],
+        previous: Option<&Comparison>,
         preview: Option<usize>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Value> {
@@ -171,7 +169,7 @@ impl Client {
         } else {
             30
         }));
-        let data = json!({"budget":editor::budget(preview),"category":s.category,"preference":s.preference,"exclude":s.exclude,
+        let data = json!({"previous":previous,"budget":editor::budget(preview),"category":s.category,"preference":s.preference,"exclude":s.exclude,
             "limit":s.limit,"template":{"title":s.template.title,"instructions":s.template.instructions,
             "reference":layout(&s.template.reference)},"exclusive":editor::exclusive(items),"candidates":items});
         let body = json!({"model":self.model,"messages":[{"role":"system","content":editor::RULES},
@@ -226,625 +224,151 @@ fn list(data: &Value) -> Result<&[Value]> {
     }
 }
 
-async fn produce_with(
-    client: Client,
-    s: Settings,
-    clock: impl FnOnce() -> DateTime<Utc>,
+// Trusted caller context, never user settings or model arguments. P1 uses
+// in-memory records only. Only a confirmed publication has a timestamp.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Scope<'a> {
+    tenant: &'a str,
+    group: &'a str,
+    plan: &'a str,
+}
+
+struct Publication<'a> {
+    scope: Scope<'a>,
+    confirmed_at: Option<DateTime<Utc>>,
+    edition: &'a Edition,
+}
+
+struct History<'a> {
+    scope: Scope<'a>,
+    records: &'a [Publication<'a>],
+}
+
+impl History<'_> {
+    fn latest(&self, now: DateTime<Utc>) -> Option<&Edition> {
+        if [self.scope.tenant, self.scope.group, self.scope.plan]
+            .iter()
+            .any(|v| v.trim().is_empty())
+        {
+            return None;
+        }
+        self.records
+            .iter()
+            .filter(|row| row.scope == self.scope && row.confirmed_at.is_some_and(|at| at <= now))
+            .max_by_key(|row| row.confirmed_at)
+            .map(|row| row.edition)
+    }
+}
+
+// Trusted access to a single collection, separate from group and plan history.
+// The execution layer will own durable quota accounting, never the editor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SupplyScope<'a> {
+    tenant: &'a str,
+    grant: &'a str,
     day: NaiveDate,
-    history: HashSet<HistoryKey>,
-    preview_chars: Option<usize>,
-    gate: &mut impl RequestGate,
-) -> Result<Edition> {
-    s.validate()?;
-    let preview = preview_chars.is_some();
-    let read = s.clone();
-    let (client, raw) = within(
-        Timeout::from_secs(if preview { 2 } else { 12 }),
-        "news_source_failed",
-        gate,
-        move |check| client.fetch(&read, preview, check).map(|r| (client, r)),
-    )
-    .await?;
-    // Freshness is measured after the final page. The scheduled date still
-    // determines the title and the Monday lookback if the read crosses midnight.
-    let candidates = editor::select(&raw, &s, clock(), day, &history)?;
-    within(
-        Timeout::from_secs(if preview { 5 } else { 35 }),
-        "news_editor_failed",
-        gate,
-        move |check| {
-            let selection = client.edit(&s, &candidates, preview_chars, check)?;
-            editor::render(preview_chars, &s, day, &candidates, selection)
-        },
-    )
-    .await
+}
+
+struct Supply<'a> {
+    scope: SupplyScope<'a>,
+    rows: Vec<Value>,
+}
+
+impl<'a> Supply<'a> {
+    async fn collect(
+        scope: SupplyScope<'a>,
+        client: Client,
+        preview: bool,
+        gate: &mut impl RequestGate,
+    ) -> Result<(Self, Client)> {
+        ensure!(
+            !scope.tenant.trim().is_empty() && !scope.grant.trim().is_empty(),
+            "news_supply_scope"
+        );
+        let (client, rows) = within(
+            Timeout::from_secs(if preview { 2 } else { 12 }),
+            "news_source_failed",
+            gate,
+            move |check| client.fetch(preview, check).map(|rows| (client, rows)),
+        )
+        .await?;
+        Ok((Self { scope, rows }, client))
+    }
+
+    fn for_plan<'b>(&'b self, access: SupplyScope<'_>, history: History<'b>) -> Result<Batch<'b>> {
+        ensure!(
+            self.scope == access
+                && history.scope.tenant == access.tenant
+                && !history.scope.group.trim().is_empty()
+                && !history.scope.plan.trim().is_empty(),
+            "news_supply_scope"
+        );
+        Ok(Batch {
+            rows: &self.rows,
+            day: access.day,
+            history,
+        })
+    }
+}
+
+// A preview can re-edit the same supplied material. Recheck freshness and
+// authorization for every round; do not carry over yesterday's candidates.
+struct Batch<'a> {
+    rows: &'a [Value],
+    day: NaiveDate,
+    history: History<'a>,
+}
+impl Batch<'_> {
+    // The private-chat owner supplies the last draft (or saved settings)
+    // and the editor's partial changes. There is no plan write here.
+    async fn preview(
+        &self,
+        client: Client,
+        base: &Settings,
+        patch: &Value,
+        now: DateTime<Utc>,
+        cap: usize,
+        gate: &mut impl RequestGate,
+    ) -> Result<(Settings, Edition)> {
+        let mut draft = base.changed(patch)?;
+        let edition = self
+            .compose(client, draft.clone(), now, Some(cap), gate)
+            .await?;
+        draft.template.reference = edition.text.clone();
+        draft.validate()?;
+        Ok((draft, edition))
+    }
+
+    async fn compose(
+        &self,
+        client: Client,
+        s: Settings,
+        now: DateTime<Utc>,
+        preview_chars: Option<usize>,
+        gate: &mut impl RequestGate,
+    ) -> Result<Edition> {
+        let day = self.day;
+        let latest = self.history.latest(now);
+        let evidence = latest
+            .into_iter()
+            .flat_map(|e| e.keys.iter().cloned())
+            .collect();
+        let candidates = editor::select(self.rows, &s, now, day, &evidence)?;
+        let previous = latest.map(|e| e.comparison.clone());
+        within(
+            Timeout::from_secs(if preview_chars.is_some() { 5 } else { 35 }),
+            "news_editor_failed",
+            gate,
+            move |check| {
+                let selection =
+                    client.edit(&s, &candidates, previous.as_ref(), preview_chars, check)?;
+                editor::render(preview_chars, &s, day, &candidates, selection)
+            },
+        )
+        .await
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    impl<F: FnMut() -> Result<RequestEnd> + Send> RequestGate for F {
-        async fn authorize(&mut self) -> Result<RequestEnd> {
-            self()
-        }
-    }
-
-    fn allowed() -> Result<RequestEnd> {
-        RequestEnd::new(
-            std::time::Instant::now(),
-            Duration::seconds(30),
-            "news_outside_window",
-        )
-    }
-
-    fn loopback(addr: std::net::SocketAddr) -> Result<Client> {
-        ensure!(addr.ip().is_loopback(), "loopback required");
-        Ok(Client {
-            source: Url::parse(&format!("http://{addr}/news"))?,
-            endpoint: Url::parse(&format!("http://{addr}/chat/completions"))?,
-            key: Zeroizing::new("sim-supplier".into()),
-            model_key: Zeroizing::new("sim-editor".into()),
-            model: "fixture".into(),
-        })
-    }
-
-    #[test]
-    fn queued_request_cannot_start_after_timeout() -> Result<()> {
-        use std::sync::mpsc;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .max_blocking_threads(1)
-            .build()?;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        listener.set_nonblocking(true)?;
-        let client = loopback(listener.local_addr()?)?;
-        let (started, ready) = tokio::sync::oneshot::channel();
-        let (release, hold) = mpsc::channel();
-        runtime.block_on(async {
-            let busy = tokio::task::spawn_blocking(move || {
-                started.send(()).unwrap();
-                hold.recv_timeout(Timeout::from_secs(12))
-            });
-            ready.await?;
-            let result = produce_with(
-                client,
-                Settings::default(),
-                || panic!("read never started"),
-                "2026-12-26".parse()?,
-                HashSet::new(),
-                Some(3500),
-                &mut allowed,
-            )
-            .await;
-            assert!(matches!(result,Err(err) if err.to_string()=="news_source_failed"));
-            let editor = loopback(listener.local_addr()?)?;
-            let result = within(
-                Timeout::from_millis(25),
-                "news_editor_failed",
-                &mut allowed,
-                move |check| editor.edit(&Settings::default(), &[], Some(3500), check),
-            )
-            .await;
-            assert!(matches!(result,Err(err) if err.to_string()=="news_editor_failed"));
-            // Poll while the only worker is occupied. Advance the simulated
-            // business deadline without consuming the twelve-second phase.
-            let window = std::sync::Mutex::new(allowed()?);
-            window.lock().unwrap().check()?;
-            let mut authorize = || Ok(*window.lock().unwrap());
-            let late = loopback(listener.local_addr()?)?;
-            let mut pending = std::pin::pin!(within(
-                Timeout::from_secs(12),
-                "news_source_failed",
-                &mut authorize,
-                move |check| late.fetch(&Settings::default(), false, check)
-            ));
-            assert!(futures::poll!(&mut pending).is_pending());
-            *window.lock().unwrap() = RequestEnd::new(
-                std::time::Instant::now(),
-                Duration::zero(),
-                "news_outside_window",
-            )?;
-            release.send(())?;
-            busy.await??;
-            assert_eq!(
-                pending.await.unwrap_err().to_string(),
-                "news_outside_window"
-            );
-            // A sentinel queued last drains the single worker, also on a busy runner.
-            tokio::task::spawn_blocking(|| ()).await?;
-            assert_eq!(
-                listener.accept().unwrap_err().kind(),
-                std::io::ErrorKind::WouldBlock
-            );
-            Ok(())
-        })
-    }
-
-    async fn request(
-        stream: &mut tokio::io::BufReader<tokio::net::TcpStream>,
-    ) -> Result<(String, String)> {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
-        let mut head = String::new();
-        while !head.ends_with("\r\n\r\n") {
-            ensure!(
-                head.len() < 4096 && stream.read_line(&mut head).await? > 0,
-                "missing HTTP headers"
-            );
-        }
-        let length: usize = head
-            .lines()
-            .find_map(|l| l.strip_prefix("Content-Length: "))
-            .context("missing length")?
-            .parse()?;
-        ensure!(length < 16384, "unexpected request size");
-        let mut body = vec![0u8; length];
-        stream.read_exact(&mut body).await?;
-        let data = String::from_utf8(body)?;
-        Ok((head, data))
-    }
-
-    #[tokio::test]
-    async fn cancelling_in_flight_stops_pagination() -> Result<()> {
-        for cancel in [true, false] {
-            second_page(cancel).await?;
-        }
-        Ok(())
-    }
-
-    async fn second_page(cancel: bool) -> Result<()> {
-        use tokio::io::{AsyncWriteExt, BufReader};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let client = loopback(listener.local_addr()?)?;
-        let ai = Settings::default().changed(&json!({"category":"ai"}))?;
-        let (done, completed) = tokio::sync::oneshot::channel();
-        let caller = tokio::spawn(async move {
-            let mut page = 0;
-            let mut authorize = || {
-                page += 1;
-                if page == 1 {
-                    allowed()
-                } else {
-                    RequestEnd::new(
-                        std::time::Instant::now(),
-                        Duration::zero(),
-                        "news_authorization_revoked",
-                    )
-                }
-            };
-            within(
-                Timeout::from_secs(12),
-                "news_source_failed",
-                &mut authorize,
-                move |check| {
-                    let checks = std::cell::Cell::new(0);
-                    let result = client.fetch(&ai, false, &|| {
-                        checks.set(checks.get() + 1);
-                        check()
-                    });
-                    let _ = done.send((checks.get(), result));
-                    Ok(())
-                },
-            )
-            .await
-        });
-        let (stream, _) = tokio::time::timeout(Timeout::from_secs(4), listener.accept()).await??;
-        let mut stream = BufReader::new(stream);
-        let (_, data) = request(&mut stream).await?;
-        assert!(data.contains("&page=1&"));
-        if cancel {
-            caller.abort();
-        }
-        // Complete page one after cancellation or before receiving an expired grant.
-        if cancel {
-            assert!(caller.await.unwrap_err().is_cancelled());
-        }
-        let page = json!({"error_code":0,"result":{"list":vec![json!({});20]}}).to_string();
-        let reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
-            page.len()
-        );
-        stream.get_mut().write_all(reply.as_bytes()).await?;
-        drop(stream); // The HTTP client reads a Connection: close response to EOF.
-        let (checks, result) = tokio::time::timeout(Timeout::from_secs(4), completed).await??;
-        assert_eq!(
-            checks, 2,
-            "first page must parse and reach the second request gate"
-        );
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            if cancel {
-                "news_source_failed"
-            } else {
-                "news_authorization_revoked"
-            }
-        );
-        assert_eq!(
-            listener.into_std()?.accept().unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn source_and_editor_round_trip_over_loopback() -> Result<()> {
-        for preview in [Some(3500), None, Some(84), Some(6000)] {
-            round_trip(preview).await?;
-        }
-        Ok(())
-    }
-
-    async fn round_trip(preview: Option<usize>) -> Result<()> {
-        let pages = if preview.is_some() { 1 } else { 2 };
-        let short = preview == Some(84);
-        let idn = preview == Some(6000);
-        let link = if idn {
-            "https://新闻.中国/公告"
-        } else {
-            "https://example.invalid/n"
-        };
-        let origin = format!("模拟编辑部 {}", Url::parse(link)?);
-        use tokio::io::{AsyncWriteExt, BufReader};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let client = loopback(addr)?;
-        let start: DateTime<Utc> = "2026-12-26T00:00:00Z".parse()?;
-        let clock = std::cell::Cell::new(start);
-        let server = async {
-            for stage in 1..=pages + 1 {
-                let (stream, _) = listener.accept().await?;
-                let mut stream = BufReader::new(stream);
-                let (head, data) = request(&mut stream).await?;
-                let response=if stage<=pages{
-                    assert!(head.starts_with("POST /news HTTP/1.1"));
-                    assert!(!head.contains("Authorization") && !head.contains("sim-editor"));
-                    assert_eq!(data,format!("key=sim-supplier&page_size=20&page={stage}&type=tech"));
-                    if stage == pages { clock.set(start + Duration::seconds(2)); }
-                    let mut article=json!({"id":"sim","title":"模拟大模型应用发布 example.invalid/n",
-                        "url":"https://example.invalid/n","publish_date":"2026-12-26 08:00:01",
-                        "author_name":"模拟编辑部","chat_id":"sim-group","admin":"sim-actor","summary":"本期包含 3 个案例。原文见 EXAMPLE.invalid/公告/42，参考 other.invalid/93。"});
-                    if idn {
-                        article["url"]=json!(link);
-                        article["summary"]=json!(format!("本期包含 3 个案例。原文见 新闻.中国/公告，参考 {}。", &origin.split_once("://").unwrap().1));
-                    }
-                    let future=json!({"id":"later","title":"模拟明日科技报道",
-                        "url":"https://example.invalid/later","publish_date":"2026-12-26 08:00:03",
-                        "author_name":"模拟资讯社","summary":"稍后发布。"});
-                    let mut conflict=article.clone();
-                    conflict["url"]=json!("https://example.invalid/alternate");
-                    conflict["title"]=json!("模拟小模型应用发布");
-                    conflict["summary"]=json!("本期包含 3 个案例。原文另见 mirror.example.invalid，涉及 Node.js。");
-                    let rows=if stage<pages {vec![json!({});20]} else {vec![article,future,conflict]};
-                    json!({"error_code":0,"result":{"list":rows}})
-                }else{
-                    assert!(head.starts_with("POST /chat/completions HTTP/1.1"));
-                    assert!(head.contains("Authorization: Bearer sim-editor"));
-                    assert!(!data.contains("sim-supplier") && !data.contains("example.invalid") && !data.contains("sim-editor"));
-                    let payload:Value=serde_json::from_str(&data)?;
-                    assert_eq!(payload["model"],"fixture");
-                    assert!(payload["tools"].is_null());
-                    let fields:Value=serde_json::from_str(payload["messages"][1]["content"].as_str().unwrap())?;
-                    assert_eq!(fields["budget"],if short {84} else if preview==Some(3500){3500}else{4000});
-                    assert_eq!(fields, json!({"budget":fields["budget"],"category":"ai","preference":"","exclude":[],"limit":15,
-                        "template":Settings::default().template,
-                        "exclusive":[["c1","c2"]],
-                        "candidates":[{"id":"c1","title":"模拟大模型应用发布 □","summary":"本期包含 3 个案例。原文见 □，参考 □。",
-                            "source_chars":origin.chars().count(),"title_chars":"模拟大模型应用发布 example.invalid/n".chars().count(),"published":"2026-12-26T00:00:01Z"},
-                        {"id":"c2","title":"模拟小模型应用发布","summary":"本期包含 3 个案例。原文另见 □，涉及 Node.js。","source_chars":"模拟编辑部 https://example.invalid/alternate".chars().count(),"title_chars":"模拟小模型应用发布".chars().count(),"published":"2026-12-26T00:00:01Z"}]}));
-                    assert!(!data.contains("sim-group") && !data.contains("sim-actor"));
-                    assert_eq!(fields["candidates"][0]["id"],"c1");
-                    assert_eq!(fields["limit"],15);
-                    json!({"choices":[{"finish_reason":"stop","message":{"content":json!({"items":[if short{json!({"id":"c1"})}else{json!({"id":"c1","summary":"本次发布涵盖 3 个案例。"})}]}).to_string()}}]})
-                }.to_string();
-                let response=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len());
-                stream.get_mut().write_all(response.as_bytes()).await?;
-            }
-            Ok::<_, anyhow::Error>(())
-        };
-        let mut gates = 0;
-        let mut authorize = || {
-            gates += 1;
-            allowed()
-        };
-        let production = produce_with(
-            client,
-            Settings::default().changed(&json!({"category":"ai"}))?,
-            || clock.get(),
-            "2026-12-26".parse()?,
-            HashSet::new(),
-            preview,
-            &mut authorize,
-        );
-        let (_, edition) = tokio::time::timeout(Timeout::from_secs(6), async {
-            tokio::try_join!(server, production)
-        })
-        .await??;
-        assert_eq!(
-            gates,
-            pages + 1,
-            "each page and the editor need distinct grants"
-        );
-        assert!(edition.text.contains("12月26日"));
-        assert_eq!(edition.text.contains("本次发布涵盖 3 个案例。"), !short);
-        assert!(edition
-            .text
-            .contains("模拟大模型应用发布 example.invalid/n"));
-        if short {
-            assert!(
-                edition.text.chars().count() <= 84
-                    && edition.text.chars().count() + "本次发布涵盖 3 个案例。".chars().count() + 1
-                        > 84
-            );
-        }
-        assert!(edition.text.contains(&origin));
-        for bad in [
-            json!({"choices":[{"message":{"content":"{}"}}]}),
-            json!({"choices":[{"finish_reason":"stop","message":{"content":"{\"items\":[],\"items\":[]}"}}]}),
-            json!({"choices":[{"finish_reason":"stop","message":{"content":"{}","tool_calls":[{}]}}]}),
-            json!({"choices":[{"finish_reason":"length","message":{"content":"{}"}}]}),
-            json!({"choices":[{"finish_reason":false,"message":{"content":"{}"}}]}),
-            json!({"choices":[{"finish_reason":null,"message":{"content":"{}"}}]}),
-            json!({"choices":[{"finish_reason":"stop","message":{"content":"{}","refusal":"declined"}}]}),
-            json!({"error":{"message":"failed"},"choices":[{"finish_reason":"stop","message":{"content":"{}"}}]}),
-        ] {
-            assert!(parse_edit(&serde_json::to_vec(&bad)?).is_err());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn source_contract_denies_error_payload_and_shape_drift() -> Result<()> {
-        assert!(list(&json!({"error_code":10012,"result":{"list":[]}})).is_err());
-        assert!(list(&json!({"error_code":0,"result":{}})).is_err());
-        assert!(list(&json!({"error_code":0,"result":{"list":vec![0;21]}})).is_err());
-        assert!(list(&json!({"error_code":0,"result":{"list":null}}))?.is_empty());
-        assert_eq!(
-            list(&json!({"error_code":0,"result":{"list":[{"id":"sim"}]}}))?.len(),
-            1
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn source_paging_and_credentials_never_enter_catalog_or_plan() -> Result<()> {
-        for sep in ["\r\n", "\r", "\n"] {
-            assert_eq!(
-                layout(&["1. 标题", "", "• 正文", ""].join(sep)),
-                layout("1. 标题\n\n• 正文\n")
-            );
-        }
-        assert_ne!(layout("1. 标题"), layout("- 标题"));
-        assert_eq!(layout("1. 标题"), layout("32. 旧闻"));
-        assert_eq!(layout("• 旧闻"), "• □");
-        assert_eq!(layout("  72. 标题\n- 地名"), "  #. □\n- □");
-        let s = Settings::default();
-        assert_eq!(
-            form_body("sim&key", &s, 1).as_str(),
-            "key=sim%26key&page_size=20&page=1"
-        );
-        let ai = s.changed(&json!({"category":"ai","preference":"模型应用"}))?;
-        assert_eq!(
-            form_body("sim", &ai, 2).as_str(),
-            "key=sim&page_size=20&page=2&type=tech"
-        );
-        let custom = ai.changed(&json!({"feed":"money"}))?;
-        assert!(form_body("sim", &custom, 1).ends_with("&type=money"));
-        let public = json!({"providers":CATALOG,"plan":custom}).to_string();
-        assert!(!public.contains("https://") && !public.contains("JUHE_KEY"));
-        Ok(())
-    }
-    #[tokio::test]
-    async fn offline_editions_and_rejected_responses() -> Result<()> {
-        use tokio::io::{AsyncWriteExt, BufReader};
-        // The listener accepts exactly the supplied responses. Unexpected requests must fail.
-        async fn simulate(s: Settings, responses: Vec<(u16, String)>) -> Result<Result<Edition>> {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-            let client = loopback(listener.local_addr()?)?;
-            let at = "2026-12-28T00:00:00Z".parse()?;
-            let count = responses.len();
-            let expected = s.template.clone();
-            let server = async {
-                for (i, (status, body)) in responses.into_iter().enumerate() {
-                    let (stream, _) = listener.accept().await?;
-                    let mut reader = BufReader::new(stream);
-                    let (head, input) = request(&mut reader).await?;
-                    if i > 0 {
-                        let body: Value = serde_json::from_str(&input)?;
-                        let data: Value =
-                            serde_json::from_str(body["messages"][1]["content"].as_str().unwrap())?;
-                        assert!(
-                            !input.contains("昨日旧闻")
-                                && !input.contains("99999")
-                                && !input.contains("old.invalid")
-                        );
-                        assert_eq!(data["template"]["instructions"], expected.instructions);
-                        assert_eq!(data["template"]["reference"], layout(&expected.reference));
-                        if !expected.reference.is_empty() {
-                            let style = data["template"]["reference"].as_str().unwrap();
-                            assert!(
-                                style.contains("\n#. ")
-                                    && style.contains("\n- ")
-                                    && !style.contains("76")
-                            );
-                        }
-                        assert!(body["tools"].is_null());
-                    }
-                    assert!(head.starts_with(if i == 0 {
-                        "POST /news "
-                    } else {
-                        "POST /chat/completions "
-                    }));
-                    let reply=format!("HTTP/1.1 {status} Simulated\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
-                    reader.get_mut().write_all(reply.as_bytes()).await?;
-                }
-                Ok::<_, anyhow::Error>(())
-            };
-            let mut grants = 0;
-            let mut gate = || {
-                grants += 1;
-                allowed()
-            };
-            let run = produce_with(
-                client,
-                s,
-                || at,
-                "2026-12-28".parse()?,
-                HashSet::new(),
-                None,
-                &mut gate,
-            );
-            let (done, result) =
-                tokio::time::timeout(Timeout::from_secs(8), async { tokio::join!(server, run) })
-                    .await?;
-            done?;
-            assert_eq!(grants, count);
-            assert_eq!(
-                listener.into_std()?.accept().unwrap_err().kind(),
-                std::io::ErrorKind::WouldBlock
-            );
-            Ok(result)
-        }
-        let data = [
-            (
-                "夜间公交延长运营",
-                "周五起，河岸线末班车延至 23 时。",
-                "城市交通报",
-            ),
-            (
-                "图书馆开放声音档案",
-                "首批上线 36 段街巷录音，可按年代检索。",
-                "公共文化周刊",
-            ),
-            (
-                "方言识别增加离线模式",
-                "新版语音模型可在手机上完成转写，暂不支持多人对话。",
-                "语言技术报",
-            ),
-            (
-                "开源模型发布能耗评测",
-                "评测同时报告每次推理的耗电量和响应时间。",
-                "计算观察",
-            ),
-        ];
-        let rows:Vec<_>=data.iter().enumerate().map(|(i,(title,summary,source))|json!({
-        "id":format!("r{i}"),"title":title,"summary":summary,"author_name":format!("模拟{source}"),
-        "url":format!("https://news.example.invalid/20261228/{i}"),"publish_date":"2026-12-28 07:30:00"
-    })).collect();
-        let feed = json!({"error_code":0,"result":{"list":rows}}).to_string();
-        let answer = |selection: Value| {
-            json!({"choices":[{"finish_reason":"stop","message":{"content":selection.to_string()}}]}).to_string()
-        };
-        let bus = "河岸线从周五起延长运营，末班车改为 23 时。";
-        let library = "可按年代查找首批 36 段街巷录音。";
-        let standard = json!({"numbered":true,"items":[{"id":"c1","summary":bus},{"id":"c2","summary":library}]});
-        let mut samples = Vec::new();
-        for (name, patch, selection, ids) in [
-            (
-                "综合",
-                json!({"template":{"title":"综合新闻","instructions":"按顺序编号，逐条标源。"}}),
-                standard.clone(),
-                [0, 1],
-            ),
-            (
-                "AI",
-                json!({"category":"ai","preference":"关注端侧与推理成本","limit":2,"template":{"title":"AI 简报","instructions":"分组，来源集中放到最后。"}}),
-                json!({"footer":true,"items":[{"id":"c3","section":"端侧应用","bullet":"◆","summary":"手机可离线转写方言，暂不支持多人对话。"},{"id":"c4","section":"推理成本","bullet":"◆","summary":"评测同时列出单次推理耗电量与响应时间。"}]}),
-                [2, 3],
-            ),
-            (
-                "同批换模板",
-                json!({"template":{"title":"城市速读","instructions":"按栏目分组，摘要同行，分隔线，统一标源。"}}),
-                json!({"footer":true,"separator":"──","items":[{"id":"c1","section":"出行","summary":bus,"inline":true},{"id":"c2","section":"文化","summary":library,"inline":true}]}),
-                [0, 1],
-            ),
-            (
-                "反馈后",
-                json!({"template":{"title":"城市速读","reference":"昨日旧闻 99999\n76. 旧闻 https://old.invalid\n- 标题","instructions":"文化放前面，用圆点，标题清楚就不加摘要，来源放每条下面。"}}),
-                json!({"items":[{"id":"c2","bullet":"•"},{"id":"c1","bullet":"•","summary":bus}]}),
-                [1, 0],
-            ),
-        ] {
-            let settings = Settings::default().changed(&patch)?;
-            let edition = simulate(
-                settings,
-                vec![(200, feed.clone()), (200, answer(selection))],
-            )
-            .await??;
-            for (i, (title, _, source)) in data.iter().enumerate() {
-                let attribution = format!("模拟{source} https://news.example.invalid/20261228/{i}");
-                assert_eq!(edition.text.contains(title), ids.contains(&i));
-                assert_eq!(edition.text.contains(&attribution), ids.contains(&i));
-            }
-            assert!(
-                edition.text.find(data[ids[0]].0).unwrap()
-                    < edition.text.find(data[ids[1]].0).unwrap()
-            );
-            println!("--- SAMPLE {name} ---\n{}\n--- END ---", edition.text);
-            samples.push(edition.text);
-        }
-        assert!(samples[0].contains("1. 夜间公交") && samples[0].contains(bus));
-        assert!(samples[1].contains("暂不支持多人对话") && samples[1].contains("\n\n来源\n[1]"));
-        assert!(
-            samples[2].contains("──") && samples[2].contains(" — ") && samples[2].contains(bus)
-        );
-        assert!(
-            samples[3].contains("• 图书馆开放声音档案\n来源：") && !samples[3].contains("99999")
-        );
-        let dupe = json!({"error_code":0,"result":{"list":[rows[0],rows[0]]}}).to_string();
-        let single = simulate(
-            Settings::default(),
-            vec![
-                (200, dupe.clone()),
-                (200, answer(json!({"items":[{"id":"c1"}]}))),
-            ],
-        )
-        .await??;
-        assert_eq!(single.text.matches("来源：").count(), 1);
-        assert!(!single.text.contains("23 时"));
-        println!(
-            "--- SAMPLE 供稿不足及重复 ---\n{}\n--- END ---",
-            single.text
-        );
-        for (selection, reason) in [
-            (json!({"items":[]}), "news_editor_empty"),
-            (standard, "news_editor_invalid"),
-        ] {
-            let error = simulate(
-                Settings::default(),
-                vec![(200, dupe.clone()), (200, answer(selection))],
-            )
-            .await?
-            .unwrap_err();
-            assert_eq!(error.to_string(), reason);
-        }
-        for (status, body, reason) in [
-            (503, feed.as_str(), "news_source_failed"),
-            (
-                200,
-                r#"{"error_code":1,"result":{"list":[]}}"#,
-                "news_source_failed",
-            ),
-            (
-                200,
-                r#"{"error_code":0,"error_code":0,"result":{"list":[]}}"#,
-                "news_source_failed",
-            ),
-            (
-                200,
-                r#"{"error_code":0,"result":{"list":{}}}"#,
-                "news_source_failed",
-            ),
-            (
-                200,
-                r#"{"error_code":0,"result":{"list":[]}}"#,
-                "news_no_valid_candidates",
-            ),
-        ] {
-            let error = simulate(Settings::default(), vec![(status, body.into())])
-                .await?
-                .unwrap_err();
-            assert_eq!(error.to_string(), reason);
-        }
-        Ok(())
-    }
-}
+#[path = "provider_tests.rs"]
+mod tests;

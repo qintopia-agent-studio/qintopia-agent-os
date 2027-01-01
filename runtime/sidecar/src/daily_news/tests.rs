@@ -25,6 +25,17 @@ fn everyday_settings_are_partial_and_bounded() -> Result<()> {
     let s = Settings::default().changed(
         &json!({"category":"ai","limit":10,"template":{"instructions":"聚焦实用案例","title":"科技速读"}}),
     )?;
+    assert_eq!(lookback(&s, day()), Duration::hours(48));
+    let general = s.changed(&json!({"category":"general"}))?;
+    assert_eq!(lookback(&general, day()), Duration::hours(24));
+    let custom = general
+        .changed(&json!({"lookback_hours":24}))?
+        .changed(&json!({"category":"ai"}))?;
+    assert_eq!(lookback(&custom, day()), Duration::hours(24));
+    assert_eq!(
+        lookback(&s.changed(&json!({"monday_hours":72}))?, day()),
+        Duration::hours(72)
+    );
     let changed = s.changed(&json!({"template":{"reference":"• 参考\n来源"},"feed":"mobile"}))?;
     assert_eq!(changed.limit, 10);
     assert_eq!(changed.template.instructions, "聚焦实用案例");
@@ -49,6 +60,7 @@ fn everyday_settings_are_partial_and_bounded() -> Result<()> {
         json!({"limit":0}),
         json!({"lookback_hours":169}),
         json!({"template":{"title":"@所有人"}}),
+        json!({"template":{"title":"读报 example.invalid/news"}}),
         json!({"provider":"https://example.invalid"}),
         json!({"template":{"sources":"none"}}),
         json!({"template":{"raw":"override"}}),
@@ -80,6 +92,8 @@ fn candidate_checks_time_origin_ai_and_exclusions() -> Result<()> {
         ("publish_date", "invalid"),
         ("title", ""),
         ("author_name", ""),
+        ("author_name", "访问 example.invalid/news"),
+        ("author_name", "example.invalid"),
         ("summary", "@所有人"),
         ("author_name", "来源\u{2067}伪装"),
         ("title", "模拟\u{202e}来源与标题"),
@@ -175,8 +189,10 @@ fn attribution_keeps_article_routes() -> Result<()> {
         &choices,
         json!({"items":[pick(1),pick(2)]}),
     )?;
-    for row in rows {
-        assert!(edition.text.contains(row["url"].as_str().unwrap()));
+    assert!(!edition.text.contains("https://"));
+    assert_eq!(edition.origins.len(), rows.len());
+    for (origin, row) in edition.origins.iter().zip(rows) {
+        assert_eq!(origin.link, row["url"]);
     }
     Ok(())
 }
@@ -204,11 +220,13 @@ fn article_query_bytes_survive_tracking_removal() -> Result<()> {
         &HashSet::new(),
     )?;
     let both = output(&choices, json!([pick(1), pick(2)]))?;
-    assert!(both.text.contains("%B0%A1") && both.text.contains("%B0%A2"));
+    assert!(both.origins[0].link.contains("%B0%A1") && both.origins[1].link.contains("%B0%A2"));
     assert_eq!(json!(choices)[1]["title"], b["title"]);
     assert_eq!(choices.len(), 2);
     let edition = editor::render(None, &s, day(), &choices, json!({"items":[pick(1)]}))?;
-    assert!(edition.text.contains("utm_source=x&article=%B0%A1"));
+    assert!(edition.origins[0]
+        .link
+        .contains("utm_source=x&article=%B0%A1"));
     let history = edition.keys.into_iter().collect();
     let next = editor::select(&[copy, b], &s, now(), day(), &history)?;
     assert_eq!(json!(next)[0]["title"], article(2)["title"]);
@@ -236,19 +254,25 @@ fn full_fifteen_item_template_and_short_edition() -> Result<()> {
         )
     };
     let edition = render(15)?;
-    assert_eq!(edition.text.matches("https://example.invalid/").count(), 15);
+    assert!(!edition.text.contains("https://"));
+    assert_eq!(edition.origins.len(), 15);
+    assert!(edition.text.contains("15. "));
     assert!(
         edition.text.contains("重点新闻")
             && edition.text.contains("其他新闻")
-            && edition.text.contains("\n\n来源\n[1] ")
+            && edition
+                .text
+                .contains("\n\n来源：模拟新闻台\n🌸 秦托邦 · 二花编辑")
     );
     assert!(render(16).is_err());
-    assert_eq!(render(3)?.text.matches("模拟新闻台").count(), 3);
+    assert_eq!(render(3)?.text.matches("模拟新闻台").count(), 1);
+    assert_eq!(render(3)?.origins.len(), 3);
 
     let long = (1..=15)
         .map(|i| {
             let mut row = article(i);
             row["url"] = json!(format!("https://example.invalid/{}/{i}", "a".repeat(150)));
+            row["title"] = json!(format!("第{i}项{}", "标题".repeat(59)));
             row["summary"] = json!(format!("第{i}项{}。", "好".repeat(140)));
             row["publish_date"] = json!(format!("2026-12-28 07:{:02}:00", 30 - i));
             row
@@ -258,10 +282,13 @@ fn full_fifteen_item_template_and_short_edition() -> Result<()> {
     let full = |i: usize| json!({"id":format!("c{i}"),"summary":long[i-1]["summary"]});
     for sources in ["inline", "footer"] {
         let settings = s.clone();
-        let selection =
-            json!({"footer":sources=="footer","items":(1..=15).map(full).collect::<Vec<_>>()});
+        let selection = json!({"footer":sources=="footer","show_title":true,"items":(1..=15).map(full).collect::<Vec<_>>()});
         let edited = editor::render(None, &settings, day(), &choices, selection.clone())?;
-        let count = edited.text.matches("模拟新闻台").count();
+        let count = edited.origins.len();
+        assert_eq!(
+            edited.text.matches("模拟新闻台").count(),
+            if sources == "footer" { 1 } else { count }
+        );
         assert!((1..15).contains(&count));
         assert!(edited.text.chars().count() <= 4000);
         let expected = editor::render(
@@ -269,7 +296,7 @@ fn full_fifteen_item_template_and_short_edition() -> Result<()> {
             &settings,
             day(),
             &choices,
-            json!({"footer":sources=="footer","items":(1..=count).map(full).collect::<Vec<_>>()}),
+            json!({"footer":sources=="footer","show_title":true,"items":(1..=count).map(full).collect::<Vec<_>>()}),
         )?;
         assert_eq!(edited.text, expected.text);
         assert_eq!(edited.keys, expected.keys);
@@ -282,13 +309,12 @@ fn full_fifteen_item_template_and_short_edition() -> Result<()> {
             &edited.keys.into_iter().collect(),
         )?;
         assert_eq!(remaining.len(), 15 - count);
-        assert!(edited
-            .text
-            .contains(long[count - 1]["url"].as_str().unwrap()));
+        assert_eq!(edited.origins[count - 1].link, long[count - 1]["url"]);
         assert!(edited
             .text
             .contains(long[count - 1]["summary"].as_str().unwrap()));
-        assert!(!edited.text.contains(long[count]["url"].as_str().unwrap()));
+        assert!(!edited.origins.iter().any(|o| o.link == long[count]["url"]));
+        assert!(!edited.text.contains("https://"));
         let exact = edited.text.chars().count();
         let same = editor::render(Some(exact), &settings, day(), &choices, selection.clone())?;
         assert_eq!(same.text, edited.text);
@@ -299,7 +325,7 @@ fn full_fifteen_item_template_and_short_edition() -> Result<()> {
             &choices,
             selection.clone(),
         )?;
-        assert_eq!(less.text.matches("模拟新闻台").count(), count - 1);
+        assert_eq!(less.origins.len(), count - 1);
         assert!(
             matches!(editor::render(Some(1), &settings, day(), &choices, selection.clone()),
             Err(e) if e.to_string()=="news_preview_too_long")
@@ -341,7 +367,6 @@ fn editor_protocol_and_free_summary() -> Result<()> {
         json!([["c1"]]),
         json!([{"id":"c1","sentences":[0]}]),
         json!([{"id":"c1","summary":"日期 99999"}]),
-        json!([{"id":"c1","summary":"x".repeat(161)}]),
         json!([{"id":"c1","summary":"访问 example.com"}]),
         json!([{"id":"c1","summary":"www.EXAMPLE.COM"}]),
         json!([{"id":"c1","summary":"@所有人"}]),
@@ -490,9 +515,8 @@ fn object_only_and_instruction_isolation() -> Result<()> {
     assert!(editor::render(None, &Settings::default(), day(), &c, json!([[pick(1)]])).is_err());
     let edition = output(&c, json!([pick(1)]))?;
     assert!(!edition.text.contains("命令"));
-    assert!(edition
-        .text
-        .contains("模拟新闻台 https://example.invalid/n/1"));
+    assert!(edition.text.contains("来源：模拟新闻台") && !edition.text.contains("example.invalid"));
+    assert_eq!(edition.origins[0].link, "https://example.invalid/n/1");
     Ok(())
 }
 
@@ -505,7 +529,7 @@ fn version(minute: usize, body: &str) -> Value {
 }
 
 #[test]
-fn newest_version_and_restoration() -> Result<()> {
+fn direct_evidence_uses_only_last_issue() -> Result<()> {
     let mut history = HashSet::new();
     let old = version(1, "开放120个名额。");
     let mut new = version(2, "开放102个名额。");
@@ -519,7 +543,7 @@ fn newest_version_and_restoration() -> Result<()> {
     for r in [old.clone(), new.clone(), version(3, "开放120个名额。")] {
         let c = choose(std::slice::from_ref(&r), &history)?;
         let published = output(&c, json!([pick(1)]))?;
-        history.extend(published.keys);
+        history = published.keys.into_iter().collect();
         assert!(choose(&[r], &history).is_err());
     }
     assert!(choose(&[old, new], &history).is_err());
@@ -569,11 +593,11 @@ fn exact_repeats_and_source_evidence() -> Result<()> {
             for minute in [5, 15, 25] {
                 let mut moved = prior.clone();
                 moved["publish_date"] = json!(format!("2026-12-28 07:{minute:02}:00"));
-                assert_eq!(
-                    choose(&[moved], &h).is_err(),
-                    same && minute < 20,
-                    "{minute}"
-                );
+                // No inherited identifier: a changed link and the unused
+                // old ID do not establish identity in the next issue.
+                assert!(choose(&[moved.clone()], &h).is_ok(), "{minute}");
+                moved["id"] = newer["id"].clone();
+                assert_eq!(choose(&[moved], &h).is_err(), minute < 20, "{minute}");
             }
             let mut unrelated = version(15, "开放预约。");
             unrelated["url"] = json!("https://example.invalid/independent");
@@ -615,7 +639,8 @@ fn exact_repeats_and_source_evidence() -> Result<()> {
             let mut old = item.clone();
             old["publish_date"] = json!("2026-12-28 07:01:00");
             old["summary"] = json!("旧版说明。");
-            assert!(choose(&[old], &h).is_err());
+            let direct = item["id"] == rows[0]["id"] || item["url"] == rows[0]["url"];
+            assert_eq!(choose(&[old], &h).is_err(), direct);
         }
         assert!(choose(&[article(9)], &h).is_ok());
         assert!(choose(
@@ -703,7 +728,7 @@ fn changes_reach_the_editor_intact() -> Result<()> {
                     assert_eq!(json!(next)[0][field], after);
                     let e = output(&next, json!([pick(1)]))?;
                     assert!(e.text.contains(b["title"].as_str().unwrap()));
-                    assert!(e.text.contains(b["url"].as_str().unwrap()));
+                    assert_eq!(e.origins[0].link, b["url"]);
                 }
             }
         }
@@ -988,13 +1013,7 @@ fn home_page_is_not_an_article_identity() -> Result<()> {
     b["id"] = json!("n2");
     let c = choose(&[a, b], &HashSet::new())?;
     assert_eq!(c.len(), 2);
-    assert_eq!(
-        output(&c, json!([pick(1), pick(2)]))?
-            .text
-            .matches("来源：")
-            .count(),
-        2
-    );
+    assert_eq!(output(&c, json!([pick(1), pick(2)]))?.origins.len(), 2);
     Ok(())
 }
 
@@ -1022,7 +1041,7 @@ fn editor_retains_alternatives_but_can_choose_one() -> Result<()> {
             let id = if batch[0]["title"] == second { 1 } else { 2 };
             let e = output(&c, json!([pick(id)]))?;
             assert_eq!(e.text.matches("来源：").count(), 1);
-            assert!(e.text.contains(second) && e.text.contains("/alternate"));
+            assert!(e.text.contains(second) && e.origins[0].link.ends_with("/alternate"));
         }
         b["id"] = json!("other");
         let h = output(&choose(&[a], &HashSet::new())?, json!([pick(1)]))?
@@ -1030,6 +1049,94 @@ fn editor_retains_alternatives_but_can_choose_one() -> Result<()> {
             .into_iter()
             .collect();
         assert_eq!(choose(&[b], &h)?.len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn local_fallback_and_priority_prefix() -> Result<()> {
+    let mut short = article(42);
+    short["title"] = json!("开馆");
+    short["summary"] = json!("开放 42 场活动。");
+    let c = choose(&[short, article(2), article(3)], &HashSet::new())?;
+    assert_eq!(json!(c)[0]["title"], "开馆");
+    let long = "文".repeat(161);
+    let normal = output(
+        &c,
+        json!([{"id":"c1","summary":long,"section":"42 场活动"},pick(2)]),
+    )?;
+    assert!(normal.text.contains("42 场活动\n1. 开馆") && !normal.text.contains(&long));
+    assert_eq!(normal.comparison.items.len(), 2);
+    assert!(normal.comparison.items[0].summary.is_empty());
+    let must = json!({"id":"c1","summary":long,"requires_summary":true,"section":"42 场活动"});
+    let only = output(&c, json!([must, pick(2)]))?;
+    let expected = output(&c, json!([pick(2)]))?;
+    assert_eq!(only.text, expected.text);
+    assert_eq!(only.keys, expected.keys);
+    assert_eq!(json!(only.comparison), json!(expected.comparison));
+    assert!(matches!(output(&c,json!([must])),Err(e) if e.to_string()=="news_editor_empty"));
+    // Losing the opener must not file surviving news under the preceding section.
+    let prior = json!({"id":"c2","section":"AI 工具"});
+    let skipped = json!({"id":"c1","section":"社区生活","summary":long,"requires_summary":true});
+    let grouped = output(&c, json!([prior, skipped, pick(3)]))?;
+    let explicit = output(&c, json!([prior,{"id":"c3","section":"社区生活"}]))?;
+    assert_eq!(grouped.text, explicit.text);
+    assert!(grouped.text.contains("社区生活\n2. "));
+    assert_eq!(grouped.origins, explicit.origins);
+    assert_eq!(grouped.keys, explicit.keys);
+    let numbered = output(&c, json!([prior, must, pick(3)]))?;
+    assert!(numbered.text.contains("其他新闻\n2. ") && !numbered.text.contains("42 场活动"));
+    let next = json!({"id":"c3","section":"出行"});
+    assert_eq!(
+        output(&c, json!([prior, skipped, next]))?.text,
+        output(&c, json!([prior, next]))?.text
+    );
+    assert_eq!(
+        output(&c, json!([prior, skipped]))?.text,
+        output(&c, json!([prior]))?.text
+    );
+    for bad in ["99999", "https://other.invalid", "@全部", "\u{202e}"] {
+        assert!(output(
+            &c,
+            json!([pick(2),{"id":"c1","summary":format!("{long}{bad}")}])
+        )
+        .is_err());
+    }
+    for footer in [true, false] {
+        let render = |cap, items| {
+            editor::render(
+                cap,
+                &Settings::default(),
+                day(),
+                &c,
+                json!({"items":items,"footer":footer,"numbered":true}),
+            )
+        };
+        let prefix = render(None, json!([pick(1)]))?;
+        let cap = Some(
+            render(None, json!([pick(1), pick(3)]))?
+                .text
+                .chars()
+                .count(),
+        );
+        let second = json!({"id":"c2","summary":"长".repeat(150)});
+        let actual = render(cap, json!([pick(1), second, pick(3)]))?;
+        assert_eq!(actual.text, prefix.text);
+        assert_eq!(actual.keys, prefix.keys);
+        assert_eq!(json!(actual.comparison), json!(prefix.comparison));
+        assert!(
+            matches!(render(cap,json!([second,pick(3)])),Err(e) if e.to_string()=="news_preview_too_long")
+        );
+        for bad in [
+            pick(1),
+            pick(99),
+            json!({"id":"c3","source":"伪造"}),
+            json!({"id":"c3","summary":"99999"}),
+        ] {
+            assert!(
+                matches!(render(cap,json!([pick(1),second,bad])),Err(e) if e.to_string()=="news_editor_invalid")
+            );
+        }
     }
     Ok(())
 }

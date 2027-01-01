@@ -19,7 +19,7 @@ pub(crate) struct Settings {
     pub provider: String,
     pub feed: String,
     pub limit: usize,
-    pub lookback_hours: i64,
+    pub lookback_hours: Option<i64>,
     pub monday_hours: i64,
     pub template: Template,
 }
@@ -41,11 +41,12 @@ impl Default for Settings {
             provider: provider::CATALOG[0].id.into(),
             feed: "default".into(),
             limit: 15,
-            lookback_hours: 24,
+            lookback_hours: None,
             monday_hours: 0,
             template: Template {
                 title: "每日新闻".into(),
-                instructions: "简洁客观，重点在前，每条至多一句摘要，逐条标源。".into(),
+                instructions: "重点在前，数字编号，每条一句话，不另列标题，来源名称集中放在最后。"
+                    .into(),
                 reference: String::new(),
             },
         }
@@ -60,8 +61,11 @@ pub(crate) fn display_control(c: char) -> bool {
 }
 
 fn clean(s: &str, max: usize) -> bool {
-    s.chars().count() <= max
-        && !s.chars().any(display_control)
+    s.chars().count() <= max && safe_text(s)
+}
+
+fn safe_text(s: &str) -> bool {
+    !s.chars().any(display_control)
         && !s.contains("://")
         && !s.contains("@")
         && !s.to_ascii_lowercase().contains("www.")
@@ -74,7 +78,7 @@ impl Settings {
         ensure!(
             matches!(self.category.as_str(), "general" | "ai")
                 && (1..=20).contains(&self.limit)
-                && (1..=168).contains(&self.lookback_hours)
+                && self.lookback_hours.is_none_or(|h| (1..=168).contains(&h))
                 && (0..=168).contains(&self.monday_hours)
                 && clean(&self.preference, 300)
                 && self.exclude.len() <= 20
@@ -83,6 +87,7 @@ impl Settings {
                     .iter()
                     .all(|s| !s.trim().is_empty() && clean(s, 40))
                 && clean(&t.title, 40)
+                && !editor::WEB.is_match(&t.title)
                 && !t.title.trim().is_empty()
                 && clean(&t.instructions, 600)
                 && t.reference.chars().count() <= MAX_EDITION_CHARS
@@ -146,8 +151,6 @@ pub(crate) struct HistoryKey {
     link: Option<String>,
     content: String,
     published: DateTime<Utc>,
-    // Most recent directly matching edition of this exact text.
-    through: DateTime<Utc>,
 }
 
 impl HistoryKey {
@@ -156,10 +159,34 @@ impl HistoryKey {
     }
 }
 
+// Only this content projection crosses the model boundary. Never serialize
+// the edition itself (it contains the delivery text and source evidence).
+#[derive(Debug, Clone, Serialize)]
+struct Comparison {
+    day: NaiveDate,
+    items: Vec<Story>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct Story {
+    title: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Attribution {
+    pub title: String,
+    pub source: String,
+    pub link: String,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Edition {
+    comparison: Comparison,
     pub text: String,
     pub keys: Vec<HistoryKey>,
+    pub origins: Vec<Attribution>,
     pub oldest: DateTime<Utc>,
 }
 
@@ -168,6 +195,7 @@ pub(crate) fn lookback(s: &Settings, day: NaiveDate) -> Duration {
         s.monday_hours
     } else {
         s.lookback_hours
+            .unwrap_or(if s.category == "ai" { 48 } else { 24 })
     };
     Duration::hours(hrs)
 }

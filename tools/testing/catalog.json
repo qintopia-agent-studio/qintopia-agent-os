@@ -12,7 +12,7 @@
           "aliases": [],
           "executor": "cargo",
           "target": {
-            "path": "runtime/sidecar/src/daily_news/provider.rs",
+            "path": "runtime/sidecar/src/daily_news/provider_tests.rs",
             "manifest": "runtime/sidecar/Cargo.toml",
             "features": [],
             "filter": "daily_news::provider::tests::source_contract_denies_error_payload_and_shape_drift",
@@ -33,7 +33,7 @@
           "aliases": [],
           "executor": "cargo",
           "target": {
-            "path": "runtime/sidecar/src/daily_news/provider.rs",
+            "path": "runtime/sidecar/src/daily_news/provider_tests.rs",
             "manifest": "runtime/sidecar/Cargo.toml",
             "features": [],
             "filter": "daily_news::provider::tests::source_paging_and_credentials_never_enter_catalog_or_plan",
@@ -180,7 +180,7 @@
           "aliases": [],
           "executor": "cargo",
           "target": {
-            "path": "runtime/sidecar/src/daily_news/provider.rs",
+            "path": "runtime/sidecar/src/daily_news/provider_tests.rs",
             "manifest": "runtime/sidecar/Cargo.toml",
             "features": [],
             "filter": "daily_news::provider::tests::queued_request_cannot_start_after_timeout",
@@ -201,7 +201,7 @@
           "aliases": [],
           "executor": "cargo",
           "target": {
-            "path": "runtime/sidecar/src/daily_news/provider.rs",
+            "path": "runtime/sidecar/src/daily_news/provider_tests.rs",
             "manifest": "runtime/sidecar/Cargo.toml",
             "features": [],
             "filter": "daily_news::provider::tests::cancelling_in_flight_stops_pagination",
@@ -243,7 +243,7 @@
           "aliases": [],
           "executor": "cargo",
           "target": {
-            "path": "runtime/sidecar/src/daily_news/provider.rs",
+            "path": "runtime/sidecar/src/daily_news/provider_tests.rs",
             "manifest": "runtime/sidecar/Cargo.toml",
             "features": [],
             "filter": "daily_news::provider::tests::source_and_editor_round_trip_over_loopback",
@@ -323,14 +323,14 @@
         },
         {
           "id": "daily-news/latest",
-          "name": "直接来源新旧、恢复与历史",
+          "name": "同源新旧与仅对照最近一期",
           "aliases": [],
           "executor": "cargo",
           "target": {
             "path": "runtime/sidecar/src/daily_news/tests.rs",
             "manifest": "runtime/sidecar/Cargo.toml",
             "features": [],
-            "filter": "daily_news::tests::newest_version_and_restoration",
+            "filter": "daily_news::tests::direct_evidence_uses_only_last_issue",
             "args": ["--", "--exact"],
             "count_strategy": "cargo"
           },
@@ -338,7 +338,7 @@
           "timeout_seconds": 600,
           "required": true,
           "boundary": {
-            "real": ["直接来源新旧、恢复与历史"],
+            "real": ["同源新旧与仅对照最近一期"],
             "simulated": ["本地新闻和配置数据"]
           }
         },
@@ -470,7 +470,7 @@
         },
         {
           "id": "daily-news/historical-copy",
-          "name": "跨来源完全重复与同源恢复",
+          "name": "对照上一期的完全重复与实质更新",
           "aliases": [],
           "executor": "cargo",
           "target": {
@@ -485,7 +485,7 @@
           "timeout_seconds": 600,
           "required": true,
           "boundary": {
-            "real": ["跨来源完全重复与同源恢复"],
+            "real": ["对照上一期的完全重复与实质更新"],
             "simulated": ["本地新闻和配置数据"]
           }
         },
@@ -495,7 +495,7 @@
           "aliases": [],
           "executor": "cargo",
           "target": {
-            "path": "runtime/sidecar/src/daily_news/provider.rs",
+            "path": "runtime/sidecar/src/daily_news/provider_tests.rs",
             "manifest": "runtime/sidecar/Cargo.toml",
             "features": [],
             "filter": "daily_news::provider::tests::offline_editions_and_rejected_responses",
@@ -507,6 +507,90 @@
           "required": true,
           "boundary": {
             "real": ["同批换模板、按反馈重排、少稿与空稿回环"],
+            "simulated": ["本机供稿和编辑服务"]
+          }
+        },
+        {
+          "id": "daily-news/priority",
+          "name": "短标题、局部降级与预算按序截停",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::tests::local_fallback_and_priority_prefix",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["短标题、局部降级与预算按序截停"],
+            "simulated": ["本地新闻和配置数据"]
+          }
+        },
+        {
+          "id": "daily-news/last-issue",
+          "name": "同计划最近一次确认已刊的输入隔离",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/provider_tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::provider::tests::last_confirmed_issue_is_context_only",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["同计划最近一次确认已刊的输入隔离"],
+            "simulated": ["本机供稿和编辑服务"]
+          }
+        },
+        {
+          "id": "daily-news/trial",
+          "name": "同批连续试稿、上限与正式设置隔离",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/provider_tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::provider::tests::preview_rounds_keep_saved_settings_separate",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["同批连续试稿、上限与正式设置隔离"],
+            "simulated": ["本机供稿和编辑服务"]
+          }
+        },
+        {
+          "id": "daily-news/shared-supply",
+          "name": "八页供稿共用、双时间窗、署名与改稿隔离",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/provider_tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::provider::tests::shared_supply_two_editions_and_revision",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["八页供稿共用、双时间窗、署名与改稿隔离"],
             "simulated": ["本机供稿和编辑服务"]
           }
         }
