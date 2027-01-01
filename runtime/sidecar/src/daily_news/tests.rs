@@ -92,6 +92,9 @@ fn candidate_checks_time_origin_ai_and_exclusions() -> Result<()> {
         ("publish_date", "2026-12-27 07:59:59"),
         ("publish_date", "invalid"),
         ("title", ""),
+        ("title", "https://example.invalid/42"),
+        ("title", "开放 https://example.invalid/隐蔽\u{202e}"),
+        ("title", "开放 @所有人 https://example.invalid/42"),
         ("author_name", ""),
         ("author_name", "访问 example.invalid/news"),
         ("author_name", "example.invalid"),
@@ -435,6 +438,14 @@ fn editor_protocol_and_free_summary() -> Result<()> {
             output(&c, json!([{"id":"c1","summary":text}])).is_err(),
             "{text}"
         );
+    }
+    // An ordinal must not disguise a new fact, even when a different marker is used.
+    for text in ["1.5公里", "1、追加 76 个名额", "①追加 76 个名额", "⑳ 公告"] {
+        let mut v = valid.clone();
+        v["text"] = json!(format!(
+            "每日新闻 12月28日 周一\n{text}\n来源：模拟新闻台\n秦托邦 · 二花编辑"
+        ));
+        assert!(check(v).is_err(), "{text}");
     }
     let original = valid["text"].as_str().unwrap();
     for (from, to) in [
@@ -911,19 +922,25 @@ fn excluded_update_never_revives_old_version() -> Result<()> {
             [open.clone(), changed.clone()],
             [changed.clone(), open.clone()],
         ] {
-            let rows = choose(&pair, &HashSet::new());
-            if field == "title" {
-                assert!(rows.is_err());
-                let group = choose(
-                    &[pair[0].clone(), pair[1].clone(), article(8)],
-                    &HashSet::new(),
-                )?;
-                assert_eq!(group.len(), 1);
-                assert_eq!(json!(group)[0]["title"], article(8)["title"]);
-            } else {
-                let c = rows?;
-                assert_eq!(json!(c)[0]["summary"], "更正，今晚取消开放。□");
-            }
+            let c = choose(&pair, &HashSet::new())?;
+            assert_eq!(c.len(), 1);
+            assert_eq!(json!(c)[0][field], "更正，今晚取消开放。□");
+            let group = choose(
+                &[pair[0].clone(), pair[1].clone(), article(8)],
+                &HashSet::new(),
+            )?;
+            assert_eq!(group.len(), 2);
+            assert!(json!(group)
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["title"] == article(8)["title"]));
+            let edition = output(&c, json!([pick(1)]))?;
+            assert_eq!(edition.origins[0].title, changed["title"]);
+            assert!(!edition.text.contains("example.invalid"));
+            assert!(!json!(edition.comparison)
+                .to_string()
+                .contains("news@latest"));
         }
     }
     for (field, bad) in [
@@ -1180,6 +1197,54 @@ fn editor_retains_alternatives_but_can_choose_one() -> Result<()> {
 
 #[test]
 fn final_copy_is_verbatim_or_rejected() -> Result<()> {
+    // Only the presentation differs. The two attributions must still match exactly.
+    let mut bus = article(1);
+    bus["title"] = json!("公交延长运营");
+    bus["summary"] = json!("夜班车延长运营");
+    let mut library = article(2);
+    library["author_name"] = json!("图书馆");
+    library["title"] = json!("开放阅览室");
+    library["summary"] = json!("阅览室恢复开放");
+    let choices = choose(&[bus, library], &HashSet::new())?;
+    let issue = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+    let review = |text: &str, second: usize| {
+        editor::verify(
+            None,
+            &Settings::default(),
+            issue,
+            &choices,
+            json!({"text":text,"references":[{"id":"c1","line":3},{"id":"c2","line":second}]}),
+        )
+    };
+    let full = "每日新闻 · 1月1日 周五\n早安呀！\n① 夜班车延长运营\n② 阅览室恢复开放\n来源：模拟新闻台/图书馆\n秦托邦 · 二花编辑";
+    for text in [
+        full.to_owned(),
+        full.replace('①', "1、")
+            .replace('②', "2、")
+            .replace('/', "，"),
+    ] {
+        assert_eq!(review(&text, 4)?.text, text);
+    }
+    let inline = full
+        .replace("运营\n", "运营\n\n来源：模拟新闻台\n")
+        .replace("来源：模拟新闻台/", "\n来源：");
+    assert_eq!(review(&inline, 6)?.text, inline);
+    for bad in [
+        inline.replace("来源：模拟新闻台", "来源：图书馆"),
+        inline.replace("来源：图书馆", ""),
+        inline.replace("来源：图书馆", "来源：模拟新闻台、图书馆"),
+    ] {
+        assert!(review(&bad, 6).is_err());
+    }
+    for bad in [
+        full.replace('①', "③"),
+        full.replace("周五", "周三"),
+        full.replace("1月1日", "11月1日"),
+        full.replace("/图书馆", "/冒名"),
+        full.replace("模拟新闻台/图书馆", "图书馆/模拟新闻台"),
+    ] {
+        assert!(review(&bad, 4).is_err());
+    }
     let mut short = article(42);
     short["title"] = json!("开馆");
     short["summary"] = json!("开放 42 场活动。");
@@ -1194,6 +1259,12 @@ fn final_copy_is_verbatim_or_rejected() -> Result<()> {
     assert_eq!(e.references[0].end, Some(5));
     assert_eq!(e.origins[0].title, "开馆");
     assert_eq!(e.origins.len(), 2);
+    // A lone credit between two stories is an incomplete inline set, even for the same source.
+    let mut partial = copy.clone();
+    partial["text"] = json!(exact
+        .replace("\n\n☕", "\n来源：模拟新闻台\n☕")
+        .replace("新进展。\n来源：模拟新闻台", "新进展。"));
+    assert!(check(None, partial).is_err());
     let mut swapped = copy.clone();
     swapped["references"][0]["id"] = json!("c2");
     swapped["references"][1]["id"] = json!("c1");
@@ -1204,9 +1275,21 @@ fn final_copy_is_verbatim_or_rejected() -> Result<()> {
         v["text"] = json!(exact.replace("社区", label));
         assert!(editor::verify(None, &excluded, day(), &c, v).is_err());
     }
-    let mut missing = copy.clone();
-    missing["references"][0]["line"] = json!(5);
-    assert!(check(None, missing).is_err());
+    let mut opening = copy.clone();
+    opening["references"][0]["line"] = json!(5);
+    assert_eq!(check(None, opening.clone())?.text, exact);
+    for extra in [
+        "今天有 999 项",
+        "参考 fake.invalid",
+        "来源：伪造",
+        "＠所有人",
+    ] {
+        let mut bad = opening.clone();
+        bad["text"] = json!(exact.replace("早上好", extra));
+        assert!(check(None, bad).is_err(), "{extra}");
+    }
+    let banned = s.changed(&json!({"exclude":["社区"]}))?;
+    assert!(editor::verify(None, &banned, day(), &c, opening).is_err());
     let title = output(&c, json!([pick(1)]))?;
     assert!(title.text.contains("1. 开馆\n") && title.comparison.items[0].text == "1. 开馆");
     // The cap applies to the complete string including attribution and newlines.
