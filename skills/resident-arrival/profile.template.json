@@ -9,6 +9,7 @@
       "peer_uid": null,
       "token_sha256": null,
       "operators": [],
+      "formal_routes": {},
       "routes": {
         "一栋": null,
         "二栋": null
