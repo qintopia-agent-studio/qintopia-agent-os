@@ -715,11 +715,30 @@ async fn resident_arrival_postgres_shared_feed_cannot_own_live_route() -> Result
         .await
         .unwrap_err();
     conflict(err);
+    // Same shared listener, different mode: acknowledge the original work
+    // and advance the page without letting this worker consume it.
+    assert_eq!(
+        store.accept(&simulated).await?.receipt_id,
+        fixture_ack.receipt_id
+    );
+    store
+        .accept_page(
+            source,
+            property,
+            None,
+            "shared",
+            std::slice::from_ref(&simulated),
+        )
+        .await?;
     let held = store
         .claim(source, property, Uuid::new_v4())
         .await?
         .unwrap();
     assert_eq!(held.inbox_id, shadow.receipt_id);
+    assert!(store
+        .claim(source, property, Uuid::new_v4())
+        .await?
+        .is_none());
     let queued = verified("queued-shadow")?;
     store.accept(&queued).await?;
     // Model an upgrade with a receipt already returned by the old listener.
@@ -764,7 +783,7 @@ async fn resident_arrival_postgres_shared_feed_cannot_own_live_route() -> Result
         .claim_for(source, property, Uuid::new_v4(), true)
         .await?
         .is_none());
-    assert!(sqlx::query_scalar::<_,bool>("SELECT s.cursor IS NULL AND i.status='queued' AND w.target_agent='erhua' FROM qintopia_agent_os.welcome_sources s JOIN qintopia_agent_os.welcome_inbox i USING(source_instance,property_id) JOIN qintopia_agent_os.work_items w ON w.id=i.work_item_id WHERE i.id=$1")
+    assert!(sqlx::query_scalar::<_,bool>("SELECT s.cursor='shared' AND i.status='queued' AND w.target_agent='erhua' FROM qintopia_agent_os.welcome_sources s JOIN qintopia_agent_os.welcome_inbox i USING(source_instance,property_id) JOIN qintopia_agent_os.work_items w ON w.id=i.work_item_id WHERE i.id=$1")
         .bind(fixture_ack.receipt_id).fetch_one(&store.pool).await?);
     assert!(sqlx::query_scalar::<_,bool>("SELECT w.target_agent='anan' AND NOT (w.metadata ? 'arrival_epoch') FROM qintopia_agent_os.work_items w JOIN qintopia_agent_os.welcome_inbox i ON i.work_item_id=w.id WHERE i.id=$1")
         .bind(shadow.receipt_id).fetch_one(&store.pool).await?);

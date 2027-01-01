@@ -38,7 +38,10 @@ PMS 的 `058_integration_events.sql` 将换房 `MOVE_UNIT` 映射为
 - [历史签到][]。签到能否授予入住依据取决于 PMS 记录时间。签名时间、重投时间和接收时间不能代替它。同版与领先回读共用原签到核验。
 - [跨模式领取][]。已标记来源的排队和租约过期任务只能在原模式领取，原回执不改写。
 - [升级积压][]。区分同版本恢复和旧版切换。旧工作先按[接收器升级约定](../../skills/resident-arrival/README.md#排房事件接收与消费)核清，正式入口不认领来源未确认的工作。
+- [幂等误拒][]。模拟与影子使用同一共享入口。同正文重投可取回原回执并继续翻页。领取仍核对原模式和代次，不能代为消费原任务。修复前复现同入口误报 409，修复后再次运行独立库 25 项全部通过。
 
+[幂等误拒]:
+  https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/831#discussion_r5117792081
 [历史签到]:
   https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/831#discussion_r5117746592
 [跨模式领取]:

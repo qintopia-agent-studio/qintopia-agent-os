@@ -29,12 +29,14 @@ pub struct Claim {
     epoch: i64,
 }
 
-// An opted-in fixture also creates Erhua work. The original listener
-// cannot be inferred from the current route, mode or target agent alone.
+// Live uses the dedicated listener. The shared listener creates Erhua
+// work only for opted-in synthetic sources. A switch to shadow preserves
+// that receipt, but claim_for still requires the exact original mode.
 // Pre-upgrade Anan work belongs only to the shared listener.
 const SAME_INGRESS: &str = "(
     (w.requester_agent='erhua' AND w.target_agent='erhua'
-        AND w.metadata->>'arrival_mode'=s.mode AND w.metadata ? 'arrival_epoch')
+        AND w.metadata ? 'arrival_epoch'
+        AND w.metadata->>'arrival_mode'=CASE WHEN s.mode='live' THEN 'live' ELSE 'synthetic' END)
     OR (s.mode<>'live' AND w.requester_agent='anan' AND w.target_agent='anan'
         AND NOT (w.metadata ? 'arrival_epoch')))";
 
