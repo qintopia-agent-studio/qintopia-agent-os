@@ -29,6 +29,10 @@ enum Edit {
 }
 
 pub(super) fn valid_copy(text: &str) -> bool {
+    // Python's str.isprintable allows ASCII space but rejects format
+    // marks (including bidi overrides), private use and other separators.
+    static HIDDEN: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"[^\p{L}\p{M}\p{N}\p{P}\p{S} ]").unwrap());
     static NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"[零一二三四五六七八九十百千万两][\s.、-]*[零一二三四五六七八九十百千万两栋楼号室年月日点层单元房]").unwrap()
     });
@@ -41,10 +45,9 @@ pub(super) fn valid_copy(text: &str) -> bool {
         && text.matches("{arrival}").count() == 1
         && text.matches("{about}").count() <= 1
         && !rest.trim().is_empty()
+        && !HIDDEN.is_match(&rest)
         && !NUMBER.is_match(&rest)
-        && !rest
-            .chars()
-            .any(|c| c.is_control() || c.is_numeric() || "{}@:/".contains(c))
+        && !rest.chars().any(|c| c.is_numeric() || "{}@:/".contains(c))
         && ![
             "微信", "手机", "电话", "证件", "房号", "http", "www.", "入住", "退房",
         ]
