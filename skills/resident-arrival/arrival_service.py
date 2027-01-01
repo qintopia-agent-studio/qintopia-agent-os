@@ -10,7 +10,7 @@ from datetime import date
 
 from arrival_access import ArrivalError
 
-FIELDS = ("花名", "姓名", "自我介绍", "你的家乡", "专业|职业", "兴趣爱好是", "您最期待在社区入住期间获得什么")
+FIELDS = ("自我介绍", "你的家乡", "专业|职业", "兴趣爱好是", "您最期待在社区入住期间获得什么")
 SENSITIVE = re.compile(
     r"(?:电话|手机|身份证|证件|护照|银行卡|支付宝|付款|支付|内部|备注|密码|微信|联系方式|https?://|www\.|@|"
     r"(?:\+?\d[\s()\-]*){7,}|\b\d{17}[\dXx]\b)", re.I)
@@ -23,12 +23,18 @@ def safe_text(value, limit=180):
     return text if len(text) <= limit else text[:limit].rstrip() + "…"
 
 
+def public_name(material):
+    alias = material.get("花名")
+    raw = material.get("获准公开姓名") if alias == "" else alias
+    return safe_text(raw) if isinstance(raw, str) and len(raw) <= 180 else ""
+
+
 def compose(material, arrival_date):
     expected = date.fromisoformat(arrival_date)
     if expected.isoformat() != arrival_date:
         raise ArrivalError("arrival_date_required")
     fields = {key: safe_text(material.get(key)) for key in FIELDS}
-    name = fields["花名"] or fields["姓名"] or "一位新伙伴"
+    name = public_name(material) or "一位新伙伴"
     pieces = [f"{name}预计于{expected.year}年{expected.month}月{expected.day}日入住。"]
     for key, label in (("自我介绍", "自我介绍"), ("你的家乡", "家乡"), ("专业|职业", "专业／职业"),
                        ("兴趣爱好是", "兴趣爱好"), ("您最期待在社区入住期间获得什么", "入住期待")):

@@ -111,6 +111,14 @@ class ServiceTests(unittest.TestCase):
             assert building == "一栋" and target == TARGET
         return "erhua"
 
+    def test_only_explicit_public_name_can_replace_empty_alias(self):
+        data = {"姓名": "登记名", "获准公开姓名": "模拟住客"}
+        for alias, expected in [("小禾", "小禾"), ("", "模拟住客"), ("微信12345678", "一位新伙伴")]:
+            text = compose({**data, "花名": alias}, "2026-12-03")
+            self.assertTrue(text.startswith(expected))
+            self.assertNotIn("登记名", text)
+        self.assertNotIn("模拟住客", compose(data, "2026-12-03"))
+
     def test_no_card_sends_only_date_and_public_text(self):
         c = context()
         service, ledger = self.service([("context", c), ("context", c), ("context", c),

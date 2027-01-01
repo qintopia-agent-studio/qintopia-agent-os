@@ -21,7 +21,7 @@ from urllib.parse import quote, urlsplit
 
 IDENTITY_FIELDS = ("name", "nickname", "phone")
 CONTENT_FIELDS = ("arrival", "nights", "room_type", "occupation", "interests")
-FIELDS = (*IDENTITY_FIELDS, *CONTENT_FIELDS, "consent", "status")
+FIELDS = (*IDENTITY_FIELDS, *CONTENT_FIELDS, "consent", "status", "name_public")
 MAX_BYTES = 128 * 1024
 PRIVATE_MAX_BYTES = 16 * 1024
 FEISHU_HOST = "open.feishu.cn"
