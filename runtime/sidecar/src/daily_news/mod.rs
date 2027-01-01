@@ -170,8 +170,7 @@ struct Comparison {
 #[derive(Debug, Clone, Serialize)]
 struct Story {
     title: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    summary: String,
+    text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,8 +180,17 @@ pub(crate) struct Attribution {
     pub link: String,
 }
 
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Reference {
+    pub id: String,
+    pub line: usize,
+    pub end: Option<usize>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Edition {
+    pub references: Vec<Reference>,
     comparison: Comparison,
     pub text: String,
     pub keys: Vec<HistoryKey>,

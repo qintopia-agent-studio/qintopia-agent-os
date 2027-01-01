@@ -159,6 +159,7 @@ impl Client {
     fn edit(
         &self,
         s: &Settings,
+        day: NaiveDate,
         items: &mut [editor::Candidate],
         previous: Option<&Comparison>,
         preview: Option<usize>,
@@ -170,8 +171,9 @@ impl Client {
             30
         }));
         const MAX_INPUT: usize = 512 * 1024;
+        let (date, weekday) = editor::calendar(day);
         let encode = |items: &[editor::Candidate]| {
-            let data = json!({"previous":previous,"budget":editor::budget(preview),"category":s.category,"preference":s.preference,"exclude":s.exclude,
+            let data = json!({"date":date,"weekday":weekday,"previous":previous,"budget":editor::budget(preview),"category":s.category,"preference":s.preference,"exclude":s.exclude,
                 "limit":s.limit,"template":{"title":s.template.title,"instructions":s.template.instructions,
                 "reference":layout(&s.template.reference)},"exclusive":editor::exclusive(items),"candidates":items});
             serde_json::to_vec(
@@ -182,7 +184,7 @@ impl Client {
         let mut body = encode(items)?;
         if body.len() > MAX_INPUT {
             // The candidate JSON is itself a string in the request. Remove whole
-            // summaries oldest first, from the exact view later used by render.
+            // summaries oldest first, from the exact view later used by verify.
             let size = |s: &str| -> Result<usize> {
                 Ok(serde_json::to_vec(&serde_json::to_string(s)?)?.len())
             };
@@ -382,9 +384,15 @@ impl Batch<'_> {
             "news_editor_failed",
             gate,
             move |check| {
-                let selection =
-                    client.edit(&s, &mut candidates, previous.as_ref(), preview_chars, check)?;
-                editor::render(preview_chars, &s, day, &candidates, selection)
+                let response = client.edit(
+                    &s,
+                    day,
+                    &mut candidates,
+                    previous.as_ref(),
+                    preview_chars,
+                    check,
+                )?;
+                editor::verify(preview_chars, &s, day, &candidates, response)
             },
         )
         .await

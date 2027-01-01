@@ -155,7 +155,7 @@
         },
         {
           "id": "daily-news/templates",
-          "name": "整条排版、条数、预览及溢出后仍验证",
+          "name": "终稿条数、来源、预览及整稿预算",
           "aliases": [],
           "executor": "cargo",
           "target": {
@@ -170,7 +170,7 @@
           "timeout_seconds": 600,
           "required": true,
           "boundary": {
-            "real": ["整条排版、条数、预览及溢出后仍验证"],
+            "real": ["终稿条数、来源、预览及整稿预算"],
             "simulated": ["本地新闻和配置数据"]
           }
         },
@@ -512,14 +512,14 @@
         },
         {
           "id": "daily-news/priority",
-          "name": "短标题、局部降级与预算按序截停",
+          "name": "原样交付、跨条引用与超限整稿拒绝",
           "aliases": [],
           "executor": "cargo",
           "target": {
             "path": "runtime/sidecar/src/daily_news/tests.rs",
             "manifest": "runtime/sidecar/Cargo.toml",
             "features": [],
-            "filter": "daily_news::tests::local_fallback_and_priority_prefix",
+            "filter": "daily_news::tests::final_copy_is_verbatim_or_rejected",
             "args": ["--", "--exact"],
             "count_strategy": "cargo"
           },
@@ -527,7 +527,7 @@
           "timeout_seconds": 600,
           "required": true,
           "boundary": {
-            "real": ["短标题、局部降级与预算按序截停"],
+            "real": ["原样交付、跨条引用与超限整稿拒绝"],
             "simulated": ["本地新闻和配置数据"]
           }
         },

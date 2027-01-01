@@ -96,7 +96,16 @@ fn queued_request_cannot_start_after_timeout() -> Result<()> {
             Timeout::from_millis(25),
             "news_editor_failed",
             &mut allowed,
-            move |check| editor.edit(&Settings::default(), &mut [], None, Some(3500), check),
+            move |check| {
+                editor.edit(
+                    &Settings::default(),
+                    "2026-12-26".parse()?,
+                    &mut [],
+                    None,
+                    Some(3500),
+                    check,
+                )
+            },
         )
         .await;
         assert!(matches!(result,Err(err) if err.to_string()=="news_editor_failed"));
@@ -309,16 +318,18 @@ async fn round_trip(preview: Option<usize>) -> Result<()> {
                 assert!(payload["tools"].is_null());
                 let fields:Value=serde_json::from_str(payload["messages"][1]["content"].as_str().unwrap())?;
                 assert_eq!(fields["budget"],if short {84} else if preview==Some(3500){3500}else{4000});
-                assert_eq!(fields, json!({"previous":null,"budget":fields["budget"],"category":"ai","preference":"","exclude":[],"limit":15,
+                assert_eq!(fields, json!({"date":"12月26日","weekday":"星期六","previous":null,"budget":fields["budget"],"category":"ai","preference":"","exclude":[],"limit":15,
                     "template":Settings::default().template,
                     "exclusive":[["c1","c2"]],
                     "candidates":[{"id":"c1","title":"模拟大模型应用发布 □","summary":"本期包含 3 个案例。原文见 □，参考 □。",
-                        "source_chars":5,"published":"2026-12-26T00:00:01Z"},
-                    {"id":"c2","title":"模拟小模型应用发布","summary":"本期包含 3 个案例。原文另见 □，涉及 Node.js。","source_chars":5,"published":"2026-12-26T00:00:01Z"}]}));
+                        "source":"模拟编辑部","published":"2026-12-26T00:00:01Z"},
+                    {"id":"c2","title":"模拟小模型应用发布","summary":"本期包含 3 个案例。原文另见 □，涉及 Node.js。","source":"模拟编辑部","published":"2026-12-26T00:00:01Z"}]}));
                 assert!(!data.contains("sim-group") && !data.contains("sim-actor"));
                 assert_eq!(fields["candidates"][0]["id"],"c1");
                 assert_eq!(fields["limit"],15);
-                json!({"choices":[{"finish_reason":"stop","message":{"content":json!({"items":[if short{json!({"id":"c1"})}else{json!({"id":"c1","summary":"本次发布涵盖 3 个案例。"})}]}).to_string()}}]})
+                let story=if short{"模拟大模型应用发布 □"}else{"本次发布涵盖 3 个案例。"};
+                let reply=json!({"text":format!("每日新闻 · 12月26日 星期六\n{story}\n来源：模拟编辑部\n🌸 秦托邦 · 二花编辑"),"references":[{"id":"c1","line":2}]});
+                json!({"choices":[{"finish_reason":"stop","message":{"content":reply.to_string()}}]})
             }.to_string();
             respond(
                 stream.get_mut(),
@@ -366,7 +377,7 @@ async fn round_trip(preview: Option<usize>) -> Result<()> {
     assert!(edition.text.chars().count() <= preview.unwrap_or(4000).min(4000));
     for bad in [
         json!({"choices":[{"message":{"content":"{}"}}]}),
-        json!({"choices":[{"finish_reason":"stop","message":{"content":"{\"items\":[],\"items\":[]}"}}]}),
+        json!({"choices":[{"finish_reason":"stop","message":{"content":"{\"text\":\"\",\"text\":\"\"}"}}]}),
         json!({"choices":[{"finish_reason":"stop","message":{"content":"{}","tool_calls":[{}]}}]}),
         json!({"choices":[{"finish_reason":"length","message":{"content":"{}"}}]}),
         json!({"choices":[{"finish_reason":false,"message":{"content":"{}"}}]}),
@@ -540,7 +551,7 @@ async fn offline_editions_and_rejected_responses() -> Result<()> {
     };
     let bus = "河岸线从周五起延长运营，末班车改为 23 时。";
     let library = "可按年代查找首批 36 段街巷录音。";
-    let standard = json!({"show_title":true,"footer":false,"numbered":true,"items":[{"id":"c1","summary":bus},{"id":"c2","summary":library}]});
+    let standard = json!({"text":format!("综合新闻 · 12月28日 星期一\n1. 夜间公交延长运营\n{bus}\n来源：模拟城市交通报\n\n2. 图书馆开放声音档案\n{library}\n来源：模拟公共文化周刊\n🌸 秦托邦 · 二花编辑"),"references":[{"id":"c1","line":2,"end":3},{"id":"c2","line":6,"end":7}]});
     let mut samples = Vec::new();
     for (name, patch, selection, ids) in [
         (
@@ -552,28 +563,30 @@ async fn offline_editions_and_rejected_responses() -> Result<()> {
         (
             "AI",
             json!({"category":"ai","preference":"关注端侧与推理成本","limit":2,"template":{"title":"AI 简报","instructions":"分组，来源集中放到最后。"}}),
-            json!({"show_title":true,"numbered":false,"footer":true,"items":[{"id":"c3","section":"端侧应用","bullet":"◆","summary":"手机可离线转写方言，暂不支持多人对话。"},{"id":"c4","section":"推理成本","bullet":"◆","summary":"评测同时列出单次推理耗电量与响应时间。"}]}),
+            json!({"text":"AI 简报｜12月28日 星期一\n端侧应用\n◆ 方言识别增加离线模式\n手机可离线转写方言，暂不支持多人对话。\n\n推理成本\n◆ 开源模型发布能耗评测\n评测同时列出单次推理耗电量与响应时间。\n\n来源：模拟语言技术报 / 模拟计算观察\n🌸 秦托邦 · 二花编辑","references":[{"id":"c3","line":2,"end":4},{"id":"c4","line":6,"end":8}]}),
             [2, 3],
         ),
         (
             "同批换模板",
             json!({"template":{"title":"城市速读","instructions":"按栏目分组，摘要同行，分隔线，统一标源。"}}),
-            json!({"show_title":true,"numbered":false,"footer":true,"separator":"──","items":[{"id":"c1","section":"出行","summary":bus,"inline":true},{"id":"c2","section":"文化","summary":library,"inline":true}]}),
+            json!({"text":format!("城市速读 · 12月28日 星期一\n出行\n夜间公交延长运营 — {bus}\n──\n文化\n图书馆开放声音档案 — {library}\n来源：模拟城市交通报、模拟公共文化周刊\n🌸 秦托邦 · 二花编辑"),"references":[{"id":"c1","line":2,"end":3},{"id":"c2","line":4,"end":6}]}),
             [0, 1],
         ),
         (
             "反馈后",
             json!({"template":{"title":"城市速读","reference":"昨日旧闻 99999\n76. 旧闻 https://old.invalid\n- 标题","instructions":"文化放前面，用圆点，标题清楚就不加摘要，来源放每条下面。"}}),
-            json!({"show_title":true,"numbered":false,"footer":false,"items":[{"id":"c2","bullet":"•"},{"id":"c1","bullet":"•","summary":bus}]}),
+            json!({"text":format!("城市速读｜12月28日 星期一\n• 图书馆开放声音档案\n来源：模拟公共文化周刊\n\n• 夜间公交延长运营\n{bus}\n来源：模拟城市交通报\n🌸 秦托邦 · 二花编辑"),"references":[{"id":"c2","line":2},{"id":"c1","line":5,"end":6}]}),
             [1, 0],
         ),
     ] {
         let settings = Settings::default().changed(&patch)?;
+        let original = selection["text"].clone();
         let edition = simulate(
             settings,
             vec![(200, feed.clone()), (200, answer(selection))],
         )
         .await??;
+        assert_eq!(edition.text, original);
         for (i, (title, _, source)) in data.iter().enumerate() {
             let attribution = format!("模拟{source}");
             assert_eq!(
@@ -596,12 +609,20 @@ async fn offline_editions_and_rejected_responses() -> Result<()> {
     assert!(samples[1].contains("暂不支持多人对话") && samples[1].contains("\n\n来源："));
     assert!(samples[2].contains("──") && samples[2].contains(" — ") && samples[2].contains(bus));
     assert!(samples[3].contains("• 图书馆开放声音档案\n来源：") && !samples[3].contains("99999"));
+    let mut swapped = standard.clone();
+    swapped["text"] = json!(samples[0].replace("模拟城市交通报", "模拟公共文化周刊"));
+    let wrong = simulate(
+        Settings::default().changed(&json!({"template":{"title":"综合新闻"}}))?,
+        vec![(200, feed.clone()), (200, answer(swapped))],
+    )
+    .await?;
+    assert_eq!(wrong.unwrap_err().to_string(), "news_editor_invalid");
     let dupe = json!({"error_code":0,"result":{"list":[rows[0],rows[0]]}}).to_string();
     let single = simulate(
         Settings::default(),
         vec![
             (200, dupe.clone()),
-            (200, answer(json!({"items":[{"id":"c1"}]}))),
+            (200, answer(json!({"text":"每日新闻 · 12月28日 星期一\n夜间公交延长运营\n来源：模拟城市交通报\n🌸 秦托邦 · 二花编辑","references":[{"id":"c1","line":2}]}))),
         ],
     )
     .await??;
@@ -612,7 +633,7 @@ async fn offline_editions_and_rejected_responses() -> Result<()> {
         single.text
     );
     for (selection, reason) in [
-        (json!({"items":[]}), "news_editor_empty"),
+        (json!({"text":"","references":[]}), "news_editor_empty"),
         (standard, "news_editor_invalid"),
     ] {
         let error = simulate(
@@ -695,6 +716,10 @@ async fn dialogue(
     unreachable!()
 }
 
+fn one(id: &str, body: &str) -> Value {
+    json!({"text":format!("每日新闻｜12月28日 星期一\n{body}\n来源：模拟资讯\n🌸 秦托邦 · 二花编辑"),"references":[{"id":id,"line":2}]})
+}
+
 fn story(i: usize, title: &str, summary: &str) -> Value {
     json!({"id":format!("test{i}"),"title":title,"summary":summary,
         "author_name":"模拟资讯","url":format!("https://news.example.invalid/s/{i}"),
@@ -721,9 +746,9 @@ async fn full_pages_keep_all_titles_in_one_bounded_edit() -> Result<()> {
     for (category, hidden) in [("general", false), ("ai", false), ("ai", true)] {
         let settings = Settings::default().changed(&json!({"category":category}))?;
         let selection = if hidden {
-            json!({"items":[{"id":"c160","summary":"共 98765 份。"}]})
+            one("c160", "共 98765 份。")
         } else {
-            json!({"items":[{"id":"c160"},{"id":"c1","summary":"共 98765 份。"}]})
+            json!({"text":"每日新闻｜12月28日 星期一\n第160项公告\n共 98765 份。\n来源：模拟资讯\n🌸 秦托邦 · 二花编辑","references":[{"id":"c160","line":2},{"id":"c1","line":3}]})
         };
         let mut calls = 0;
         let mut gate = || {
@@ -762,6 +787,10 @@ async fn full_pages_keep_all_titles_in_one_bounded_edit() -> Result<()> {
             assert!(result.is_none(), "hidden number entered edition");
         } else {
             let edition = result.unwrap();
+            assert_eq!(
+                edition.oldest,
+                "2026-12-27T22:00:00Z".parse::<DateTime<Utc>>()?
+            );
             assert_eq!(edition.origins[0].link, rows[159]["url"]);
             assert!(edition.text.contains("第160项公告") && edition.text.contains("共 98765 份。"));
         }
@@ -853,7 +882,7 @@ async fn shared_supply_two_editions_and_revision() -> Result<()> {
     history.scope.plan = "ai-plan";
     let ai = supply.for_plan(access, history)?;
     let settings = Settings::default().changed(&json!({"template":{"title":"综合新闻"}}))?;
-    let selection = json!({"items":[{"id":"c1","summary":"城市图书馆周五闭馆时间延至 21 时。"},{"id":"c2","summary":"河岸步道北段本周开放。"},{"id":"c3","summary":"周末增开夜班车。"}]});
+    let selection = json!({"text":"综合新闻 · 01月01日 星期五\n1. 城市图书馆周五闭馆时间延至 21 时。\n\n2. 河岸步道北段本周开放。\n\n3. 周末增开夜班车。\n\n来源：模拟资讯 / 模拟交通报\n🌸 秦托邦 · 二花编辑","references":[{"id":"c1","line":2},{"id":"c2","line":4},{"id":"c3","line":6}]});
     let (input, edition) = tokio::try_join!(
         dialogue(&listener, None, selection),
         general.compose(client, settings.clone(), now, None, &mut gate)
@@ -871,9 +900,9 @@ async fn shared_supply_two_editions_and_revision() -> Result<()> {
     }
     println!("--- SHARED GENERAL ---\n{}", edition.text);
     let ai_settings = settings.changed(&json!({"category":"ai","template":{"title":"AI 新闻"}}))?;
-    let pick = json!({"id":"c64","summary":"手机断网也可用语音模型转写方言。"});
+    let pick = json!({"text":"AI 新闻 · 01月01日 星期五\n1. 手机断网也可用语音模型转写方言。\n\n来源：模拟资讯\n🌸 秦托邦 · 二花编辑","references":[{"id":"c64","line":2}]});
     let (input, edition) = tokio::try_join!(
-        dialogue(&listener, None, json!({"items":[pick]})),
+        dialogue(&listener, None, pick),
         ai.compose(loopback(addr)?, ai_settings.clone(), now, None, &mut gate)
     )?;
     assert_eq!(input["candidates"].as_array().unwrap().len(), 90);
@@ -885,8 +914,7 @@ async fn shared_supply_two_editions_and_revision() -> Result<()> {
     assert_eq!(edition.text,"AI 新闻 · 01月01日 星期五\n1. 手机断网也可用语音模型转写方言。\n\n来源：模拟资讯\n🌸 秦托邦 · 二花编辑");
     println!("--- SHARED AI ---\n{}", edition.text);
     let patch = json!({"limit":8,"template":{"instructions":"改成圆点，保留一句话。"}});
-    let revised =
-        json!({"numbered":false,"items":[{"bullet":"•","id":"c64","summary":pick["summary"]}]});
+    let revised = json!({"text":"AI 新闻 · 01月01日 星期五\n• 手机断网也可用语音模型转写方言。\n\n来源：模拟资讯\n🌸 秦托邦 · 二花编辑","references":[{"id":"c64","line":2}]});
     let (again, (draft, new)) = tokio::try_join!(
         dialogue(&listener, None, revised),
         ai.preview(loopback(addr)?, &ai_settings, &patch, now, 3500, &mut gate)
@@ -926,12 +954,12 @@ async fn last_confirmed_issue_is_context_only() -> Result<()> {
             friday.date_naive(),
             &Default::default(),
         )?;
-        editor::render(
+        editor::verify(
             None,
             &settings,
             friday.date_naive(),
             &choices,
-            json!({"items":[{"id":"c1","summary":"仅成人可预约，共 76 个名额。"}]}),
+            json!({"text":"每日新闻｜12月25日 星期五\n仅成人可预约，共 76 个名额。\n来源：模拟资讯\n🌸 秦托邦 · 二花编辑","references":[{"id":"c1","line":2}]}),
         )
     };
     let last = past("图书馆开放预约")?;
@@ -997,7 +1025,7 @@ async fn last_confirmed_issue_is_context_only() -> Result<()> {
         calls += 1;
         allowed()
     };
-    let selection = json!({"items":[{"id":"c2","summary":"青少年本周起也可以预约。"}]});
+    let selection = one("c2", "青少年本周起也可以预约。");
     let run = produce_with(
         loopback(listener.local_addr()?)?,
         settings.clone(),
@@ -1014,7 +1042,7 @@ async fn last_confirmed_issue_is_context_only() -> Result<()> {
     assert_eq!(calls, 9);
     assert_eq!(
         sent["previous"],
-        json!({"day":"2026-12-25","items":[{"title":"图书馆开放预约","summary":"仅成人可预约，共 76 个名额。"}]})
+        json!({"day":"2026-12-25","items":[{"title":"图书馆开放预约","text":"仅成人可预约，共 76 个名额。"}]})
     );
     assert_eq!(sent["candidates"].as_array().unwrap().len(), 2);
     assert_eq!(sent["candidates"][0]["title"], rows[1]["title"]);
@@ -1026,11 +1054,12 @@ async fn last_confirmed_issue_is_context_only() -> Result<()> {
         "sim-group",
         "不得带入",
         "example.invalid",
-        "模拟资讯",
     ] {
         assert!(!text.contains(secret));
     }
     assert!(edition.text.contains("青少年本周起也可以预约。") && !edition.text.contains("76"));
+    assert_eq!(sent["candidates"][1]["source"], "模拟资讯");
+    assert!(!sent["previous"].to_string().contains("模拟资讯"));
     assert_eq!(edition.comparison.items.len(), 1);
     let c = editor::select(
         &rows,
@@ -1040,17 +1069,10 @@ async fn last_confirmed_issue_is_context_only() -> Result<()> {
         &last.keys.iter().cloned().collect(),
     )?;
     for invalid in [
-        json!({"id":"previous:1"}),
-        json!({"id":"c2","summary":"可预约 76 个名额。"}),
+        one("previous:1", "仅限成人"),
+        one("c2", "可预约 76 个名额。"),
     ] {
-        assert!(editor::render(
-            None,
-            &settings,
-            now.date_naive(),
-            &c,
-            json!({"items":[invalid]})
-        )
-        .is_err());
+        assert!(editor::verify(None, &settings, now.date_naive(), &c, invalid).is_err());
     }
     Ok(())
 }
@@ -1111,10 +1133,19 @@ async fn preview_rounds_keep_saved_settings_separate() -> Result<()> {
         (json!({"limit":8,"template":{"instructions":"朋友般问候，圆点、无编号，仅前三条写短摘要。"}}),8),
         (json!({"limit":5}),5)
     ].into_iter().enumerate(){
-        let selection=json!({"show_title":true,"numbered":round==0,"items":(1..=limit).map(|i|
-            json!({"id":format!("c{i}"),"section":match i{1=>"工具",5=>"应用",_=>""},
-            "bullet":"•","summary":summaries.get(i-1).copied().unwrap_or("")})
-        ).collect::<Vec<_>>()});
+        let mut lines=vec![format!("{}｜12月28日 星期一",if round==0{"AI 早间版"}else{"早上好，今天看看 AI"})];
+        let mut refs=Vec::new();
+        for (i,row) in rows.iter().take(limit).enumerate(){
+            let start=lines.len()+1;
+            let mark=if round==0{format!("{}. ",i+1)}else{"• ".into()};
+            let title=row["title"].as_str().unwrap();
+            let summary=summaries.get(i).copied().unwrap_or("");
+            lines.push(if summary.is_empty(){format!("{mark}{title}")}else{format!("{mark}{title} — {summary}")});
+            refs.push(json!({"id":format!("c{}",i+1),"line":start}));
+        }
+        lines.push("来源：模拟资讯".into());
+        lines.push("🌸 秦托邦 · 二花编辑".into());
+        let selection=json!({"text":lines.join("\n"),"references":refs});
         let run=batch.preview(loopback(listener.local_addr()?)?,&draft,&patch,now,3500,&mut gate);
         let (input,(next,edition))=tokio::try_join!(dialogue(&listener,None,selection),run)?;
         assert_eq!(input["limit"],limit);
@@ -1125,7 +1156,14 @@ async fn preview_rounds_keep_saved_settings_separate() -> Result<()> {
         assert_eq!(edition.comparison.items.len(),limit);
         assert_eq!(next.template.reference,edition.text);
         if round>=1 {assert!(edition.text.starts_with("早上好") && edition.text.contains("• ") && !edition.text.contains("1. "));}
-        if round>=2 {assert_eq!(edition.comparison.items.iter().filter(|i|!i.summary.is_empty()).count(),3);}
+        if round>=2 {
+            assert_eq!(edition.text.matches(" — ").count(),3);
+            for (n,story) in edition.comparison.items.iter().enumerate(){
+                assert_eq!(story.text,lines[n+1]);
+                if n<3 {assert!(story.text.ends_with(summaries[n]));}
+                else {assert_eq!(story.text,format!("• {}",story.title));}
+            }
+        }
         assert_eq!(saved,Settings::default().changed(&json!({"category":"ai"}))?);
         draft=next;
         if round==2 {
@@ -1149,7 +1187,7 @@ async fn preview_rounds_keep_saved_settings_separate() -> Result<()> {
         1
     );
     let fresh = vec![story(111, "社区模型开放试用", "自愿参加。")];
-    let response = json!({"items":[{"id":"c1"}]});
+    let response = json!({"text":"早上好，今天看看 AI｜12月28日 星期一\n• 社区模型开放试用\n来源：模拟资讯\n🌸 秦托邦 · 二花编辑","references":[{"id":"c1","line":2}]});
     let mut next_gate = allowed;
     let run = produce_with(
         loopback(listener.local_addr()?)?,

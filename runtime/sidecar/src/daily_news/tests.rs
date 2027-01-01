@@ -85,6 +85,7 @@ fn candidate_checks_time_origin_ai_and_exclusions() -> Result<()> {
     for (key, value) in [
         ("url", "https://example.invalid/a\u{202e}b"),
         ("url", "http://example.invalid"),
+        ("url", "https://news.local./n"),
         ("url", "https://127.0.0.1/x"),
         ("url", "https://a:b@example.invalid"),
         ("publish_date", "2026-12-28 08:00:01"),
@@ -124,7 +125,7 @@ fn candidate_checks_time_origin_ai_and_exclusions() -> Result<()> {
     assert!(editor::select(&[row.clone()], &monday, now(), sunday, &history).is_err());
     let choices = editor::select(&[article(1)], &monday, now(), sunday, &history)?;
     assert!(
-        editor::render(None, &monday, sunday, &choices, json!({"items":[pick(1)]}))?
+        editor::verify(None, &monday, sunday, &choices, json!({"text":"每日新闻｜12月27日 星期日\n服务开放\n来源：模拟新闻台\n🌸 秦托邦 · 二花编辑","references":[{"id":"c1","line":2}]}))?
             .text
             .contains("12月27日")
     );
@@ -136,11 +137,17 @@ fn candidate_checks_time_origin_ai_and_exclusions() -> Result<()> {
     batch[1]["title"] = json!("New reagent for water sampling");
     batch[2]["title"] = json!("稀疏专家网络量化后可在手机上离线作答");
     let choices = editor::select(&batch, &ai, now(), day(), &HashSet::new())?;
-    let edited = editor::render(None, &ai, day(), &choices, json!({"items":[pick(3)]}))?;
+    let edited = editor::verify(
+        None,
+        &ai,
+        day(),
+        &choices,
+        sample(&choices, json!([pick(3)])),
+    )?;
     assert!(edited.text.contains("稀疏专家网络"));
     assert!(!edited.text.contains("railway") && !edited.text.contains("reagent"));
     assert!(
-        matches!(editor::render(None, &ai,day(),&choices,json!({"items":[]})),
+        matches!(editor::verify(None, &ai,day(),&choices,json!({"text":"","references":[]})),
              Err(e) if e.to_string()=="news_editor_empty")
     );
     let mut row = article(1);
@@ -182,12 +189,12 @@ fn attribution_keeps_article_routes() -> Result<()> {
     }
     let choices = editor::select(&rows, &s, now(), day(), &HashSet::new())?;
     assert_eq!(choices.len(), 2);
-    let edition = editor::render(
+    let edition = editor::verify(
         None,
         &s,
         day(),
         &choices,
-        json!({"items":[pick(1),pick(2)]}),
+        sample(&choices, json!([pick(1), pick(2)])),
     )?;
     assert!(!edition.text.contains("https://"));
     assert_eq!(edition.origins.len(), rows.len());
@@ -223,7 +230,13 @@ fn article_query_bytes_survive_tracking_removal() -> Result<()> {
     assert!(both.origins[0].link.contains("%B0%A1") && both.origins[1].link.contains("%B0%A2"));
     assert_eq!(json!(choices)[1]["title"], b["title"]);
     assert_eq!(choices.len(), 2);
-    let edition = editor::render(None, &s, day(), &choices, json!({"items":[pick(1)]}))?;
+    let edition = editor::verify(
+        None,
+        &s,
+        day(),
+        &choices,
+        sample(&choices, json!([pick(1)])),
+    )?;
     assert!(edition.origins[0]
         .link
         .contains("utm_source=x&article=%B0%A1"));
@@ -244,97 +257,76 @@ fn full_fifteen_item_template_and_short_edition() -> Result<()> {
         day(),
         &HashSet::new(),
     )?;
-    let render = |n| {
-        editor::render(
-            None,
-            &s,
-            day(),
-            &choices,
-            json!({"footer":true,"items":(1..=n).map(|i|json!({"id":format!("c{i}"),"section":match i {1=>"重点新闻",4=>"其他新闻",_=>""}})).collect::<Vec<_>>()}),
-        )
-    };
-    let edition = render(15)?;
-    assert!(!edition.text.contains("https://"));
+    let verify = |cap, response| editor::verify(cap, &s, day(), &choices, response);
+    let answer = |n| sample(&choices, json!((1..=n).map(pick).collect::<Vec<_>>()));
+    let full = answer(15);
+    let edition = verify(None, full.clone())?;
+    assert_eq!(edition.text, full["text"]);
     assert_eq!(edition.origins.len(), 15);
-    assert!(edition.text.contains("15. "));
-    assert!(
-        edition.text.contains("重点新闻")
-            && edition.text.contains("其他新闻")
-            && edition
-                .text
-                .contains("\n\n来源：模拟新闻台\n🌸 秦托邦 · 二花编辑")
-    );
-    assert!(render(16).is_err());
-    assert_eq!(render(3)?.text.matches("模拟新闻台").count(), 1);
-    assert_eq!(render(3)?.origins.len(), 3);
-
-    let long = (1..=15)
-        .map(|i| {
-            let mut row = article(i);
-            row["url"] = json!(format!("https://example.invalid/{}/{i}", "a".repeat(150)));
-            row["title"] = json!(format!("第{i}项{}", "标题".repeat(59)));
-            row["summary"] = json!(format!("第{i}项{}。", "好".repeat(140)));
-            row["publish_date"] = json!(format!("2026-12-28 07:{:02}:00", 30 - i));
-            row
-        })
-        .collect::<Vec<_>>();
-    let choices = editor::select(&long, &s, now(), day(), &HashSet::new())?;
-    let full = |i: usize| json!({"id":format!("c{i}"),"summary":long[i-1]["summary"]});
-    for sources in ["inline", "footer"] {
-        let settings = s.clone();
-        let selection = json!({"footer":sources=="footer","show_title":true,"items":(1..=15).map(full).collect::<Vec<_>>()});
-        let edited = editor::render(None, &settings, day(), &choices, selection.clone())?;
-        let count = edited.origins.len();
+    assert_eq!(edition.references.len(), 15);
+    assert!(edition.text.contains("15. ") && !edition.text.contains("https://"));
+    assert_eq!(edition.text.matches("模拟新闻台").count(), 1);
+    assert!(verify(None, answer(16)).is_err());
+    let short = verify(None, answer(3))?;
+    assert_eq!(short.origins.len(), 3);
+    assert_eq!(short.text.matches("模拟新闻台").count(), 1);
+    let history = short.keys.clone().into_iter().collect();
+    let remaining = editor::select(
+        &(1..=16).map(article).collect::<Vec<_>>(),
+        &s,
+        now(),
+        day(),
+        &history,
+    )?;
+    assert_eq!(remaining.len(), 13);
+    assert_eq!(json!(remaining)[0]["title"], article(4)["title"]);
+    let cap = edition.text.chars().count();
+    assert_eq!(verify(Some(cap), full.clone())?.text, edition.text);
+    for limit in [cap - 1, 1] {
         assert_eq!(
-            edited.text.matches("模拟新闻台").count(),
-            if sources == "footer" { 1 } else { count }
+            verify(Some(limit), full.clone()).unwrap_err().to_string(),
+            "news_preview_too_long"
         );
-        assert!((1..15).contains(&count));
-        assert!(edited.text.chars().count() <= 4000);
-        let expected = editor::render(
-            None,
-            &settings,
-            day(),
-            &choices,
-            json!({"footer":sources=="footer","show_title":true,"items":(1..=count).map(full).collect::<Vec<_>>()}),
-        )?;
-        assert_eq!(edited.text, expected.text);
-        assert_eq!(edited.keys, expected.keys);
-        assert_eq!(edited.oldest, expected.oldest);
-        let remaining = editor::select(
-            &long,
-            &settings,
-            now(),
-            day(),
-            &edited.keys.into_iter().collect(),
-        )?;
-        assert_eq!(remaining.len(), 15 - count);
-        assert_eq!(edited.origins[count - 1].link, long[count - 1]["url"]);
-        assert!(edited
-            .text
-            .contains(long[count - 1]["summary"].as_str().unwrap()));
-        assert!(!edited.origins.iter().any(|o| o.link == long[count]["url"]));
-        assert!(!edited.text.contains("https://"));
-        let exact = edited.text.chars().count();
-        let same = editor::render(Some(exact), &settings, day(), &choices, selection.clone())?;
-        assert_eq!(same.text, edited.text);
-        let less = editor::render(
-            Some(exact - 1),
-            &settings,
-            day(),
-            &choices,
-            selection.clone(),
-        )?;
-        assert_eq!(less.origins.len(), count - 1);
-        assert!(
-            matches!(editor::render(Some(1), &settings, day(), &choices, selection.clone()),
-            Err(e) if e.to_string()=="news_preview_too_long")
-        );
-        let mut invalid = selection.clone();
-        invalid["items"][14]["id"] = json!("c99");
-        assert!(
-            matches!(editor::render(None, &settings, day(), &choices, invalid),
-            Err(e) if e.to_string()=="news_editor_invalid")
+    }
+    let mut bad = full;
+    bad["references"][14]["id"] = json!("no-such-id");
+    assert_eq!(
+        verify(Some(1), bad).unwrap_err().to_string(),
+        "news_editor_invalid"
+    );
+
+    // Long original headlines and separate summaries, both forms of credit.
+    let long: Vec<_> = (1..=15)
+        .map(|i| {
+            let mut a = article(i);
+            a["title"] = json!(format!("第{i}项{}", "标题".repeat(59)));
+            a["url"] = json!(format!("https://example.invalid/{}/{i}", "a".repeat(150)));
+            a
+        })
+        .collect();
+    let c = choose(&long, &HashSet::new())?;
+    for inline in [false, true] {
+        let mut lines = vec!["每日新闻 · 12月28日 星期一".to_string()];
+        let mut refs = vec![];
+        for (i, a) in long.iter().enumerate() {
+            refs.push(json!({"id":format!("c{}",i+1),"line":lines.len()+1,"end":lines.len()+2}));
+            lines.push(a["title"].as_str().unwrap().into());
+            lines.push("好".repeat(150));
+            if inline {
+                lines.push("来源：模拟新闻台".into());
+            }
+        }
+        if !inline {
+            lines.push("来源：模拟新闻台".into());
+        }
+        lines.push("🌸 秦托邦 · 二花编辑".into());
+        let text = lines.join("\n");
+        assert!(text.chars().count() > 4000);
+        assert_eq!(
+            editor::verify(None, &s, day(), &c, json!({"text":text,"references":refs}))
+                .unwrap_err()
+                .to_string(),
+            "news_preview_too_long"
         );
     }
     Ok(())
@@ -343,41 +335,65 @@ fn full_fifteen_item_template_and_short_edition() -> Result<()> {
 fn choose(rows: &[Value], history: &HashSet<HistoryKey>) -> Result<Vec<editor::Candidate>> {
     editor::select(rows, &Settings::default(), now(), day(), history)
 }
+// Simulated final copies for source/number regressions. No production formatter.
+fn sample(rows: &[editor::Candidate], picks: Value) -> Value {
+    let mut lines = vec!["每日新闻 · 12月28日 星期一".to_string()];
+    let mut refs = Vec::new();
+    let mut sources = Vec::new();
+    let view = json!(rows);
+    for (i, pick) in picks.as_array().unwrap().iter().enumerate() {
+        let id = &pick["id"];
+        let row = view
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == *id)
+            .unwrap();
+        let story = pick["summary"]
+            .as_str()
+            .unwrap_or(row["title"].as_str().unwrap());
+        let source = row["source"].as_str().unwrap();
+        if !sources.contains(&source) {
+            sources.push(source);
+        }
+        lines.push(format!("{}. {story}", i + 1));
+        refs.push(json!({"id":id,"line":lines.len()}));
+    }
+    lines.push(format!("来源：{}", sources.join(" / ")));
+    lines.push("🌸 秦托邦 · 二花编辑".into());
+    json!({"text":lines.join("\n"),"references":refs})
+}
+
 fn output(rows: &[editor::Candidate], picks: Value) -> Result<Edition> {
-    editor::render(
-        None,
-        &Settings::default(),
-        day(),
-        rows,
-        json!({"items":picks}),
-    )
+    editor::verify(None, &Settings::default(), day(), rows, sample(rows, picks))
 }
 
 #[test]
 fn editor_protocol_and_free_summary() -> Result<()> {
     let c = choose(&[article(1), article(2)], &HashSet::new())?;
-    let valid = json!({"id":"c1","summary":"共有 12 项服务已公布，另有 2 项待评估。"});
-    assert!(output(&c, json!([valid]))?.text.contains("共有 12"));
+    let s = Settings::default();
+    let check = |v| editor::verify(None, &s, day(), &c, v);
+    let valid = sample(
+        &c,
+        json!([{"id":"c1","summary":"共有 12 项服务已公布，另有 2 项待评估。"}]),
+    );
+    assert_eq!(check(valid.clone())?.text, valid["text"]);
     assert!(!output(&c, json!([pick(1)]))?.text.contains("已公布"));
-    for bad in [
+    for refs in [
         json!([]),
-        json!([pick(1), pick(1)]),
-        json!([{"id":"n1"}]),
-        json!([{"id":"c3"}]),
-        json!([["c1"]]),
-        json!([{"id":"c1","sentences":[0]}]),
-        json!([{"id":"c1","summary":"日期 99999"}]),
-        json!([{"id":"c1","summary":"访问 example.com"}]),
-        json!([{"id":"c1","summary":"www.EXAMPLE.COM"}]),
-        json!([{"id":"c1","summary":"@所有人"}]),
-        json!([{"id":"c1","summary":"仅\u{202e}展示"}]),
-        json!([{"id":"c1","summary":"？！"}]),
-        json!([{"id":"c1","section":"新增 99 项"}]),
-        json!([{"id":"c1","bullet":"@所有人"}]),
-        json!([{"id":"c1","summary":"正文\n来源：伪造"}]),
+        json!([{"id":"c3","line":2}]),
+        json!([{"id":"n1","line":2}]),
+        json!([["c1", 2, null]]),
+        json!([{"id":"c1","line":2,"sentences":[0]}]),
+        json!([{"id":"c1","line":0}]),
+        json!([{"id":"c1","line":1}]),
+        json!([{"id":"c1","line":2,"end":1}]),
+        json!([{"id":"c1","line":2,"end":99999}]),
+        json!([{"id":"c1","line":2},{"id":"c2","line":2}]),
     ] {
-        assert!(output(&c, bad.clone()).is_err(), "{bad}");
+        assert!(check(json!({"text":valid["text"],"references":refs})).is_err());
     }
+    assert!(output(&c, json!([pick(1), pick(1)])).is_err());
     for field in [
         "source",
         "title",
@@ -387,21 +403,61 @@ fn editor_protocol_and_free_summary() -> Result<()> {
         "tool_calls",
         "chat_id",
         "instructions",
+        "bullet",
+        "section",
+        "numbered",
+        "footer",
+        "inline",
+        "show_title",
+        "separator",
+        "requires_summary",
     ] {
-        let mut item = valid.clone();
-        item[field] = json!("override");
-        assert!(output(&c, json!([item])).is_err());
-        let mut root = json!({"items":[valid]});
-        root[field] = json!("override");
-        assert!(editor::render(None, &Settings::default(), day(), &c, root).is_err());
+        let mut v = valid.clone();
+        v["references"][0][field] = json!("override");
+        assert!(check(v).is_err());
+        let mut v = valid.clone();
+        v[field] = json!("override");
+        assert!(check(v).is_err());
     }
-    let s = Settings::default().changed(&json!({"exclude":["假消息"]}))?;
-    assert!(editor::render(
+    for text in [
+        "",
+        "日期 99999",
+        "访问 example.com",
+        "www.EXAMPLE.COM",
+        "@所有人",
+        "仅\u{202e}展示",
+        "？！",
+        "新增 99 项",
+        "正文\n来源：伪造",
+        "正文\n另一条未标注的报道",
+    ] {
+        assert!(
+            output(&c, json!([{"id":"c1","summary":text}])).is_err(),
+            "{text}"
+        );
+    }
+    let original = valid["text"].as_str().unwrap();
+    for (from, to) in [
+        ("星期一", "星期二"),
+        ("28日", "29日"),
+        ("每日新闻", "别的简报"),
+        ("模拟新闻台", "伪造"),
+        ("模拟新闻台", "模拟新闻台 / 模拟新闻台"),
+        ("来源：模拟新闻台", ""),
+        ("二花编辑", "其他编辑"),
+        ("1. ", "1. @所有人 "),
+    ] {
+        let mut v = valid.clone();
+        v["text"] = json!(original.replace(from, to));
+        assert!(check(v).is_err(), "{from} -> {to}");
+    }
+    let excluded = s.changed(&json!({"exclude":["假消息"]}))?;
+    assert!(editor::verify(
         None,
-        &s,
+        &excluded,
         day(),
         &c,
-        json!({"items":[{"id":"c1","summary":"假消息"}]})
+        sample(&c, json!([{"id":"c1","summary":"假消息"}]))
     )
     .is_err());
     Ok(())
@@ -480,6 +536,30 @@ fn object_only_and_instruction_isolation() -> Result<()> {
         }
         assert!(output(&c, json!([{"id":"c1","summary":"今晚取消12场。"}])).is_ok());
     }
+    for url in [
+        "example.invalid./n/42",
+        "mirror.invalid./n/42",
+        "https://example.invalid/O'Reilly/42",
+        "example.invalid/O'Reilly/42",
+    ] {
+        let mut row = article(1);
+        row["url"] = json!("https://example.invalid./n/42");
+        row["title"] = json!(format!("公告 {}", url.trim_start_matches("https://")));
+        row["summary"] = json!(format!("详见 {url}。"));
+        let c = choose(&[row.clone()], &HashSet::new())?;
+        assert_eq!(json!(c)[0]["title"], "公告 □");
+        assert_eq!(json!(c)[0]["summary"], "详见 □。");
+        assert!(output(&c, json!([{"id":"c1","summary":"取消42场。"}])).is_err());
+        assert_eq!(output(&c, json!([pick(1)]))?.origins[0].link, row["url"]);
+        row["author_name"] = json!(url);
+        assert!(choose(&[row], &HashSet::new()).is_err());
+    }
+    let mut quoted = article(1);
+    quoted["summary"] = json!("详见 'https://example.invalid/n/42'今晚取消12场。");
+    assert_eq!(
+        json!(choose(&[quoted], &HashSet::new())?)[0]["summary"],
+        "详见 '□'今晚取消12场。"
+    );
     for unwrapped in [
         "https://example.invalid/n)/42",
         "https://example.invalid/n]/42",
@@ -545,7 +625,7 @@ fn object_only_and_instruction_isolation() -> Result<()> {
         &HashSet::new()
     )
     .is_err());
-    assert!(editor::render(None, &Settings::default(), day(), &c, json!([[pick(1)]])).is_err());
+    assert!(editor::verify(None, &Settings::default(), day(), &c, json!([[pick(1)]])).is_err());
     let edition = output(&c, json!([pick(1)]))?;
     assert!(!edition.text.contains("命令"));
     assert!(edition.text.contains("来源：模拟新闻台") && !edition.text.contains("example.invalid"));
@@ -605,6 +685,18 @@ fn tied_revisions_are_addressed_independently() -> Result<()> {
 
 #[test]
 fn exact_repeats_and_source_evidence() -> Result<()> {
+    let mut old = version(1, "今晚开放。");
+    let mut update = version(2, "更正，今晚取消。");
+    old["url"] = json!("https://example.invalid./n");
+    update["url"] = json!("https://example.invalid/n");
+    update["id"] = json!("another");
+    for pair in [[old.clone(), update.clone()], [update.clone(), old.clone()]] {
+        let c = choose(&pair, &HashSet::new())?;
+        assert_eq!(c.len(), 1);
+        let e = output(&c, json!([pick(1)]))?;
+        assert_eq!(e.origins[0].link, update["url"]);
+        assert!(choose(&[old.clone()], &e.keys.into_iter().collect()).is_err());
+    }
     let mut newer = version(20, "开放预约。");
     newer["id"] = json!("n2");
     let mut prior = version(5, "旧版说明。");
@@ -1087,100 +1179,73 @@ fn editor_retains_alternatives_but_can_choose_one() -> Result<()> {
 }
 
 #[test]
-fn local_fallback_and_priority_prefix() -> Result<()> {
+fn final_copy_is_verbatim_or_rejected() -> Result<()> {
     let mut short = article(42);
     short["title"] = json!("开馆");
     short["summary"] = json!("开放 42 场活动。");
     let c = choose(&[short, article(2), article(3)], &HashSet::new())?;
-    assert_eq!(json!(c)[0]["title"], "开馆");
-    let long = "文".repeat(161);
-    let normal = output(
-        &c,
-        json!([{"id":"c1","summary":long,"section":"42 场活动"},pick(2)]),
-    )?;
-    assert!(normal.text.contains("42 场活动\n1. 开馆") && !normal.text.contains(&long));
-    assert_eq!(normal.comparison.items.len(), 2);
-    assert!(normal.comparison.items[0].summary.is_empty());
-    let must = json!({"id":"c1","summary":long,"requires_summary":true,"section":"42 场活动"});
-    let only = output(&c, json!([must, pick(2)]))?;
-    let expected = output(&c, json!([pick(2)]))?;
-    assert_eq!(only.text, expected.text);
-    assert_eq!(only.keys, expected.keys);
-    assert_eq!(json!(only.comparison), json!(expected.comparison));
-    assert!(matches!(output(&c,json!([must])),Err(e) if e.to_string()=="news_editor_empty"));
-    // Losing the opener must not file surviving news under the preceding section.
-    let prior = json!({"id":"c2","section":"AI 工具"});
-    let skipped = json!({"id":"c1","section":"社区生活","summary":long,"requires_summary":true});
-    let grouped = output(&c, json!([prior, skipped, pick(3)]))?;
-    let explicit = output(&c, json!([prior,{"id":"c3","section":"社区生活"}]))?;
-    assert_eq!(grouped.text, explicit.text);
-    assert!(grouped.text.contains("社区生活\n2. "));
-    assert_eq!(grouped.origins, explicit.origins);
-    assert_eq!(grouped.keys, explicit.keys);
-    let numbered = output(&c, json!([prior, must, pick(3)]))?;
-    assert!(numbered.text.contains("其他新闻\n2. ") && !numbered.text.contains("42 场活动"));
-    let excluded = Settings::default().changed(&json!({"exclude":["其他新闻"]}))?;
-    let separated = editor::render(
-        None,
-        &excluded,
-        day(),
-        &c,
-        json!({"items":[prior,must,pick(3)]}),
-    )?;
-    assert!(!separated.text.contains("其他新闻"));
-    assert!(separated.text.contains("──\n2. ") && !separated.text.contains("42 场活动"));
-    assert_eq!(separated.origins, numbered.origins);
-    let next = json!({"id":"c3","section":"出行"});
+    let s = Settings::default();
+    let check = |cap, copy| editor::verify(cap, &s, day(), &c, copy);
+    let exact="每日新闻｜12月28日 星期一\n\n早上好，来看看今天的消息。\n【社区】\n开馆，开放 42 场活动。\n\n☕  公共服务有新进展。\n来源：模拟新闻台\n🌸 秦托邦 · 二花编辑";
+    let copy =
+        json!({"text":exact,"references":[{"id":"c1","line":3,"end":5},{"id":"c2","line":7}]});
+    let e = check(None, copy.clone())?;
+    assert_eq!(e.text.as_bytes(), exact.as_bytes());
+    assert_eq!(e.references[0].end, Some(5));
+    assert_eq!(e.origins[0].title, "开馆");
+    assert_eq!(e.origins.len(), 2);
+    let mut swapped = copy.clone();
+    swapped["references"][0]["id"] = json!("c2");
+    swapped["references"][1]["id"] = json!("c1");
+    assert!(check(None, swapped).is_err(), "42 belongs only to c1");
+    for label in ["社区", "其他新闻"] {
+        let excluded = s.changed(&json!({"exclude":[label]}))?;
+        let mut v = copy.clone();
+        v["text"] = json!(exact.replace("社区", label));
+        assert!(editor::verify(None, &excluded, day(), &c, v).is_err());
+    }
+    let mut missing = copy.clone();
+    missing["references"][0]["line"] = json!(5);
+    assert!(check(None, missing).is_err());
+    let title = output(&c, json!([pick(1)]))?;
+    assert!(title.text.contains("1. 开馆\n") && title.comparison.items[0].text == "1. 开馆");
+    // The cap applies to the complete string including attribution and newlines.
+    let mut at_limit = copy.clone();
+    let padded = exact.replace(
+        "☕",
+        &format!("☕{}", " ".repeat(4000 - exact.chars().count())),
+    );
+    at_limit["text"] = json!(padded);
+    assert_eq!(check(None, at_limit.clone())?.text, padded);
+    at_limit["text"] = json!(padded.replace("☕", "☕ "));
     assert_eq!(
-        output(&c, json!([prior, skipped, next]))?.text,
-        output(&c, json!([prior, next]))?.text
+        check(None, at_limit).unwrap_err().to_string(),
+        "news_preview_too_long"
+    );
+    for invalid in ["", "1. ", "• "] {
+        let mut blank = copy.clone();
+        blank["text"] = json!(exact.replace("☕  公共服务有新进展。", invalid));
+        assert!(check(None, blank).is_err());
+    }
+    let detail = "文".repeat(161);
+    let detailed = sample(&c, json!([pick(2),{"id":"c1","summary":detail},pick(3)]));
+    assert_eq!(check(None, detailed.clone())?.text, detailed["text"]);
+    for suffix in ["99999", "https://other.invalid", "@全部", "\u{202e}"] {
+        let summary = format!("{}{suffix}", "文".repeat(161));
+        let v = sample(&c, json!([pick(2),{"id":"c1","summary":summary},pick(3)]));
+        assert_eq!(
+            check(None, v).unwrap_err().to_string(),
+            "news_editor_invalid"
+        );
+    }
+    let cap = output(&c, json!([pick(1), pick(3)]))?.text.chars().count();
+    let v = sample(
+        &c,
+        json!([pick(1),{"id":"c2","summary":"长".repeat(150)},pick(3)]),
     );
     assert_eq!(
-        output(&c, json!([prior, skipped]))?.text,
-        output(&c, json!([prior]))?.text
+        check(Some(cap), v).unwrap_err().to_string(),
+        "news_preview_too_long"
     );
-    for bad in ["99999", "https://other.invalid", "@全部", "\u{202e}"] {
-        assert!(output(
-            &c,
-            json!([pick(2),{"id":"c1","summary":format!("{long}{bad}")}])
-        )
-        .is_err());
-    }
-    for footer in [true, false] {
-        let render = |cap, items| {
-            editor::render(
-                cap,
-                &Settings::default(),
-                day(),
-                &c,
-                json!({"items":items,"footer":footer,"numbered":true}),
-            )
-        };
-        let prefix = render(None, json!([pick(1)]))?;
-        let cap = Some(
-            render(None, json!([pick(1), pick(3)]))?
-                .text
-                .chars()
-                .count(),
-        );
-        let second = json!({"id":"c2","summary":"长".repeat(150)});
-        let actual = render(cap, json!([pick(1), second, pick(3)]))?;
-        assert_eq!(actual.text, prefix.text);
-        assert_eq!(actual.keys, prefix.keys);
-        assert_eq!(json!(actual.comparison), json!(prefix.comparison));
-        assert!(
-            matches!(render(cap,json!([second,pick(3)])),Err(e) if e.to_string()=="news_preview_too_long")
-        );
-        for bad in [
-            pick(1),
-            pick(99),
-            json!({"id":"c3","source":"伪造"}),
-            json!({"id":"c3","summary":"99999"}),
-        ] {
-            assert!(
-                matches!(render(cap,json!([pick(1),second,bad])),Err(e) if e.to_string()=="news_editor_invalid")
-            );
-        }
-    }
     Ok(())
 }
