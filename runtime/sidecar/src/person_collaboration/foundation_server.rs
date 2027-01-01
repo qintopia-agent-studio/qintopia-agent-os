@@ -72,7 +72,8 @@ pub(super) fn formal_route(path: &str) -> bool {
 
 fn erhua_tool_allowed(operation: &str, tool: &str) -> bool {
     operation == "person_foundation_tool"
-        && (super::store::agent_management::mounted(tool)
+        && ((tool == "arrival_style" && crate::resident_welcome::editor::mounted())
+            || super::store::agent_management::mounted(tool)
             || matches!(
                 tool,
                 "context"
@@ -1969,6 +1970,26 @@ pub(super) async fn broker_invoke(
             store
                 .review_delegation_change(&actor, &serde_json::from_value(command)?)
                 .await
+        }
+        "arrival_style" => {
+            use crate::resident_welcome::editor;
+            ensure!(
+                profile == "erhua" && t.chat_type == "group" && editor::mounted(),
+                "agent_tool_denied"
+            );
+            store.foundation_assert_scope(&actor, scope).await?;
+            editor::edit(
+                &store.pool,
+                editor::Turn {
+                    tenant: &store.tenant,
+                    person: store.verified_person(&actor).await?,
+                    scope,
+                    message: operation,
+                    sent_at: source.get("sent_at"),
+                },
+                a,
+            )
+            .await
         }
         "welcome_setting" => {
             ensure!(profile == "erhua", "agent_tool_denied");

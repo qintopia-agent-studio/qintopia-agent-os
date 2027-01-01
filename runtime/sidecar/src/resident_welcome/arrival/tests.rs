@@ -655,3 +655,99 @@ async fn resident_arrival_postgres_only_continuous_check_in_is_retained() -> Res
     );
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL"]
+async fn resident_arrival_postgres_editor_is_scoped_and_version_bound() -> Result<()> {
+    use crate::resident_welcome::editor::{edit, Turn};
+    let f = configured(false).await?;
+    let now = Utc::now();
+    let turn = |n: usize, seconds| Turn {
+        tenant: &f.tenant,
+        person: f.stewards[n],
+        scope: scope(&f, 0),
+        message: Uuid::new_v4(),
+        sent_at: now + Duration::seconds(seconds),
+    };
+    let pool = &f.welcome.pool;
+    let show = json!({"action":"show"});
+    assert_eq!(
+        edit(pool, turn(1, 0), show.clone())
+            .await
+            .unwrap_err()
+            .to_string(),
+        "scope_access_denied"
+    );
+    let sample = |version| json!({"action":"sample","expected_version":version,"preview":"给大家介绍一下{name}，{arrival}。","formal":"{name}，{arrival}，很高兴和你做邻居！"});
+    for extra in [
+        "已经入住",
+        "预计明天入住",
+        "住二楼",
+        "房间三〇一",
+        "电话",
+        "３楼",
+        "\u{202e}",
+        "\u{200b}",
+        "\u{e000}",
+    ] {
+        let mut unsafe_sample = sample(0);
+        unsafe_sample["preview"] = json!(format!("{{name}}{{arrival}}，{extra}。"));
+        assert_eq!(
+            edit(pool, turn(0, 0), unsafe_sample)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "invalid_arguments"
+        );
+    }
+    let old = edit(pool, turn(0, 0), sample(0)).await?;
+    assert!(edit(pool, turn(0, 1), sample(0)).await.is_err());
+    let new = edit(pool, turn(0, 1), sample(1)).await?;
+    let confirm =
+        |v: &Value| json!({"action":"confirm","sample_ref":v["ref"],"expected_version":0});
+    assert!(edit(pool, turn(0, 1), confirm(&new)).await.is_err());
+    assert!(edit(pool, turn(0, 2), confirm(&old)).await.is_err());
+    assert!(edit(pool, turn(1, 2), confirm(&new)).await.is_err());
+    assert_eq!(
+        edit(pool, turn(0, 2), show.clone()).await?["style_version"],
+        0
+    );
+    let saved = edit(pool, turn(0, 3), confirm(&new)).await?;
+    assert_eq!(saved["sent"], false);
+    assert_eq!(
+        edit(pool, turn(0, 4), show).await?["style"]["ref"],
+        saved["ref"]
+    );
+    assert!(edit(pool, turn(0, 4), confirm(&new)).await.is_err());
+    sqlx::query(
+        "UPDATE qintopia_agent_os.resident_arrival_routes SET enabled=false WHERE target_id=$1",
+    )
+    .bind(target(&f, 0))
+    .execute(pool)
+    .await?;
+    assert_eq!(
+        edit(pool, turn(0, 5), sample(2))
+            .await
+            .unwrap_err()
+            .to_string(),
+        "scope_access_denied"
+    );
+    let grant:Uuid = sqlx::query_scalar("UPDATE qintopia_agent_os.resident_arrival_routes SET enabled=true WHERE target_id=$1 RETURNING authority_grant")
+        .bind(target(&f,0)).fetch_one(pool).await?;
+    let pending = edit(pool, turn(0, 6), sample(2)).await?;
+    let mut next = confirm(&pending);
+    next["expected_version"] = json!(1);
+    let revoked=sqlx::query("UPDATE qintopia_agent_os.collaboration_grants SET status='revoked',revoked_at=clock_timestamp(),version=version+1 WHERE id=$1")
+        .bind(grant).execute(pool).await?;
+    assert_eq!(revoked.rows_affected(), 1);
+    for action in [json!({"action":"show"}), sample(3), next] {
+        assert_eq!(
+            edit(pool, turn(0, 7), action)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "scope_access_denied"
+        );
+    }
+    Ok(())
+}
