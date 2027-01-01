@@ -258,6 +258,15 @@ impl Store {
         let existing=sqlx::query("SELECT revision::text,projection_hash,projection,conflicted FROM qintopia_agent_os.welcome_source_versions WHERE source_instance=$1 AND property_id=$2 AND aggregate_type='order' AND aggregate_id=$3 FOR UPDATE")
             .bind(&snapshot.source).bind(&snapshot.property).bind(&snapshot.order).fetch_optional(&mut *tx).await?;
         let hash = snapshot.stable_hash()?;
+        let breaks_stay = |kind: &str| {
+            matches!(
+                kind,
+                "pms.stay.check_in_revoked"
+                    | "pms.stay.checked_out"
+                    | "pms.stay.check_out_revoked"
+                    | "pms.stay.arrangement_changed"
+            )
+        };
         let mut retained = None;
         let mut building_changed = false;
         // Admission is local provenance, never part of the PMS wire hash. A
@@ -335,14 +344,21 @@ impl Store {
                     event.origin == "live"
                         && event.refs.get("order_id") == Some(&old.order)
                         && event.refs.get("stay_id") == Some(&old.stay)
-                        && matches!(
-                            event.event_type.as_str(),
-                            "pms.stay.check_in_revoked"
-                                | "pms.stay.checked_out"
-                                | "pms.stay.check_out_revoked"
-                        )
+                        && breaks_stay(&event.event_type)
                 });
                 if !usable && !revocation {
+                    // Let the existing bounded inbox retry reread the order.
+                    // Finishing here would lose the only check-in evidence.
+                    if e.as_ref().is_some_and(|event| {
+                        event.origin == "live"
+                            && event.event_type == "pms.stay.checked_in"
+                            && event.refs.get("order_id") == Some(&snapshot.order)
+                            && event.refs.get("stay_id") == Some(&snapshot.stay)
+                            && snapshot.state == StayState::InHouse
+                            && compare_revision(&event.aggregate_revision, &old.revision).is_ge()
+                    }) {
+                        anyhow::bail!("related_projection_behind");
+                    }
                     if let Some(claim) = claim {
                         complete_tx(&mut tx, claim, false).await?;
                     }
@@ -365,19 +381,14 @@ impl Store {
         }
         let snapshot = retained.as_ref().unwrap_or(snapshot);
         if let Some(event) = e.as_ref().filter(|event| {
-            matches!(
-                event.event_type.as_str(),
-                "pms.stay.checked_in"
-                    | "pms.stay.check_in_revoked"
-                    | "pms.stay.checked_out"
-                    | "pms.stay.check_out_revoked"
-            ) && check_in
-                .as_ref()
-                .or(pending.as_ref())
-                .and_then(|prior| prior["revision"].as_str())
-                .is_none_or(|revision| {
-                    compare_revision(&event.aggregate_revision, revision).is_ge()
-                })
+            (event.event_type == "pms.stay.checked_in" || breaks_stay(&event.event_type))
+                && check_in
+                    .as_ref()
+                    .or(pending.as_ref())
+                    .and_then(|prior| prior["revision"].as_str())
+                    .is_none_or(|revision| {
+                        compare_revision(&event.aggregate_revision, revision).is_ge()
+                    })
         }) {
             // An older event may observe the current projection. It cannot
             // replace a newer check-in, nor can the GET grant admission.

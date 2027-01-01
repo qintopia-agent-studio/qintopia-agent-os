@@ -42,7 +42,13 @@ PMS 的 `058_integration_events.sql` 将换房 `MOVE_UNIT` 映射为
 - [旧回执误认][]。旧版两入口均可能生成无模式标记的工作，不能靠当前模式或已结单推定归属。未核清前保留原件，拒绝返回成功或推进游标。
 - [撤销未清][]。关联版本落后时保留原订单快照，按同住宿、订单及版本在结单事务中清除已撤销的签到。
 - [凭据滞留][]。无领取的回读只查已完成的连续事件，缺版不能恢复。隔离库复验使用关联版本从 7 落后到 6、再追平至 7 的回读，签到撤销、退房和普通计价三种对照均通过。
+- [换栋未清][]。关联版本落后时，换房和撤销统一按原住宿及事件版本失效，不写入落后的快照。
+- [签到丢失][]。首次签到缺少可用回读时保留原工作，复用现有读取重试。回读本身不产生签到，重新处理原事件才可授予入住依据。独立库验证换栋后原快照未被覆盖、旧签到已清除，另验证首次签到仍按原回执重新领取。
 
+[换栋未清]:
+  https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/831#discussion_r5117833331
+[签到丢失]:
+  https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/831#discussion_r5117833337
 [旧回执误认]:
   https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/831#discussion_r5117815155
 [撤销未清]:

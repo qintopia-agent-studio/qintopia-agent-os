@@ -922,10 +922,61 @@ async fn resident_arrival_postgres_only_continuous_check_in_is_retained() -> Res
             signed_check_in_time(ahead, historical).await?;
         }
     }
+    let f = configured(false).await?;
+    let store = &f.welcome;
+    let mut snap: Snapshot = serde_json::from_value(stored_projection(&f, 0).await?)?;
+    let key = "inventory_unit/lag";
+    let version = snap.revision.parse::<u64>()?;
+    snap.revision = (version + 1).to_string();
+    snap.state = StayState::Reserved;
+    snap.related_revisions.insert(key.into(), "7".into());
+    snap.observed_at = Utc::now();
+    store.apply_snapshot(None, &snap).await?;
+    snap.revision = (version + 2).to_string();
+    snap.state = StayState::InHouse;
+    snap.related_revisions.insert(key.into(), "6".into());
+    let ack = store
+        .accept(&stay_event(&snap, "pms.stay.checked_in", "live")?)
+        .await?;
+    let claim = store
+        .claim(&snap.source, &snap.property, Uuid::new_v4())
+        .await?
+        .unwrap();
+    snap.observed_at = Utc::now();
+    assert_eq!(
+        store
+            .consume_snapshot(&claim, &snap)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "related_projection_behind"
+    );
+    store.retry_inbox(&claim).await?;
+    snap.related_revisions.insert(key.into(), "7".into());
+    snap.observed_at = Utc::now();
+    store.apply_snapshot(None, &snap).await?;
+    assert!(stored_projection(&f, 0)
+        .await?
+        .get("arrival_check_in")
+        .is_none());
+    sqlx::query("UPDATE qintopia_agent_os.work_items SET available_at=now() WHERE id=$1 AND status='queued'").bind(claim.work_item_id).execute(&store.pool).await?;
+    let retry = store
+        .claim(&snap.source, &snap.property, Uuid::new_v4())
+        .await?
+        .unwrap();
+    assert_eq!(retry.inbox_id, ack.receipt_id);
+    snap.observed_at = Utc::now();
+    store.consume_snapshot(&retry, &snap).await?;
+    assert!(stored_projection(&f, 0)
+        .await?
+        .get("arrival_check_in")
+        .is_some());
+
     for kind in [
         "pms.order.context_changed",
         "pms.stay.check_in_revoked",
         "pms.stay.checked_out",
+        "pms.stay.arrangement_changed",
     ] {
         let f = configured(false).await?;
         let store = &f.welcome;
@@ -937,6 +988,9 @@ async fn resident_arrival_postgres_only_continuous_check_in_is_retained() -> Res
             version += 1;
             snap.revision = version.to_string();
             snap.related_revisions.insert(key.into(), related.into());
+            if event_type == "pms.stay.arrangement_changed" {
+                snap.building = "moved".into();
+            }
             if event_type == "pms.stay.checked_out" {
                 snap.state = StayState::Terminated;
             }
@@ -964,6 +1018,7 @@ async fn resident_arrival_postgres_only_continuous_check_in_is_retained() -> Res
                 assert!(saved.get("arrival_check_in").is_some());
             } else {
                 assert_eq!(saved["revision"], (version - 1).to_string());
+                assert_ne!(saved["building"], "moved");
                 if kind != "pms.order.context_changed" {
                     assert!(
                         saved.get("arrival_check_in").is_none()
