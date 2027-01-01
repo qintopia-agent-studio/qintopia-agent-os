@@ -618,3 +618,49 @@ async fn resident_arrival_postgres_only_continuous_check_in_is_retained() -> Res
     }
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL"]
+async fn resident_arrival_postgres_editor_is_scoped_and_version_bound() -> Result<()> {
+    use crate::resident_welcome::editor::{edit, Turn};
+    let f = configured(false).await?;
+    let now = Utc::now();
+    let turn = |n: usize, seconds| Turn {
+        tenant: &f.tenant,
+        person: f.stewards[n],
+        scope: scope(&f, 0),
+        message: Uuid::new_v4(),
+        sent_at: now + Duration::seconds(seconds),
+    };
+    let pool = &f.welcome.pool;
+    let show = json!({"action":"show"});
+    assert!(edit(pool, turn(1, 0), show.clone()).await.is_err());
+    let sample = |version| json!({"action":"sample","expected_version":version,"preview":"给大家介绍一下{name}，{arrival}。","formal":"{name}，{arrival}，很高兴和你做邻居！"});
+    let old = edit(pool, turn(0, 0), sample(0)).await?;
+    assert!(edit(pool, turn(0, 1), sample(0)).await.is_err());
+    let new = edit(pool, turn(0, 1), sample(1)).await?;
+    let confirm =
+        |v: &Value| json!({"action":"confirm","sample_ref":v["ref"],"expected_version":0});
+    assert!(edit(pool, turn(0, 1), confirm(&new)).await.is_err());
+    assert!(edit(pool, turn(0, 2), confirm(&old)).await.is_err());
+    assert!(edit(pool, turn(1, 2), confirm(&new)).await.is_err());
+    assert_eq!(
+        edit(pool, turn(0, 2), show.clone()).await?["style_version"],
+        0
+    );
+    let saved = edit(pool, turn(0, 3), confirm(&new)).await?;
+    assert_eq!(saved["sent"], false);
+    assert_eq!(
+        edit(pool, turn(0, 4), show).await?["style"]["ref"],
+        saved["ref"]
+    );
+    assert!(edit(pool, turn(0, 4), confirm(&new)).await.is_err());
+    sqlx::query(
+        "UPDATE qintopia_agent_os.resident_arrival_routes SET enabled=false WHERE target_id=$1",
+    )
+    .bind(target(&f, 0))
+    .execute(pool)
+    .await?;
+    assert!(edit(pool, turn(0, 5), sample(2)).await.is_err());
+    Ok(())
+}

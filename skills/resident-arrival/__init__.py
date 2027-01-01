@@ -57,7 +57,13 @@ def handle(arguments, **_):
     return json.dumps(result, ensure_ascii=False)
 
 
+_copy_spec = importlib.util.spec_from_file_location("_arrival_copywriting", Path(__file__).with_name("copywriting.py"))
+copywriting = importlib.util.module_from_spec(_copy_spec)
+_copy_spec.loader.exec_module(copywriting)
+
+
 def register(ctx):
+    copywriting.register(ctx, current_turn)
     if not enabled():
         return
     description = "按已登记的排房事项发送入住预告或补发对应原卡。无卡先发文字；不制卡、不改卡、不额外发原照片。"

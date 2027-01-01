@@ -5,7 +5,11 @@ version: 0.1.0
 description: 排房后转发原欢迎卡和含日期的公开介绍；无卡先文字，后补卡一次。
 provides_tools:
   - qintopia_resident_arrival
+  - qintopia_arrival_style
 optional_env:
+  - name: QINTOPIA_RESIDENT_ARRIVAL_EDITOR_ENABLE
+    description: 本栋欢迎样稿和风格确认，默认关闭，独立于发送工具。
+    password: false
   - name: QINTOPIA_RESIDENT_ARRIVAL_TOOL_ENABLE
     description: 默认关闭。设为 1 后在本 Profile 注册预告工具，不授予制卡权。
     password: false

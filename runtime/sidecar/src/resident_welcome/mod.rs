@@ -4,6 +4,7 @@ pub mod artifact;
 pub mod channels;
 pub mod client;
 pub mod delivery;
+pub(crate) mod editor;
 pub mod foundation;
 mod foundation_fixture;
 #[cfg(test)]

@@ -22,6 +22,7 @@ validation:
     - pnpm test:business -- --feature resident-arrival
     - pnpm registry:check
 dependencies:
+  - skills/person-foundation
   - skills/resident-welcome-card
   - workflows/resident-welcome
   - runtime/sidecar
