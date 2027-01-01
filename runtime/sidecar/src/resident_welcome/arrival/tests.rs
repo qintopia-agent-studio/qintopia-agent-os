@@ -636,6 +636,18 @@ async fn resident_arrival_postgres_editor_is_scoped_and_version_bound() -> Resul
     let show = json!({"action":"show"});
     assert!(edit(pool, turn(1, 0), show.clone()).await.is_err());
     let sample = |version| json!({"action":"sample","expected_version":version,"preview":"给大家介绍一下{name}，{arrival}。","formal":"{name}，{arrival}，很高兴和你做邻居！"});
+    for extra in [
+        "已经入住",
+        "预计明天入住",
+        "住二楼",
+        "房间三〇一",
+        "电话",
+        "３楼",
+    ] {
+        let mut unsafe_sample = sample(0);
+        unsafe_sample["preview"] = json!(format!("{{name}}{{arrival}}，{extra}。"));
+        assert!(edit(pool, turn(0, 0), unsafe_sample).await.is_err());
+    }
     let old = edit(pool, turn(0, 0), sample(0)).await?;
     assert!(edit(pool, turn(0, 1), sample(0)).await.is_err());
     let new = edit(pool, turn(0, 1), sample(1)).await?;

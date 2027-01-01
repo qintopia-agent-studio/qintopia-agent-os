@@ -29,6 +29,9 @@ enum Edit {
 }
 
 pub(super) fn valid_copy(text: &str) -> bool {
+    static NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[零一二三四五六七八九十百千万两][\s.、-]*[零一二三四五六七八九十百千万两栋楼号室年月日点层单元房]").unwrap()
+    });
     let rest = text
         .replace("{name}", "")
         .replace("{arrival}", "")
@@ -38,20 +41,12 @@ pub(super) fn valid_copy(text: &str) -> bool {
         && text.matches("{arrival}").count() == 1
         && text.matches("{about}").count() <= 1
         && !rest.trim().is_empty()
+        && !NUMBER.is_match(&rest)
         && !rest
             .chars()
             .any(|c| c.is_control() || c.is_numeric() || "{}@:/".contains(c))
         && ![
-            "微信",
-            "手机",
-            "电话",
-            "证件",
-            "房号",
-            "http",
-            "www.",
-            "已入住",
-            "预计入住",
-            "已退房",
+            "微信", "手机", "电话", "证件", "房号", "http", "www.", "入住", "退房",
         ]
         .iter()
         .any(|s| rest.to_lowercase().contains(s))

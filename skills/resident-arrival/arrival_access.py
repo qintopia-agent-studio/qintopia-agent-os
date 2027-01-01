@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import stat
 from uuid import UUID
@@ -88,6 +89,23 @@ def remove_listener(path, identity):
     except (FileNotFoundError, BlockingIOError):
         # A competing start may already have reclaimed the closed socket.
         pass
+
+
+# Ordinary prose such as "一起" contains a numeric ideograph in Python.
+# Reject actual number strings and concrete addresses/dates in either layer.
+HAN_DIGITS = "零一二三四五六七八九十百千万两"
+NUMBER = re.compile(rf"[{HAN_DIGITS}][\s.、-]*[{HAN_DIGITS}栋楼号室年月日点层单元房]")
+
+
+def valid_template(text):
+    if not isinstance(text, str) or len(text) > 240 or not text.isprintable():
+        return False
+    if text.count("{name}") != 1 or text.count("{arrival}") != 1 or text.count("{about}") > 1:
+        return False
+    rest = text.replace("{name}", "").replace("{arrival}", "").replace("{about}", "").lower()
+    return (bool(rest.strip()) and not NUMBER.search(rest)
+            and not any((c.isnumeric() and c not in HAN_DIGITS) or c in "{}@:/" for c in rest)
+            and not any(word in rest for word in ("微信", "手机", "电话", "证件", "房号", "http", "www.", "入住", "退房")))
 
 
 def arguments(value):
