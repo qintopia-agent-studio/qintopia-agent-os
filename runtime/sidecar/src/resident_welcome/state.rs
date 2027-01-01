@@ -100,7 +100,7 @@ pub fn compare_revision(a: &str, b: &str) -> std::cmp::Ordering {
 async fn continuous_check_in(
     tx: &mut Transaction<'_, Postgres>,
     snapshot: &Snapshot,
-    claim: &Claim,
+    claim: Option<&Claim>,
     proof: &Value,
 ) -> Result<bool> {
     sqlx::query_scalar(
@@ -129,7 +129,7 @@ async fn continuous_check_in(
     .bind(&snapshot.order)
     .bind(proof["revision"].as_str())
     .bind(&snapshot.revision)
-    .bind(claim.inbox_id)
+    .bind(claim.map(|current| current.inbox_id))
     .bind(&snapshot.stay)
     .bind(proof["event"].as_str())
     .fetch_one(&mut **tx)
@@ -329,7 +329,20 @@ impl Store {
                             )
                             && event.refs.get("stay_id") == Some(&old.stay)
                     });
-                if !usable {
+                // An obsolete related projection cannot refresh the order,
+                // but a matching revocation must still retire the local proof.
+                let revocation = e.as_ref().is_some_and(|event| {
+                    event.origin == "live"
+                        && event.refs.get("order_id") == Some(&old.order)
+                        && event.refs.get("stay_id") == Some(&old.stay)
+                        && matches!(
+                            event.event_type.as_str(),
+                            "pms.stay.check_in_revoked"
+                                | "pms.stay.checked_out"
+                                | "pms.stay.check_out_revoked"
+                        )
+                });
+                if !usable && !revocation {
                     if let Some(claim) = claim {
                         complete_tx(&mut tx, claim, false).await?;
                     }
@@ -407,7 +420,7 @@ impl Store {
                 pending = None;
             }
         }
-        if let (Some(claim), Some(proof)) = (claim, pending.as_ref()) {
+        if let Some(proof) = pending.as_ref() {
             if continuous_check_in(&mut tx, snapshot, claim, proof).await? {
                 check_in = pending.take();
             }

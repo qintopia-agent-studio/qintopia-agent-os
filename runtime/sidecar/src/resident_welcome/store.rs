@@ -32,13 +32,13 @@ pub struct Claim {
 // Live uses the dedicated listener. The shared listener creates Erhua
 // work only for opted-in synthetic sources. A switch to shadow preserves
 // that receipt, but claim_for still requires the exact original mode.
-// Pre-upgrade Anan work belongs only to the shared listener.
+// Untagged legacy work was created by both listeners; ownership is unknown.
 const SAME_INGRESS: &str = "(
     (w.requester_agent='erhua' AND w.target_agent='erhua'
         AND w.metadata ? 'arrival_epoch'
         AND w.metadata->>'arrival_mode'=CASE WHEN s.mode='live' THEN 'live' ELSE 'synthetic' END)
     OR (s.mode<>'live' AND w.requester_agent='anan' AND w.target_agent='anan'
-        AND NOT (w.metadata ? 'arrival_epoch')))";
+        AND w.metadata->>'arrival_mode' IN ('synthetic','shadow') AND NOT (w.metadata ? 'arrival_epoch')))";
 
 impl Store {
     pub async fn local(database_url: &str) -> Result<Self> {
@@ -127,7 +127,7 @@ impl Store {
              JOIN qintopia_agent_os.welcome_sources s USING(source_instance,property_id)
              JOIN qintopia_agent_os.work_items w ON w.id=i.work_item_id
              WHERE i.source_instance=$1 AND i.property_id=$2 AND {SAME_INGRESS}
-               AND (NOT (w.metadata ? 'arrival_mode') OR w.metadata->>'arrival_mode'=s.mode)
+               AND w.metadata->>'arrival_mode'=s.mode
                AND (NOT (w.metadata ? 'arrival_epoch') OR w.metadata->>'arrival_epoch'=s.execution_epoch::text)
                AND ((NOT $3 AND s.mode<>'live') OR ($3 AND s.mode='live' AND s.enabled
                     AND NOT s.rebuilding AND s.admission_after IS NOT NULL AND s.execution_epoch>0))

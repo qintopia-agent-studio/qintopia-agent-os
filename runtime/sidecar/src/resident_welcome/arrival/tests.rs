@@ -803,12 +803,7 @@ async fn resident_arrival_postgres_shared_feed_cannot_own_live_route() -> Result
         .unwrap();
     assert_eq!(fixture.inbox_id, fixture_ack.receipt_id);
     store.finish(&fixture, false).await?;
-    let original = store
-        .claim(source, property, Uuid::new_v4())
-        .await?
-        .unwrap();
-    assert_eq!(original.inbox_id, unlabelled.receipt_id);
-    store.finish(&original, false).await?;
+    conflict(store.accept(&legacy).await.err().expect("unknown listener"));
     assert!(store
         .claim(source, property, Uuid::new_v4())
         .await?
@@ -826,6 +821,35 @@ async fn resident_arrival_postgres_shared_feed_cannot_own_live_route() -> Result
         .unwrap();
     assert_eq!(resumed.inbox_id, held.inbox_id);
     assert!(resumed.fence > held.fence);
+    store.finish(&resumed, false).await?;
+    // The old dedicated listener also used an untagged Anan work item.
+    sqlx::query(
+        "UPDATE qintopia_agent_os.work_items SET metadata=metadata-'arrival_mode' WHERE id=$1",
+    )
+    .bind(resumed.work_item_id)
+    .execute(&store.pool)
+    .await?;
+    conflict(
+        store
+            .accept(&old)
+            .await
+            .err()
+            .expect("unknown completed listener"),
+    );
+    conflict(
+        store
+            .accept_page(
+                source,
+                property,
+                Some("shared"),
+                "invalid",
+                std::slice::from_ref(&old),
+            )
+            .await
+            .unwrap_err(),
+    );
+    assert!(sqlx::query_scalar::<_,bool>("SELECT s.cursor='shared' AND i.status='completed' FROM qintopia_agent_os.welcome_sources s JOIN qintopia_agent_os.welcome_inbox i USING(source_instance,property_id) WHERE i.id=$1")
+       .bind(resumed.inbox_id).fetch_one(&store.pool).await?);
     Ok(())
 }
 
@@ -897,6 +921,66 @@ async fn resident_arrival_postgres_only_continuous_check_in_is_retained() -> Res
         for historical in [false, true] {
             signed_check_in_time(ahead, historical).await?;
         }
+    }
+    for kind in [
+        "pms.order.context_changed",
+        "pms.stay.check_in_revoked",
+        "pms.stay.checked_out",
+    ] {
+        let f = configured(false).await?;
+        let store = &f.welcome;
+        let mut snap: Snapshot = serde_json::from_value(stored_projection(&f, 0).await?)?;
+        snap.state = StayState::InHouse;
+        let key = "inventory_unit/lag";
+        let mut version = snap.revision.parse::<u64>()?;
+        for (event_type, related) in [("pms.stay.checked_in", "7"), (kind, "6")] {
+            version += 1;
+            snap.revision = version.to_string();
+            snap.related_revisions.insert(key.into(), related.into());
+            if event_type == "pms.stay.checked_out" {
+                snap.state = StayState::Terminated;
+            }
+            let accepted = store
+                .accept(&stay_event(&snap, event_type, "live")?)
+                .await?;
+            let claim = store
+                .claim(&snap.source, &snap.property, Uuid::new_v4())
+                .await?
+                .unwrap();
+            assert_eq!(claim.inbox_id, accepted.receipt_id);
+            snap.observed_at = Utc::now();
+            store.consume_snapshot(&claim, &snap).await?;
+            let saved = stored_projection(&f, 0).await?;
+            assert_eq!(saved["related_revisions"][key], "7");
+            assert!(
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT status='completed' FROM qintopia_agent_os.welcome_inbox WHERE id=$1"
+                )
+                .bind(claim.inbox_id)
+                .fetch_one(&store.pool)
+                .await?
+            );
+            if related == "7" {
+                assert!(saved.get("arrival_check_in").is_some());
+            } else {
+                assert_eq!(saved["revision"], (version - 1).to_string());
+                if kind != "pms.order.context_changed" {
+                    assert!(
+                        saved.get("arrival_check_in").is_none()
+                            && saved.get("arrival_pending_check_in").is_none()
+                    );
+                }
+            }
+        }
+        snap.related_revisions.insert(key.into(), "7".into());
+        snap.observed_at = Utc::now();
+        store.apply_snapshot(None, &snap).await?;
+        let saved = stored_projection(&f, 0).await?;
+        assert_eq!(
+            saved.get("arrival_check_in").is_some(),
+            kind == "pms.order.context_changed"
+        );
+        assert!(saved.get("arrival_pending_check_in").is_none());
     }
     // Both workers read the newer PMS version, including when the check-in
     // notification arrives last. Only a pricing/context update is continuous.
