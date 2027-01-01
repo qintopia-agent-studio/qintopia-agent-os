@@ -568,6 +568,14 @@ async fn resident_arrival_postgres_shared_feed_cannot_own_live_route() -> Result
         .bind(source).execute(&store.pool).await?;
     assert_eq!(
         store
+            .accept_page(source, property, None, "empty", &[])
+            .await
+            .unwrap_err()
+            .to_string(),
+        "live_ingress_not_activated"
+    );
+    assert_eq!(
+        store
             .accept_page(source, property, None, "next", std::slice::from_ref(&event))
             .await
             .unwrap_err()
@@ -607,6 +615,8 @@ async fn resident_arrival_postgres_only_continuous_check_in_is_retained() -> Res
     for (kind, building, expected) in [
         ("pms.stay.checked_in", None, true),
         ("pms.order.context_changed", None, true),
+        ("pms.stay.arrangement_changed", Some("moved"), false),
+        ("pms.stay.checked_in", None, true),
         ("pms.order.context_changed", Some("other-building"), false),
         ("pms.stay.checked_in", None, true),
         ("pms.stay.check_in_revoked", None, false),
@@ -616,6 +626,33 @@ async fn resident_arrival_postgres_only_continuous_check_in_is_retained() -> Res
             .bind(case(&f,0)).fetch_one(&f.welcome.pool).await?;
         assert_eq!(proof, expected, "{kind} {building:?}");
     }
+    event(
+        &f,
+        0,
+        "pms.stay.checked_in",
+        "live",
+        StayState::InHouse,
+        None,
+    )
+    .await?;
+    let read_projection = || {
+        sqlx::query_scalar::<_,Value>("SELECT v.projection FROM qintopia_agent_os.welcome_cases c
+        JOIN qintopia_agent_os.welcome_source_versions v ON v.source_instance=c.source_instance
+        AND v.property_id=c.property_id AND v.aggregate_type='order' AND v.aggregate_id=c.order_id WHERE c.id=$1")
+        .bind(case(&f,0)).fetch_one(&f.welcome.pool)
+    };
+    let mut snap: Snapshot = serde_json::from_value(read_projection().await?)?;
+    snap.observed_at = Utc::now();
+    f.welcome.apply_snapshot(None, &snap).await?;
+    assert!(read_projection().await?.get("arrival_check_in").is_some());
+    sqlx::query("UPDATE qintopia_agent_os.welcome_sources SET execution_epoch=execution_epoch+1 WHERE source_instance=$1 AND property_id=$2")
+        .bind(&snap.source).bind(&snap.property).execute(&f.welcome.pool).await?;
+    snap.observed_at = Utc::now();
+    f.welcome.apply_snapshot(None, &snap).await?;
+    let fresh = read_projection().await?;
+    assert!(
+        fresh.get("arrival_check_in").is_none() && fresh.get("arrival_pending_check_in").is_none()
+    );
     Ok(())
 }
 
@@ -634,7 +671,13 @@ async fn resident_arrival_postgres_editor_is_scoped_and_version_bound() -> Resul
     };
     let pool = &f.welcome.pool;
     let show = json!({"action":"show"});
-    assert!(edit(pool, turn(1, 0), show.clone()).await.is_err());
+    assert_eq!(
+        edit(pool, turn(1, 0), show.clone())
+            .await
+            .unwrap_err()
+            .to_string(),
+        "scope_access_denied"
+    );
     let sample = |version| json!({"action":"sample","expected_version":version,"preview":"给大家介绍一下{name}，{arrival}。","formal":"{name}，{arrival}，很高兴和你做邻居！"});
     for extra in [
         "已经入住",
@@ -643,10 +686,19 @@ async fn resident_arrival_postgres_editor_is_scoped_and_version_bound() -> Resul
         "房间三〇一",
         "电话",
         "３楼",
+        "\u{202e}",
+        "\u{200b}",
+        "\u{e000}",
     ] {
         let mut unsafe_sample = sample(0);
         unsafe_sample["preview"] = json!(format!("{{name}}{{arrival}}，{extra}。"));
-        assert!(edit(pool, turn(0, 0), unsafe_sample).await.is_err());
+        assert_eq!(
+            edit(pool, turn(0, 0), unsafe_sample)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "invalid_arguments"
+        );
     }
     let old = edit(pool, turn(0, 0), sample(0)).await?;
     assert!(edit(pool, turn(0, 1), sample(0)).await.is_err());
@@ -673,6 +725,29 @@ async fn resident_arrival_postgres_editor_is_scoped_and_version_bound() -> Resul
     .bind(target(&f, 0))
     .execute(pool)
     .await?;
-    assert!(edit(pool, turn(0, 5), sample(2)).await.is_err());
+    assert_eq!(
+        edit(pool, turn(0, 5), sample(2))
+            .await
+            .unwrap_err()
+            .to_string(),
+        "scope_access_denied"
+    );
+    let grant:Uuid = sqlx::query_scalar("UPDATE qintopia_agent_os.resident_arrival_routes SET enabled=true WHERE target_id=$1 RETURNING authority_grant")
+        .bind(target(&f,0)).fetch_one(pool).await?;
+    let pending = edit(pool, turn(0, 6), sample(2)).await?;
+    let mut next = confirm(&pending);
+    next["expected_version"] = json!(1);
+    let revoked=sqlx::query("UPDATE qintopia_agent_os.collaboration_grants SET status='revoked',revoked_at=clock_timestamp(),version=version+1 WHERE id=$1")
+        .bind(grant).execute(pool).await?;
+    assert_eq!(revoked.rows_affected(), 1);
+    for action in [json!({"action":"show"}), sample(3), next] {
+        assert_eq!(
+            edit(pool, turn(0, 7), action)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "scope_access_denied"
+        );
+    }
     Ok(())
 }
