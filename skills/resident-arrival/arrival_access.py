@@ -1,4 +1,7 @@
 """Independent arrival grants. Card production grants are never consulted or changed."""
+from contextlib import contextmanager
+import errno
+import fcntl
 import hashlib
 import hmac
 import importlib.util
@@ -6,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import stat
 from uuid import UUID
 
 _SOURCE = Path(__file__).resolve().parents[1] / "resident-welcome-card" / "profile_access.py"
@@ -16,6 +20,15 @@ private_file, unique_json, peer_uid = _shared.private_file, _shared.unique_json,
 PROFILE, TOKEN = _shared.PROFILE, _shared.TOKEN
 TOOL = "qintopia_resident_arrival"
 FRAME_LIMIT = 8192
+OUTLET_FRAME_SECONDS = 20
+HOST_SECONDS = 300
+# Stage, CDN request, callback, download and send (4 x 15 + 45), plus slack.
+CHANNEL_SECONDS = 110
+PUBLIC_ERRORS = frozenset({"disabled", "invalid_request", "permission_denied", "case_or_route_not_ready",
+                          "stay_not_applicable", "pms_refresh_required", "arrival_date_required", "changed_stay_requires_review",
+                          "reservation_required", "direct_authority_required", "card_version_ambiguous", "source_changed",
+                          "arrival_phase_conflict", "welcome_rule_required", "current_target_membership_required",
+                          "part_order_required", "channel_not_committed", "card_readback_required", "target_not_authorized", "ledger_unavailable"})
 
 
 class ArrivalError(ValueError):
@@ -26,6 +39,55 @@ class ArrivalError(ValueError):
 
 class RouteNotAuthorized(PermissionError):
     pass
+
+
+@contextmanager
+def socket_directory(path):
+    # Protect the gap between a bind and listen, and replacement vs. shutdown.
+    # The lock is held only for local filesystem and nonblocking socket calls.
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        entry = os.fstat(fd)
+        if entry.st_uid != os.geteuid() or entry.st_mode & 0o022:
+            raise PermissionError("service_owned_directory_required")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def bind_listener(listener, path, backlog):
+    with socket_directory(path):
+        try:
+            listener.bind(str(path))
+        except OSError as error:
+            if error.errno != errno.EADDRINUSE:
+                raise
+            prior = path.lstat()
+            if not stat.S_ISSOCK(prior.st_mode) or prior.st_uid != os.geteuid() or prior.st_nlink != 1:
+                raise
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                probe.setblocking(False)
+                if probe.connect_ex(str(path)) != errno.ECONNREFUSED:
+                    raise
+            if not os.path.samestat(prior, path.lstat()):
+                raise
+            path.unlink()
+            listener.bind(str(path))
+        identity = path.lstat()
+        os.chmod(path, 0o660)
+        listener.listen(backlog)
+        return identity
+
+
+def remove_listener(path, identity):
+    try:
+        with socket_directory(path):
+            if os.path.samestat(identity, path.lstat()):
+                path.unlink()
+    except (FileNotFoundError, BlockingIOError):
+        # A competing start may already have reclaimed the closed socket.
+        pass
 
 
 def arguments(value):
@@ -120,4 +182,28 @@ def host_frame(body, profile, socket_path, server_uid, credential_file):
     value = unique_json(response)
     if not isinstance(value, dict) or type(value.get("ok")) is not bool:
         raise ValueError("host_result_unconfirmed")
+    return value
+
+
+def qiwe_targets(config):
+    targets = config["targets"]
+    if not isinstance(targets, dict) or not targets:
+        raise ValueError("invalid_targets")
+    routes = {}
+    for key, spec in targets.items():
+        if (not isinstance(key, str) or str(UUID(key)) != key or not isinstance(spec, dict)
+                or set(spec) != {"namespace", "conversation_ref"}
+                or not _shared.identifier(spec["namespace"]) or not _shared.identifier(spec["conversation_ref"])):
+            raise ValueError("invalid_target")
+        routes[key] = (spec["namespace"], spec["conversation_ref"])
+    if len({chat for _, chat in routes.values()}) != len(routes):
+        raise ValueError("duplicate_target")
+    return routes
+
+
+def confirmed_receipt(value):
+    if (not _shared.identifier(value) or any(c.isspace() for c in value)
+            or len(value.encode()) > 240 or value.startswith("-")
+            or value.lower() in ("0", "null", "none", "false", "undefined")):
+        raise ValueError("receipt_required")
     return value
