@@ -568,6 +568,14 @@ async fn resident_arrival_postgres_shared_feed_cannot_own_live_route() -> Result
         .bind(source).execute(&store.pool).await?;
     assert_eq!(
         store
+            .accept_page(source, property, None, "empty", &[])
+            .await
+            .unwrap_err()
+            .to_string(),
+        "live_ingress_not_activated"
+    );
+    assert_eq!(
+        store
             .accept_page(source, property, None, "next", std::slice::from_ref(&event))
             .await
             .unwrap_err()
@@ -607,6 +615,8 @@ async fn resident_arrival_postgres_only_continuous_check_in_is_retained() -> Res
     for (kind, building, expected) in [
         ("pms.stay.checked_in", None, true),
         ("pms.order.context_changed", None, true),
+        ("pms.stay.arrangement_changed", Some("moved"), false),
+        ("pms.stay.checked_in", None, true),
         ("pms.order.context_changed", Some("other-building"), false),
         ("pms.stay.checked_in", None, true),
         ("pms.stay.check_in_revoked", None, false),
@@ -616,5 +626,32 @@ async fn resident_arrival_postgres_only_continuous_check_in_is_retained() -> Res
             .bind(case(&f,0)).fetch_one(&f.welcome.pool).await?;
         assert_eq!(proof, expected, "{kind} {building:?}");
     }
+    event(
+        &f,
+        0,
+        "pms.stay.checked_in",
+        "live",
+        StayState::InHouse,
+        None,
+    )
+    .await?;
+    let read_projection = || {
+        sqlx::query_scalar::<_,Value>("SELECT v.projection FROM qintopia_agent_os.welcome_cases c
+        JOIN qintopia_agent_os.welcome_source_versions v ON v.source_instance=c.source_instance
+        AND v.property_id=c.property_id AND v.aggregate_type='order' AND v.aggregate_id=c.order_id WHERE c.id=$1")
+        .bind(case(&f,0)).fetch_one(&f.welcome.pool)
+    };
+    let mut snap: Snapshot = serde_json::from_value(read_projection().await?)?;
+    snap.observed_at = Utc::now();
+    f.welcome.apply_snapshot(None, &snap).await?;
+    assert!(read_projection().await?.get("arrival_check_in").is_some());
+    sqlx::query("UPDATE qintopia_agent_os.welcome_sources SET execution_epoch=execution_epoch+1 WHERE source_instance=$1 AND property_id=$2")
+        .bind(&snap.source).bind(&snap.property).execute(&f.welcome.pool).await?;
+    snap.observed_at = Utc::now();
+    f.welcome.apply_snapshot(None, &snap).await?;
+    let fresh = read_projection().await?;
+    assert!(
+        fresh.get("arrival_check_in").is_none() && fresh.get("arrival_pending_check_in").is_none()
+    );
     Ok(())
 }
