@@ -5,6 +5,9 @@ import json
 import os
 import unittest
 from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError
 
 
 def load_plugin():
@@ -30,6 +33,10 @@ class QintopiaWeatherTest(unittest.TestCase):
         for name in self.old_env:
             os.environ.pop(name, None)
         self.module = load_plugin()
+        self.module._qintopia_weather_now_iso = lambda: "2026-06-28T08:00:00+08:00"
+        # Default-deny network access. Every scenario supplies its own transport.
+        self.module.urlrequest = MagicMock()
+        self.module.urlrequest.urlopen.side_effect = TimeoutError("offline")
 
     def tearDown(self) -> None:
         for name, value in self.old_env.items():
@@ -38,12 +45,16 @@ class QintopiaWeatherTest(unittest.TestCase):
             else:
                 os.environ[name] = value
 
+    def _include_alert(self):
+        bundle = self.module._qweather_call_bundle
+        self.module._qweather_call_bundle = lambda *args: {
+            **bundle(*args),
+            "weather_alert": self._alert,
+        }
+
     def _load_weather_fixture(self) -> dict:
         path = (
-            Path(__file__).resolve().parents[3]
-            / "fixtures"
-            / "weather"
-            / "qweather-full-day.json"
+            Path(__file__).resolve().parents[3] / "fixtures" / "weather" / "qweather-full-day.json"
         )
         return json.loads(path.read_text(encoding="utf-8"))
 
@@ -51,14 +62,13 @@ class QintopiaWeatherTest(unittest.TestCase):
         return json.loads(json.dumps(fixture["bundle"]))
 
     def _stub_qweather(self, fixture: dict, alerts: list[dict[str, Any]]):
-        self.module._qweather_call_bundle = lambda location: self._qweather_fixture_call_bundle(
-            fixture
-        )
-        self.module._qweather_weather_alert_current = lambda location: {
+        self.module._qweather_call_bundle = lambda *_: self._qweather_fixture_call_bundle(fixture)
+        self._alert = {
             "success": True,
             "source": "weatheralert_v1",
-            "data": {"alerts": alerts},
+            "data": {"alerts": alerts, "metadata": {"zeroResult": not alerts}},
         }
+        self._include_alert()
         self.module._qintopia_weather_now_iso = lambda: fixture["generated_at"]
 
     def _extract_non_empty_broadcast_lines(self, payload: dict[str, Any]) -> list[str]:
@@ -76,9 +86,7 @@ class QintopiaWeatherTest(unittest.TestCase):
             fixture["bundle"]["weather_alert"]["data"]["alerts"],
         )
 
-        payload = json.loads(
-            self.module.handle_qintopia_weather_lookup({"intent": "general"})
-        )
+        payload = json.loads(self.module.handle_qintopia_weather_lookup({"intent": "general"}))
         daily = payload["daily_forecast"]
         expected = fixture["expected"]
 
@@ -121,10 +129,15 @@ class QintopiaWeatherTest(unittest.TestCase):
             any(window["end"].startswith("2026-07-07") for window in payload["umbrella_windows"])
         )
         self.assertFalse(
-            any(window["start"].startswith("2026-07-07") for window in payload["thunderstorm_windows"])
+            any(
+                window["start"].startswith("2026-07-07")
+                for window in payload["thunderstorm_windows"]
+            )
         )
         self.assertFalse(
-            any(window["end"].startswith("2026-07-07") for window in payload["thunderstorm_windows"])
+            any(
+                window["end"].startswith("2026-07-07") for window in payload["thunderstorm_windows"]
+            )
         )
         self.assertNotIn("2026-07-07", payload["morning_broadcast"])
         self.assertNotEqual(
@@ -178,13 +191,14 @@ class QintopiaWeatherTest(unittest.TestCase):
             [],
         )
 
-        payload = json.loads(
-            self.module.handle_qintopia_weather_lookup({"intent": "umbrella"})
-        )
+        payload = json.loads(self.module.handle_qintopia_weather_lookup({"intent": "umbrella"}))
         starts = [window["start"] for window in payload["umbrella_windows"]]
         self.assertIn("2026-07-06T07:10+08:00", starts)
         self.assertTrue(
-            any(window["start"] == "2026-07-06T10:00+08:00" for window in payload["umbrella_windows"]),
+            any(
+                window["start"] == "2026-07-06T10:00+08:00"
+                for window in payload["umbrella_windows"]
+            ),
             "后续雨窗应保留10:00或裁剪后的后续窗口",
         )
 
@@ -192,9 +206,7 @@ class QintopiaWeatherTest(unittest.TestCase):
         fixture = self._load_weather_fixture()
         self._stub_qweather(fixture, [])
 
-        payload = json.loads(
-            self.module.handle_qintopia_weather_lookup({"intent": "umbrella"})
-        )
+        payload = json.loads(self.module.handle_qintopia_weather_lookup({"intent": "umbrella"}))
 
         windows = payload["umbrella_windows"]
         self.assertGreaterEqual(len(windows), 2)
@@ -212,12 +224,13 @@ class QintopiaWeatherTest(unittest.TestCase):
         failing_bundle = self._qweather_fixture_call_bundle(fixture)
         failing_bundle["hourly"] = {"success": False, "error": "hourly unavailable"}
 
-        self.module._qweather_call_bundle = lambda location: failing_bundle
-        self.module._qweather_weather_alert_current = lambda location: {
+        self.module._qweather_call_bundle = lambda *_: failing_bundle
+        self._alert = {
             "success": False,
             "source": "weatheralert_v1",
             "error": "timeout",
         }
+        self._include_alert()
         self.module._qintopia_weather_now_iso = lambda: fixture["generated_at"]
 
         payload = json.loads(self.module.handle_qintopia_weather_lookup({"intent": "general"}))
@@ -284,59 +297,33 @@ class QintopiaWeatherTest(unittest.TestCase):
         self.assertEqual(len(air_lines), 1)
         self.assertNotIn("今早参考", air_lines[0])
 
-    def test_open_meteo_fallback_broadcast_keeps_fewer_lines_and_never_no_warning_or_aqi_claim(self):
-        self.module._qweather_call_bundle = lambda location: {
+    def test_open_meteo_fallback_broadcast_keeps_fewer_lines_and_never_no_warning_or_aqi_claim(
+        self,
+    ):
+        self.module._qweather_call_bundle = lambda *_: {
             "current": {"success": False, "error": "missing qweather credentials"},
             "hourly": {"success": False, "error": "missing qweather credentials"},
             "minutely": {"success": False, "error": "missing qweather credentials"},
             "air_quality": {"success": False, "error": "missing qweather credentials"},
         }
-        self.module._qweather_weather_alert_current = lambda location: {
+        self._alert = {
             "success": False,
             "error": "missing qweather credentials",
         }
-        self.module._open_meteo_fallback = lambda: {
-            "success": True,
-            "skill": "qintopia_weather_lookup",
-            "source": "open_meteo_fallback",
-            "provider": "Open-Meteo",
-            "current": {
-                "time": "2026-07-06T08:00",
-                "temp_c": 24,
-                "feels_like_c": 25,
-                "humidity_pct": 72,
-                "wind_speed_kmh": 8,
-            },
-            "umbrella_windows": [
-                {"start": "2026-07-06T10:00", "end": "2026-07-06T11:00"}
-            ],
-            "thunderstorm_windows": [],
-            "warnings": [],
-            "warning_status": "unknown",
-            "air_quality": None,
-            "daily_forecast": {
-                "warning_status": "unknown",
-                "warning_copy": "官方预警数据暂未确认",
-                "morning_reference": {
-                    "copy": "今早参考：24°C，体感25°C，湿度72%，风速8km/h"
-                },
-            },
-            "morning_reference": {
-                "copy": "今早参考：24°C，体感25°C，湿度72%，风速8km/h"
-            },
-            "morning_broadcast": (
-                "秦托邦今日天气：今天有降水窗口，雨具建议随身。\n"
-                "空气（鄠邑区）：AQI 暂未确认\n"
-                "预警：官方预警数据暂未确认\n"
-                "今早参考：24°C，体感25°C，湿度72%，风速8km/h"
-            ),
-            "limitations": [
-                "Open-Meteo fallback only; no QWeather official warnings",
-                "no minute-level precipitation conclusion",
-                "no air-quality result",
-                "no typhoon, ocean, or solar-radiation data",
-            ],
-        }
+        self._include_alert()
+        self.module.urlrequest.urlopen.side_effect = None
+        self.module.urlrequest.urlopen.return_value.__enter__.return_value.read.return_value = (
+            json.dumps(
+                {
+                    "current": {"time": "2026-06-28T08:00", "temperature_2m": 24},
+                    "hourly": {
+                        "time": ["2026-06-28T10:00", "2026-06-28T11:00"],
+                        "weather_code": [95, 61],
+                        "precipitation": [1.2, 0.3],
+                    },
+                }
+            ).encode()
+        )
 
         payload = json.loads(self.module.handle_qintopia_weather_lookup({}))
         lines = self._extract_non_empty_broadcast_lines(payload)
@@ -384,7 +371,9 @@ class QintopiaWeatherTest(unittest.TestCase):
                 }
             )
 
-            payload = self.module._open_meteo_fallback()
+            self.module._qintopia_weather_now_iso = lambda: "2026-07-06T08:00:00+08:00"
+            self.module._qweather_call_bundle = lambda *_: {}
+            payload = json.loads(self.module.handle_qintopia_weather_lookup({}))
         finally:
             self.module.urlrequest.urlopen = original_urlopen
 
@@ -475,8 +464,7 @@ class QintopiaWeatherTest(unittest.TestCase):
                 }
             return {"success": False, "tool": tool_name, "error": "unexpected"}
 
-        self.module._qweather_mcp_call = fake_call
-        self.module._qweather_weather_alert_current = lambda location: {
+        self._alert = {
             "success": True,
             "source": "weatheralert_v1",
             "data": {
@@ -491,9 +479,14 @@ class QintopiaWeatherTest(unittest.TestCase):
                 ]
             },
         }
-        self.module._qintopia_weather_now_iso = (
-            lambda: "2026-06-28T08:00:00+08:00"
+        client = MagicMock()
+        client.call.side_effect = lambda tool, args: (
+            self._alert["data"] if tool == "weather_alert" else fake_call(tool, args)["data"]
         )
+        adapter = MagicMock()
+        adapter.Client.return_value = client
+        self.module._adapter = lambda: adapter
+        self.module._qintopia_weather_now_iso = lambda: "2026-06-28T08:00:00+08:00"
 
         payload = json.loads(
             self.module.handle_qintopia_weather_lookup({"intent": "umbrella", "hours": 24})
@@ -502,7 +495,7 @@ class QintopiaWeatherTest(unittest.TestCase):
         self.assertTrue(payload["success"])
         self.assertEqual(payload["source"], "qweather_mcp")
         self.assertEqual(payload["location"]["name"], "秦托邦·栗峪口")
-        self.assertEqual(payload["location"]["coordinates"], "108.5666545,34.0261288")
+        self.assertEqual(payload["location"]["coordinates"], "108.5676333,34.0255444")
         self.assertEqual(payload["current"]["text"], "多云")
         self.assertEqual(payload["warnings"][0]["type"], "雷雨大风")
         self.assertEqual(payload["warning_status"], "present")
@@ -527,7 +520,7 @@ class QintopiaWeatherTest(unittest.TestCase):
                     "start": "2026-06-28T11:00+08:00",
                     "end": "2026-06-28T11:00+08:00",
                     "reason": "小雨、降水概率最高60%、降水最高0.5mm",
-                }
+                },
             ],
         )
         self.assertEqual(
@@ -550,16 +543,14 @@ class QintopiaWeatherTest(unittest.TestCase):
             ],
         )
         call_args = {name: args for name, args in calls}
-        self.assertEqual(call_args["get_weather_now"]["location"], "108.5666545,34.0261288")
-        self.assertEqual(
-            call_args["get_hourly_weather"]["location"], "108.5666545,34.0261288"
-        )
-        self.assertEqual(
-            call_args["get_minutely_5m"]["location"], "108.5666545,34.0261288"
-        )
+        self.assertEqual(call_args["get_weather_now"]["location"], "108.5676333,34.0255444")
+        self.assertEqual(call_args["get_hourly_weather"]["location"], "108.5676333,34.0255444")
+        self.assertEqual(call_args["get_minutely_5m"]["location"], "108.5676333,34.0255444")
         self.assertEqual(call_args["get_air_quality"]["city"], "鄠邑区")
 
-    def test_weather_lookup_warning_sorting_prefers_red_orange_for_high_priority_and_counts_total(self):
+    def test_weather_lookup_warning_sorting_prefers_red_orange_for_high_priority_and_counts_total(
+        self,
+    ):
         fixture = self._load_weather_fixture()
         fixture["bundle"]["weather_alert"]["data"]["alerts"] = [
             {
@@ -630,7 +621,9 @@ class QintopiaWeatherTest(unittest.TestCase):
 
         payload = json.loads(self.module.handle_qintopia_weather_lookup({"intent": "warning"}))
         warning_lines = [
-            line for line in self._extract_non_empty_broadcast_lines(payload) if line.startswith("预警：")
+            line
+            for line in self._extract_non_empty_broadcast_lines(payload)
+            if line.startswith("预警：")
         ]
         self.assertTrue(warning_lines)
         self.assertIn("红色", warning_lines[0])
@@ -638,11 +631,12 @@ class QintopiaWeatherTest(unittest.TestCase):
         self.assertIn("另有 5 条", warning_lines[0])
 
     def test_weather_lookup_renders_no_warning_as_official_none(self):
-        self.module._qweather_call_bundle = lambda location: {
+        self.module._qweather_call_bundle = lambda *_: {
             "current": {
                 "success": True,
                 "data": {
                     "now": {
+                        "obsTime": "2026-06-28T08:00+08:00",
                         "text": "晴",
                         "temp": "26",
                         "feelsLike": "27",
@@ -658,12 +652,13 @@ class QintopiaWeatherTest(unittest.TestCase):
                 "data": {"now": {"aqi": "42", "category": "优"}},
             },
         }
-        self.module._qweather_weather_alert_current = lambda location: {
+        self._alert = {
             "success": True,
             "source": "weatheralert_v1",
-            "data": {"alerts": []},
+            "data": {"metadata": {"zeroResult": True}, "alerts": []},
         }
 
+        self._include_alert()
         payload = json.loads(self.module.handle_qintopia_weather_lookup({"intent": "general"}))
 
         self.assertEqual(payload["warning_status"], "none")
@@ -672,18 +667,24 @@ class QintopiaWeatherTest(unittest.TestCase):
         self.assertIn("今早参考：晴26°C", payload["morning_broadcast"])
 
     def test_weather_lookup_renders_missing_warning_data_as_unknown(self):
-        self.module._qweather_call_bundle = lambda location: {
-            "current": {"success": True, "data": {"now": {"text": "多云", "temp": "25"}}},
+        self.module._qweather_call_bundle = lambda *_: {
+            "current": {
+                "success": True,
+                "data": {
+                    "now": {"obsTime": "2026-06-28T08:00+08:00", "text": "多云", "temp": "25"}
+                },
+            },
             "hourly": {"success": True, "data": {"hourly": []}},
             "minutely": {"success": True, "data": {"minutely": []}},
             "air_quality": {"success": False, "error": "missing air quality"},
         }
-        self.module._qweather_weather_alert_current = lambda location: {
+        self._alert = {
             "success": False,
             "source": "weatheralert_v1",
             "error": "timeout",
         }
 
+        self._include_alert()
         payload = json.loads(self.module.handle_qintopia_weather_lookup({"intent": "general"}))
 
         self.assertEqual(payload["warning_status"], "unknown")
@@ -755,38 +756,32 @@ class QintopiaWeatherTest(unittest.TestCase):
         )
 
     def test_weather_lookup_falls_back_to_open_meteo_as_limited_trend(self):
-        self.module._qweather_call_bundle = lambda location: {
+        self.module._qweather_call_bundle = lambda *_: {
             "current": {"success": False, "error": "missing qweather credentials"},
             "hourly": {"success": False, "error": "missing qweather credentials"},
             "minutely": {"success": False, "error": "missing qweather credentials"},
             "air_quality": {"success": False, "error": "missing qweather credentials"},
         }
-        self.module._qweather_weather_alert_current = lambda location: {
+        self._alert = {
             "success": False,
             "error": "missing qweather credentials",
         }
-        self.module._open_meteo_fallback = lambda: {
-            "success": True,
-            "skill": "qintopia_weather_lookup",
-            "source": "open_meteo_fallback",
-            "provider": "Open-Meteo",
-            "umbrella_windows": [
-                {"start": "2026-06-28T10:00", "end": "2026-06-28T11:00"}
-            ],
-            "thunderstorm_windows": [],
-            "warnings": [],
-            "air_quality": None,
-            "limitations": [
-                "Open-Meteo fallback only; no QWeather official warnings",
-                "no minute-level precipitation conclusion",
-                "no air-quality result",
-                "no typhoon, ocean, or solar-radiation data",
-            ],
-        }
-
-        payload = json.loads(
-            self.module.handle_qintopia_weather_lookup({"intent": "thunderstorm"})
+        self._include_alert()
+        self.module.urlrequest.urlopen.side_effect = None
+        self.module.urlrequest.urlopen.return_value.__enter__.return_value.read.return_value = (
+            json.dumps(
+                {
+                    "current": {"time": "2026-06-28T08:00", "temperature_2m": 24},
+                    "hourly": {
+                        "time": ["2026-06-28T10:00", "2026-06-28T11:00"],
+                        "weather_code": [95, 61],
+                        "precipitation": [1.2, 0.3],
+                    },
+                }
+            ).encode()
         )
+
+        payload = json.loads(self.module.handle_qintopia_weather_lookup({"intent": "thunderstorm"}))
 
         self.assertTrue(payload["success"])
         self.assertEqual(payload["source"], "open_meteo_fallback")
@@ -796,58 +791,30 @@ class QintopiaWeatherTest(unittest.TestCase):
         self.assertIn("qweather_errors", payload)
 
     def test_open_meteo_fallback_includes_forecast_first_broadcast(self):
-        self.module._qweather_call_bundle = lambda location: {
+        self.module._qweather_call_bundle = lambda *_: {
             "current": {"success": False, "error": "missing qweather credentials"},
             "hourly": {"success": False, "error": "missing qweather credentials"},
             "minutely": {"success": False, "error": "missing qweather credentials"},
             "air_quality": {"success": False, "error": "missing qweather credentials"},
         }
-        self.module._qweather_weather_alert_current = lambda location: {
+        self._alert = {
             "success": False,
             "error": "missing qweather credentials",
         }
-        self.module._open_meteo_fallback = lambda: {
-            "success": True,
-            "skill": "qintopia_weather_lookup",
-            "source": "open_meteo_fallback",
-            "provider": "Open-Meteo",
-            "current": {
-                "time": "2026-06-28T08:00",
-                "temp_c": 24,
-                "feels_like_c": 25,
-                "humidity_pct": 72,
-                "wind_speed_kmh": 8,
-            },
-            "umbrella_windows": [
-                {"start": "2026-06-28T10:00", "end": "2026-06-28T11:00"}
-            ],
-            "thunderstorm_windows": [],
-            "warnings": [],
-            "warning_status": "unknown",
-            "air_quality": None,
-            "daily_forecast": {
-                "warning_status": "unknown",
-                "warning_copy": "官方预警数据暂未确认",
-                "morning_reference": {
-                    "copy": "今早参考：24°C，体感25°C，湿度72%，风速8km/h"
-                },
-            },
-            "morning_reference": {
-                "copy": "今早参考：24°C，体感25°C，湿度72%，风速8km/h"
-            },
-            "morning_broadcast": (
-                "秦托邦今日天气：今天有降水窗口，雨具建议随身。\n"
-                "空气（鄠邑区）：AQI 暂未确认\n"
-                "预警：官方预警数据暂未确认\n"
-                "今早参考：24°C，体感25°C，湿度72%，风速8km/h"
-            ),
-            "limitations": [
-                "Open-Meteo fallback only; no QWeather official warnings",
-                "no minute-level precipitation conclusion",
-                "no air-quality result",
-                "no typhoon, ocean, or solar-radiation data",
-            ],
-        }
+        self._include_alert()
+        self.module.urlrequest.urlopen.side_effect = None
+        self.module.urlrequest.urlopen.return_value.__enter__.return_value.read.return_value = (
+            json.dumps(
+                {
+                    "current": {"time": "2026-06-28T08:00", "temperature_2m": 24},
+                    "hourly": {
+                        "time": ["2026-06-28T10:00", "2026-06-28T11:00"],
+                        "weather_code": [95, 61],
+                        "precipitation": [1.2, 0.3],
+                    },
+                }
+            ).encode()
+        )
 
         payload = json.loads(self.module.handle_qintopia_weather_lookup({}))
 
@@ -867,9 +834,8 @@ class QintopiaWeatherTest(unittest.TestCase):
         `exc`, so `exc.code` in the return dict raised UnboundLocalError on the
         exact error path the change targeted.
         """
-        import types
 
-        class _FakeHTTPError(self.module.urlerror.HTTPError):
+        class _FakeHTTPError(HTTPError):
             code = 503
 
             def __init__(self, *args, **kwargs):
@@ -881,24 +847,19 @@ class QintopiaWeatherTest(unittest.TestCase):
         def _raise_http_error(request, timeout=None):
             raise _FakeHTTPError()
 
-        class _FakeQweatherMain:
-            api_host = "api.example.com"
-            auth_header = {"Authorization": "Bearer token"}
-
-        original_urlopen = self.module.urlrequest.urlopen
-        original_importlib = self.module.importlib
-        try:
-            self.module.urlrequest.urlopen = _raise_http_error
-            self.module.importlib = types.SimpleNamespace(
-                import_module=lambda name: _FakeQweatherMain()
-            )
-            result = self.module._qweather_weather_alert_current("108.5666,34.0261")
-        finally:
-            self.module.urlrequest.urlopen = original_urlopen
-            self.module.importlib = original_importlib
-
+        provider = self.module._adapter()
+        env = {key: "simulated" for key in provider.REQUIRED}
+        env["HEFENG_API_HOST"] = "demo.qweatherapi.com"
+        point = self.module.DEFAULT_QINTOPIA_WEATHER_LOCATION
+        with (
+            patch.object(provider, "_isolated", return_value="simulated"),
+            patch.object(provider, "_open", side_effect=_raise_http_error),
+        ):
+            client = provider.Client(env, 2, point, "鄠邑区")
+            result = self.module._provider_call(client, "weather_alert", {"location": point})
         self.assertEqual(result["success"], False)
         self.assertEqual(result["source"], "weatheralert_v1")
+        self.assertEqual(result["error"], "http_error")
         self.assertEqual(result["status"], 503)
         self.assertIn("error", result)
 

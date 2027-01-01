@@ -10,13 +10,19 @@ provides_tools:
   - qintopia_weather_lookup
 optional_env:
   - name: QINTOPIA_WEATHER_LOCATION
-    description: "Fixed Qintopia/Liyukou lon,lat; defaults to 108.5666545,34.0261288"
+    description: "Fixed Qintopia/Liyukou lon,lat; defaults to 108.5676333,34.0255444"
     password: false
   - name: QINTOPIA_WEATHER_LOCATION_NAME
     description: "Member-facing fixed location name; defaults to 秦托邦·栗峪口"
     password: false
   - name: QINTOPIA_WEATHER_QWEATHER_CITY
-    description: "QWeather city for alert and air-quality APIs; defaults to 鄠邑区"
+    description: "QWeather city for the air-quality API; defaults to 鄠邑区"
+    password: false
+  - name: HEFENG_API_HOST
+    description: "QWeather project API host"
+    password: false
+  - name: HEFENG_DEVELOPER_ID
+    description: "QWeather JWT issuer (developer id)"
     password: false
   - name: HEFENG_PROJECT_ID
     description: "QWeather JWT project id"

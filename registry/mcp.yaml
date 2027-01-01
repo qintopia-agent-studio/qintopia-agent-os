@@ -41,5 +41,5 @@ entries:
   - id: mcp/weather-provider
     path: mcp/weather-provider
     manifest: mcp/weather-provider/manifest.yaml
-    status: draft
-    notes: Provider-level weather adapter contract used by weather skills.
+    status: adopting
+    notes: Embedded provider adapter used by the fixed-location weather package.

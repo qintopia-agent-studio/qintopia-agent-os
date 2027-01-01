@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import shlex
+import stat
 import sys
 import textwrap
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
@@ -353,7 +354,11 @@ def _erhua_csv_schema(schema_name: str) -> dict[str, Any]:
         }
 
 
-QINTOPIA_WEATHER_LOOKUP_SCHEMA = _qintopia_weather_plugin().QINTOPIA_WEATHER_LOOKUP_SCHEMA
+try:
+    QINTOPIA_WEATHER_LOOKUP_SCHEMA = _qintopia_weather_plugin().QINTOPIA_WEATHER_LOOKUP_SCHEMA
+except Exception:
+    # A missing weather package must not remove GIS, knowledge or intake tools.
+    QINTOPIA_WEATHER_LOOKUP_SCHEMA = None
 QINTOPIA_ERHUA_CSV_LIST_SCHEMA = _erhua_csv_schema("QINTOPIA_ERHUA_CSV_LIST_SCHEMA")
 QINTOPIA_ERHUA_CSV_CREATE_SCHEMA = _erhua_csv_schema("QINTOPIA_ERHUA_CSV_CREATE_SCHEMA")
 QINTOPIA_ERHUA_CSV_APPEND_SCHEMA = _erhua_csv_schema("QINTOPIA_ERHUA_CSV_APPEND_SCHEMA")
@@ -3012,6 +3017,71 @@ def check_weather_lookup_requirements() -> bool:
     return bool(_qintopia_weather_plugin().check_weather_lookup_requirements())
 
 
+_weather_registration = None
+
+
+def _erhua_weather_grant():
+    """Use only the operator's protected local file, never model arguments."""
+    path = os.getenv("QINTOPIA_ERHUA_WEATHER_ACCESS_FILE", "")
+    if not os.path.isabs(path):
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid not in {0, os.geteuid()}
+                or info.st_mode & 0o077
+                or info.st_size > 32
+                or stream.read(33).strip() != b"enabled"
+            ):
+                return None
+            return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns
+    except (OSError, ValueError):
+        return None
+
+
+def _register_weather(ctx):
+    global _weather_registration
+    registration = _weather_registration = object()
+    profile = _qintopia_profile_id()
+
+    def mounted():
+        return (
+            registration is _weather_registration and profile == _qintopia_profile_id()
+            and (profile != "erhua" or os.getenv("QINTOPIA_ERHUA_WEATHER_MOUNT", "1") == "1")
+        )
+
+    if not mounted() or not QINTOPIA_WEATHER_LOOKUP_SCHEMA:
+        return
+
+    def grant():
+        if not profile or not mounted():
+            return None
+        # Only Erhua gains a new control. Other existing registrations still use
+        # their own original Profile and Space rules.
+        return _erhua_weather_grant() if profile == "erhua" else registration
+
+    def guarded(args, **kwargs):
+        permission = grant()
+        if permission is not None:
+            result = handle_qintopia_weather_lookup(args, **kwargs)
+            if permission == grant():
+                return result
+        return _json({"success": False, "authorized": False, "error": "weather_not_authorized"})
+
+    ctx.register_tool(
+        name=QINTOPIA_WEATHER_TOOL,
+        toolset="qintopia",
+        schema=QINTOPIA_WEATHER_LOOKUP_SCHEMA,
+        handler=_space_turn_handler(QINTOPIA_WEATHER_TOOL, guarded),
+        check_fn=lambda: grant() is not None and check_weather_lookup_requirements(),
+        description=QINTOPIA_WEATHER_LOOKUP_SCHEMA["description"],
+        emoji="⛅",
+    )
+
+
 def check_erhua_csv_requirements() -> bool:
     try:
         return bool(_erhua_csv_plugin().check_erhua_csv_requirements())
@@ -3057,15 +3127,7 @@ def register(ctx) -> None:
         description=QINTOPIA_GIS_LOCATION_LOOKUP_SCHEMA["description"],
         emoji="📍",
     )
-    ctx.register_tool(
-        name=QINTOPIA_WEATHER_TOOL,
-        toolset="qintopia",
-        schema=QINTOPIA_WEATHER_LOOKUP_SCHEMA,
-        handler=_space_turn_handler(QINTOPIA_WEATHER_TOOL, handle_qintopia_weather_lookup),
-        check_fn=check_weather_lookup_requirements,
-        description=QINTOPIA_WEATHER_LOOKUP_SCHEMA["description"],
-        emoji="⛅",
-    )
+    _register_weather(ctx)
     ctx.register_tool(
         name="qintopia_erhua_csv_list",
         toolset="qintopia",

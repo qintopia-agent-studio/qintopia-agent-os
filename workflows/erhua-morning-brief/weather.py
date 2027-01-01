@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import math
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -56,9 +57,12 @@ def _load_weather_handler() -> Optional[Callable[[dict[str, Any]], str]]:
 
 
 def _to_float(value: Any) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
     try:
-        return round(float(value), 1)
-    except (TypeError, ValueError):
+        temp = float(value)
+        return round(temp, 1) if math.isfinite(temp) and -100 <= temp <= 100 else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -113,6 +117,8 @@ def _from_capability_payload(payload: dict[str, Any]) -> Optional[WeatherInfo]:
         return None
 
     current = payload.get("current") or {}
+    if not isinstance(current, dict) or not isinstance(daily["periods"], list):
+        return None
     condition = _clean(current.get("text")) or _first_period_condition(daily.get("periods")) or "天气"
     current_temp = _to_float(current.get("temp_c"))
 
@@ -130,12 +136,25 @@ def _from_capability_payload(payload: dict[str, Any]) -> Optional[WeatherInfo]:
     temp_max = max(temps_max) if temps_max else None
     temp_min = min(temps_min) if temps_min else None
 
+    if daily.get("status") in ("unknown", "partial"):
+        temp_max = temp_min = None
+    if condition == "天气" and current_temp is None and temp_max is None and temp_min is None:
+        return None
     summary = _build_summary(
         condition=condition,
         current_temp=current_temp,
         temp_max=temp_max,
         temp_min=temp_min,
     )
+    components = payload.get("components")
+    if isinstance(components, dict):
+        notes = []
+        for name in ("current", "hourly"):
+            component = components.get(name)
+            if isinstance(component, dict) and isinstance(component.get("attributions"), list):
+                notes.extend(note for note in component["attributions"] if isinstance(note, str))
+        if notes:
+            summary += " 来源：" + " ".join(dict.fromkeys(notes))
     return WeatherInfo(
         condition=condition,
         current_temp=current_temp,

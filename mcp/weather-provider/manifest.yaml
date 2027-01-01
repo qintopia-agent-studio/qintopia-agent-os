@@ -1,16 +1,16 @@
 id: mcp/weather-provider
 type: mcp
-name: Weather Provider MCP Adapter Contract
+name: Weather Provider Embedded Adapter
 owner: PatrickLiveCool
-status: draft
+status: adopting
 risk_level: medium
 description:
-  Provider-level weather adapter contract for QWeather and Open-Meteo data fetch,
-  normalization, timeout handling, and secret boundaries.
+  Embedded QWeather HTTP client and isolated release-local JWT signer. No standalone MCP
+  server. The calling capability retains the limited Open-Meteo fallback.
 source:
-  path: skills/qintopia-weather/__init__.py
+  path: mcp/weather-provider/provider.py
   reference: qintopia_weather_lookup provider calls
-  disposition: template
+  disposition: adopt
 production_boundary:
   external_sends: false
   database_writes: false
@@ -27,7 +27,7 @@ tags:
   - qweather
   - open-meteo
 next_actions:
-  - Move provider-specific QWeather and Open-Meteo calls behind this adapter boundary
-    after the qintopia-weather skill extraction is stable.
+  - Validate new-process signing on candidate interpreters and five live surfaces only
+    after owner approval.
   - Keep Agent-facing fixed-location and forbidden-capability policy in
     skills/qintopia-weather.
