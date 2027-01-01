@@ -882,9 +882,16 @@ async fn assert_manual_receipts(
     internal["digest"] = digest.clone();
     call(internal.clone()).await?;
     internal["operation"] = json!("begin_upload");
-    assert_eq!(call(internal.clone()).await?["started"], true);
+    let upload = call(internal.clone()).await?;
+    assert_eq!(upload["started"], true);
     internal["operation"] = json!("finish_upload");
     internal["attachment"] = json!("testtoken");
+    // The previously cancelled stay upload is not this internal claim.
+    assert_eq!(
+        call(internal.clone()).await.unwrap_err().to_string(),
+        "artifact_conflict"
+    );
+    internal["attempt"] = upload["attempt"].clone();
     internal["artifact"] = call(internal.clone()).await?["artifact"].clone();
     for part in ["notice", "image", "text"] {
         internal["part"] = json!(part);
@@ -1119,6 +1126,107 @@ async fn shared_profile_ledger_reuses_card_and_fences_parts_after_unknown() -> R
         );
     }
     let workflow_request = r.clone();
+    // Isolate a different archive cell so the normal cross-profile
+    // generation and publication assertions below still use their own card.
+    let mut old = r.clone();
+    old["resource"] = json!(super::digest(b"replacement photo field"));
+    let mut changed = old.clone();
+    old["work"] = call(old.clone()).await?["work"].clone();
+    old["digest"] = json!(super::digest(b"submitted PNG"));
+    old["operation"] = json!("register");
+    let original = call(old.clone()).await?["artifact"].clone();
+    old["operation"] = json!("begin_upload");
+    let issued = call(old.clone()).await?;
+    // Rebind the same application before the original host can settle.
+    // The previous case is no longer eligible to make any new claim.
+    let successor_case:Uuid=sqlx::query_scalar(
+        "INSERT INTO qintopia_agent_os.welcome_cases(source_instance,property_id,order_id,stay_id,occupant_id,person_id,identity_link_id,identity_version,application_id,admitted)
+         SELECT source_instance,property_id,'new-order','new-stay',occupant_id,person_id,identity_link_id,identity_version,application_id,admitted
+         FROM qintopia_agent_os.welcome_cases WHERE id=$1 RETURNING id")
+        .bind(case(&f,0)).fetch_one(pool).await?;
+    sqlx::query("INSERT INTO qintopia_agent_os.welcome_source_versions(source_instance,property_id,aggregate_type,aggregate_id,revision,projection_hash,projection)
+        SELECT v.source_instance,v.property_id,'order','new-order',v.revision,v.projection_hash,
+          v.projection || jsonb_build_object('stay','new-stay','order','new-order')
+        FROM qintopia_agent_os.welcome_cases c JOIN qintopia_agent_os.welcome_source_versions v
+          ON v.source_instance=c.source_instance AND v.property_id=c.property_id AND v.aggregate_id=c.order_id AND v.aggregate_type='order'
+        WHERE c.id=$1").bind(case(&f,0)).execute(pool).await?;
+    let detach="UPDATE qintopia_agent_os.welcome_cases SET application_id=NULL, manual_hold=true WHERE id=$1";
+    sqlx::query(detach).bind(case(&f, 0)).execute(pool).await?;
+    let rebound = call(changed.clone()).await?;
+    assert_eq!(rebound["work"], old["work"]);
+    assert_eq!(rebound["receipt_only"], true);
+    changed["material"] = json!(super::digest(b"new photo"));
+    changed["template"] = json!("new-template");
+    let recovered = call(changed.clone()).await?;
+    assert_eq!(recovered["work"], old["work"]);
+    assert_eq!(recovered["receipt_only"], true);
+    assert_eq!(recovered["attempt"], issued["attempt"]);
+    assert_eq!(recovered["receipt_material"], old["material"]);
+    assert_eq!(
+        recovered["receipt_template_hash"],
+        super::digest(b"fixture-v10")
+    );
+    old["attempt"] = issued["attempt"].clone();
+    old["operation"] = json!("finish_upload");
+    old["receipt_only"] = json!(true);
+    old["attachment"] = json!("submittedToken");
+    for (key, bad) in [
+        ("attempt", json!(Uuid::new_v4())),
+        ("work", json!(Uuid::new_v4())),
+        ("material", changed["material"].clone()),
+        ("template", changed["template"].clone()),
+        ("digest", json!(super::digest(b"other PNG"))),
+    ] {
+        let mut wrong = old.clone();
+        wrong[key] = bad;
+        assert!(call(wrong).await.is_err(), "{key}");
+    }
+    let done = call(old.clone()).await?;
+    assert_eq!(done["historical"], true);
+    assert_eq!(done["artifact"], original);
+    assert_eq!(call(old.clone()).await?, done);
+    let inactive:bool=sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM qintopia_agent_os.welcome_artifact_bindings WHERE artifact_id=$1")
+        .bind(id(&original)).fetch_one(pool).await?;
+    assert!(inactive);
+    let fresh = call(changed.clone()).await?;
+    let mut replacement = changed.clone();
+    replacement["work"] = fresh["work"].clone();
+    replacement["digest"] = json!(super::digest(b"new stay PNG"));
+    replacement["operation"] = json!("register");
+    let new_card = call(replacement).await?;
+    let bound:Uuid=sqlx::query_scalar("SELECT case_id FROM qintopia_agent_os.welcome_artifact_bindings WHERE artifact_id=$1 AND revoked_at IS NULL")
+        .bind(id(&new_card["artifact"])).fetch_one(pool).await?;
+    assert_eq!(bound, successor_case);
+    sqlx::query(detach)
+        .bind(successor_case)
+        .execute(pool)
+        .await?;
+    sqlx::query("UPDATE qintopia_agent_os.welcome_cases SET application_id=$1, manual_hold=false WHERE id=$2")
+        .bind(application).bind(case(&f,0)).execute(pool).await?;
+    let mut restored = workflow_request.clone();
+    restored["resource"] = old["resource"].clone();
+    let successor = call(restored.clone()).await?;
+    assert_ne!(successor["work"], old["work"]);
+    assert!(successor["upload_status"].is_null());
+    restored["work"] = successor["work"].clone();
+    restored["digest"] = old["digest"].clone();
+    restored["operation"] = json!("register");
+    assert_eq!(call(restored).await?["upload_status"], "prepared");
+    assert_eq!(call(old.clone()).await?, done);
+    old["operation"] = json!("begin_send");
+    old["artifact"] = original;
+    old["receipt_only"] = json!(false);
+    assert!(call(old).await.is_err());
+    let next = call(changed.clone()).await?;
+    assert_ne!(next["work"], recovered["work"]);
+    assert_eq!(
+        next["known_attachments"],
+        json!([super::digest(b"submittedToken")])
+    );
+    changed["work"] = next["work"].clone();
+    changed["digest"] = json!(super::digest(b"replacement PNG"));
+    changed["operation"] = json!("register");
+    assert_eq!(call(changed).await?["upload_status"], "prepared");
     let work = call(r.clone()).await?["work"].clone();
     r["profile"] = json!("other-agent");
     r["authorization"] = registered;
@@ -1132,6 +1240,16 @@ async fn shared_profile_ledger_reuses_card_and_fences_parts_after_unknown() -> R
     let replies = [first?, second?];
     assert_ne!(replies[0]["started"], replies[1]["started"]);
     let attempt = replies.iter().find(|v| v["started"] == true).unwrap()["attempt"].clone();
+    // Changing the work key or switching to the pre-stay archive cannot
+    // start a second upload to the same application cell.
+    let mut other = workflow_request.clone();
+    other["template"] = json!("different-template");
+    assert_eq!(
+        call(other.clone()).await.unwrap_err().to_string(),
+        "source_changed"
+    );
+    other["internal_only"] = json!(true);
+    assert_eq!(call(other).await.unwrap_err().to_string(), "source_changed");
     r["operation"] = json!("cancel_unstarted_upload");
     r["attempt"] = attempt;
     assert_eq!(call(r.clone()).await?["released"], true);

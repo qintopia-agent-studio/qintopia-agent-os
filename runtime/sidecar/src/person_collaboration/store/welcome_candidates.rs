@@ -55,10 +55,11 @@ impl Store {
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("invalid_source_projection"))?;
         ensure!(
-            fields.len() <= 10
+            fields.len() <= 11
                 && fields.keys().all(|k| [
                     "name",
                     "nickname",
+                    "name_public",
                     "phone",
                     "arrival",
                     "nights",

@@ -28,6 +28,85 @@ class ServiceTests(unittest.TestCase):
         return self.service.process("recFixture", "send_if_allowed" if send else "card_only",
                                     "room" if send else None, lambda *_: (who, {"scope": "assigned_work", "owner": who}))
 
+    def test_internal_verified_receipt_uses_original_attempt_without_releasing_old_card(self):
+        record = "recFixture"
+        source = self.provider.read(record)
+        args = {"profile": "silaoshi", "record": record, "internal_only": True,
+                "resource": source["resource_sha256"], "material": source["revision"],
+                "field_hash": source["intake_field_hash"], "template": "fixture-v1"}
+        original = self.ledger.step
+        attempts = []
+        def step(operation, **data):
+            result = original(operation, **data)
+            if operation == "begin_upload":
+                attempts.append(result["attempt"])
+            if operation == "finish_upload":
+                self.assertEqual(attempts, [data["attempt"]])
+                self.assertEqual(data["attachment"], "simulated-attachment")
+                result["historical"] = True
+            return result
+        self.ledger.step = step
+        with self.assertRaisesRegex(WelcomeError, "source_changed"):
+            self.service.card(args, source, self.spool / "verified.png", lambda *_: None)
+        self.assertEqual((self.provider.uploads, self.provider.appends, self.ledger.status), (1, 1, "registered"))
+        self.assertFalse(self.provider.sends)
+
+    def test_pre_upgrade_attempt_only_reconciles_the_submitted_original(self):
+        self.recover_submitted(internal=True)
+
+    def test_shared_attempt_after_photo_change_only_settles_the_submitted_original(self):
+        self.recover_submitted(internal=False)
+
+    def recover_submitted(self, internal):
+        record = "recFixture"
+        source = self.provider.read(record)
+        args = {"profile": "silaoshi", "record": record, "internal_only": internal,
+                "resource": source["resource_sha256"], "material": source["revision"],
+                "field_hash": source["intake_field_hash"], "template": "fixture-v1"}
+        original = self.ledger.step
+        claims = []
+        receipts = []
+        def step(operation, **data):
+            if operation == "finish_upload":
+                if not receipts:
+                    receipts.append(claims[0])
+                    raise TimeoutError
+                receipts.append(data["attempt"])
+                self.assertEqual(data["field_hash"], "1"*64)
+                self.assertEqual(data["material"], "1"*64)
+                self.assertEqual(data["template"], "fixture-v1")
+                self.assertTrue(data["receipt_only"])
+            result = original(operation, **data)
+            if operation == "begin_upload":
+                claims.append(result["attempt"])
+            if operation == "open" and claims:
+                result.update(receipt_only=True, attempt=claims[0], receipt_field_hash="1"*64,
+                              receipt_material="1"*64, receipt_template_hash=hashlib.sha256(b"fixture-v1").hexdigest())
+            if operation == "finish_upload":
+                result["historical"] = True
+            return result
+        self.ledger.step = step
+        def run():
+            self.service.card(args, source, self.spool / "verified.png", lambda *_: None)
+        with self.assertRaises(TimeoutError):
+            run()
+        self.service = WelcomeCardService(self.ledger, self.provider, self.render, self.provider, self.spool, "fixture-v2")
+        source = dict(source, revision="4"*64)
+        self.provider.read = Mock(return_value=source)
+        args.update(material=source["revision"], template="fixture-v2")
+        saved = self.provider.images
+        self.provider.images = {}
+        with self.assertRaisesRegex(WelcomeError, "attachment_needs_review"):
+            run()
+        self.provider.images = saved
+        with self.assertRaisesRegex(WelcomeError, "source_changed"):
+            run()
+        self.assertEqual(receipts, claims * 2)
+        self.assertEqual((args["material"], args["template"]), ("4"*64, "fixture-v2"))
+        self.assertEqual((self.provider.uploads, self.provider.appends, self.ledger.status), (1, 1, "registered"))
+        self.assertFalse(list(self.spool.glob("*.media.json")))
+        self.assertFalse(self.provider.sends)
+
     def test_two_workers_one_upload_same_verified_artifact(self):
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(self.run_card, ["silaoshi", "anan"]))

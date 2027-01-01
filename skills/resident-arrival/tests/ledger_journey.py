@@ -52,10 +52,10 @@ class Provider(FeishuWelcomeStore):
         self.resource_sha256 = contexts[0]["resource_sha256"]
         self.card_field = "fldSimulatedCard"
 
-    def _read_row(self, record):
+    def _read_row(self, record, *, include_fields=False):
         item = self.contexts[record]
         fields = {"花名": "模拟" + record, "自我介绍": "喜欢散步，期待认识朋友。", "手机号码": "13800138000"}
-        return fields, {"valid": True, "consent_active": True, "field_hash": item["field_hash"]}
+        return fields, {"fields": {"nickname": fields["花名"]}, "valid": True, "consent_active": True, "field_hash": item["field_hash"]}
 
     def _field_files(self, record, field):
         assert record in self.contexts and field == self.card_field

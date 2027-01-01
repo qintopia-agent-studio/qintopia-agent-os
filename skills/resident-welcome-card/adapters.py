@@ -147,7 +147,7 @@ class FeishuWelcomeStore:
         return ["base", operation, "--base-token", self.base, "--table-id", self.table,
                 "--record-id", checked_record(record)]
 
-    def _read_row(self, record):
+    def _read_row(self, record, *, include_fields=False):
         # The intake service hashes the official GET record representation, not the
         # normalized cells returned by +record-get. Use that exact form and projection.
         path = f"/open-apis/bitable/v1/apps/{self.base}/tables/{self.table}/records/{checked_record(record)}"
@@ -157,7 +157,7 @@ class FeishuWelcomeStore:
             payload = reply["data"]
             raw = payload if "code" in payload else {"code": 0, "data": payload}
         try:
-            observed = self.intake.projection(raw, record, self.intake_config)
+            observed = self.intake.projection(raw, record, self.intake_config, include_fields=include_fields)
         except (ValueError, TypeError, AttributeError, KeyError):
             raise WelcomeError("source_changed") from None
         return raw["data"]["record"]["fields"], observed
@@ -189,8 +189,8 @@ class FeishuWelcomeStore:
                 and type(rows[0].get("created_time")) is int, "case_not_ready")
         return rows[0]["created_time"] > cutoff
 
-    def arrival_material(self, record):
-        fields, observed = self._read_row(record)
+    def arrival_material(self, record, *, formal=False, card_name=None):
+        fields, observed = self._read_row(record, include_fields=True)
         consent = observed["valid"] and observed["consent_active"]
         material = {}
         if consent:
@@ -199,8 +199,41 @@ class FeishuWelcomeStore:
                     material[key] = material_text(fields.get(key))
                 except WelcomeError:
                     material[key] = ""
-        return {"consent": consent, "material": material, "field_hash": observed["field_hash"],
-                "resource_sha256": self.resource_sha256}
+        # The row and stable field-ID observations must agree before sending.
+        # With no archived card, the private photo column is irrelevant.
+        attachments = (attachment_cells(fields.get(card_name))
+                       if consent and card_name is not None else [])
+        revision = None
+        if attachments:
+            photos = attachment_cells(fields.get(self.photo_field))
+            revision = self.intake.fingerprint({"consent": True, "material": {key: material[key] for key in CARD_FIELDS},
+                                                "photo_token": photos[0][0] if photos else None})
+        material.pop("姓名", None)
+        if consent:
+            projection = observed["fields"]
+            alias = projection["nickname"]
+            material["花名"] = alias if isinstance(alias, str) else ""
+            if (alias in (None, "") and projection.get("name_public") is True
+                    and isinstance(projection.get("name"), str)):
+                material["获准公开姓名"] = projection["name"]
+        result = {"consent": consent, "material": material, "field_hash": observed["field_hash"],
+                  "resource_sha256": self.resource_sha256, "card_material": revision}
+        if consent and card_name is not None:
+            result["attachment_hashes"] = sorted(hashlib.sha256(token.encode()).hexdigest()
+                                                 for token, _ in attachments)
+        if formal and consent:
+            # Only the private ledger verifies this projection against the intake
+            # digest. Never add it to material, tool arguments, logs or messages.
+            result["verification_fields"] = observed["fields"]
+        return result
+
+    def arrival_attachments(self, record):
+        # The CLI returns aligned fields, field IDs and field types for
+        # this projection. No schema permission or column-name fallback.
+        names, files = self._field_observation(record, self.card_field)
+        require(isinstance(names, list) and len(names) == 1 and isinstance(names[0], str)
+                and names[0].strip() and names[0] != self.photo_field, "attachment_needs_review")
+        return names[0], [hashlib.sha256(token.encode()).hexdigest() for token, _ in files]
 
     def application_notice(self, record):
         fields, observed = self._read_row(record)
@@ -282,13 +315,16 @@ class FeishuWelcomeStore:
         return ready
 
     def _field_files(self, record, field):
+        return self._field_observation(record, field)[1]
+
+    def _field_observation(self, record, field):
         data = self._lark([*self._record_args("+record-get", record), "--field-id", field]).get("data")
         require(isinstance(data, dict) and data.get("record_id_list") == [record] and data.get("field_id_list") == [field]
                 and data.get("field_type_list") == ["attachment"], "attachment_needs_review")
         rows = data.get("data")
         require(isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], list)
                 and len(rows[0]) == 1, "attachment_needs_review")
-        return attachment_cells(rows[0][0])
+        return data.get("fields"), attachment_cells(rows[0][0])
 
     def _download(self, record, token, directory):
         self._lark([*self._record_args("+record-download-attachment", record),

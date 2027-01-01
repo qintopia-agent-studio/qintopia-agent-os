@@ -181,6 +181,9 @@ MATCHED、REFUND、历史事件不新建收款催办；无可靠联系人时保�
 
 fields 将 name/nickname/phone、consent 及可选 arrival/nights/room_type/occupation/interests/status 映射到许可字段名。
 
+可选映射 `name_public`
+至申请人明确同意在楼栋展示真名的独立复选框。缺失或非布尔真均不授权。该字段参与申请版本摘要，身份摘要保持原样。申请回读与欢迎宿主须使用相同映射。
+
 只读固定记录，不跟随重定向、不取附件、不输出字段正文或凭据。
 
 生产模式需同时设置 `QINTOPIA_APPLICATION_PRODUCTION_ENABLE=1` 和
