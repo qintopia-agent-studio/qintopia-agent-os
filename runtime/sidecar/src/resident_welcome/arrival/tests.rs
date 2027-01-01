@@ -547,3 +547,74 @@ async fn arrival_green_pms_booking() -> Result<()> {
     tx.commit().await?;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL"]
+async fn resident_arrival_postgres_shared_feed_cannot_own_live_route() -> Result<()> {
+    use crate::resident_welcome::{ingress::Entry, tests::raw_event};
+    let f = configured(false).await?;
+    let store = &f.welcome;
+    let source = f.seed["source"].as_str().unwrap();
+    let property = "fixture-property";
+    let verified = |id| {
+        VerifiedEvent::from_feed(
+            &raw_event(source, id, "1", "pms.order.created"),
+            source,
+            property,
+        )
+    };
+    let event = verified("shared-first")?;
+    sqlx::query("UPDATE qintopia_agent_os.welcome_sources SET mode='live', enabled=true, rebuilding=false, cursor=NULL, execution_epoch=7, admission_after=now()-interval '1 minute' WHERE source_instance=$1")
+        .bind(source).execute(&store.pool).await?;
+    assert_eq!(
+        store
+            .accept_page(source, property, None, "next", std::slice::from_ref(&event))
+            .await
+            .unwrap_err()
+            .to_string(),
+        "live_ingress_not_activated"
+    );
+    assert!(sqlx::query_scalar::<_,bool>("SELECT cursor IS NULL AND NOT EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_inbox WHERE source_instance=$1 AND event_id='shared-first') FROM qintopia_agent_os.welcome_sources WHERE source_instance=$1")
+        .bind(source).fetch_one(&store.pool).await?);
+    let first = store.accept_for(&event, Entry::ResidentArrival).await?;
+    assert!(store.accept(&event).await.is_err());
+    assert_eq!(
+        store
+            .accept_for(&event, Entry::ResidentArrival)
+            .await?
+            .receipt_id,
+        first.receipt_id
+    );
+    assert!(sqlx::query_scalar::<_,bool>("SELECT w.target_agent='erhua' AND w.metadata->>'arrival_epoch'='7' FROM qintopia_agent_os.work_items w JOIN qintopia_agent_os.welcome_inbox i ON i.work_item_id=w.id WHERE i.id=$1")
+        .bind(first.receipt_id).fetch_one(&store.pool).await?);
+
+    sqlx::query(
+        "UPDATE qintopia_agent_os.welcome_sources SET mode='shadow' WHERE source_instance=$1",
+    )
+    .bind(source)
+    .execute(&store.pool)
+    .await?;
+    let shadow = store.accept(&verified("shadow")?).await?;
+    assert!(sqlx::query_scalar::<_,bool>("SELECT w.target_agent='anan' AND NOT (w.metadata ? 'arrival_epoch') FROM qintopia_agent_os.work_items w JOIN qintopia_agent_os.welcome_inbox i ON i.work_item_id=w.id WHERE i.id=$1")
+        .bind(shadow.receipt_id).fetch_one(&store.pool).await?);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL"]
+async fn resident_arrival_postgres_only_continuous_check_in_is_retained() -> Result<()> {
+    let f = configured(true).await?;
+    for (kind, building, expected) in [
+        ("pms.stay.checked_in", None, true),
+        ("pms.order.context_changed", None, true),
+        ("pms.order.context_changed", Some("other-building"), false),
+        ("pms.stay.checked_in", None, true),
+        ("pms.stay.check_in_revoked", None, false),
+    ] {
+        event(&f, 0, kind, "live", StayState::InHouse, building).await?;
+        let proof: bool=sqlx::query_scalar("SELECT v.projection ? 'arrival_check_in' FROM qintopia_agent_os.welcome_cases c JOIN qintopia_agent_os.welcome_source_versions v ON v.source_instance=c.source_instance AND v.property_id=c.property_id AND v.aggregate_type='order' AND v.aggregate_id=c.order_id WHERE c.id=$1")
+            .bind(case(&f,0)).fetch_one(&f.welcome.pool).await?;
+        assert_eq!(proof, expected, "{kind} {building:?}");
+    }
+    Ok(())
+}
