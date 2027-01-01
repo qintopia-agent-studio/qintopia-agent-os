@@ -12,6 +12,34 @@ use serde_json::{json, Value};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
+// Bounded scan and locked decision use the same admission evidence.
+// A pre-upgrade receipt can finish only its own already announced stay.
+pub(super) const PREVIEW_EVENT: &str = "EXISTS(SELECT 1
+    FROM qintopia_agent_os.welcome_inbox i
+    JOIN qintopia_agent_os.work_items w ON w.id=i.work_item_id
+      AND ((w.metadata->>'arrival_mode'=s.mode AND w.metadata->>'arrival_epoch'=s.execution_epoch::text) OR (
+        NOT (w.metadata ? 'arrival_epoch') AND NOT (w.metadata ? 'arrival_mode') AND w.work_item_type='welcome_event'
+        AND w.capability_key='resident_welcome.coordinate'
+        AND i.received_at>=s.admission_after AND i.received_at>=r.activated_at
+        AND EXISTS (
+          SELECT 1 FROM qintopia_agent_os.resident_arrival_runs run
+          JOIN qintopia_agent_os.resident_arrival_parts p USING(case_id)
+          WHERE run.case_id=c.id AND run.route_id=r.id AND p.profile=r.profile
+            AND run.destination_basis->>'epoch'=s.execution_epoch::text
+            AND run.destination_basis->>'target'=t.id::text
+            AND run.destination_basis->>'route_version'=r.version::text
+            AND run.destination_basis->>'target_version'=t.version::text
+            AND p.part='text' AND p.status='sent' AND p.receipt_hash IS NOT NULL
+            AND i.received_at<=p.updated_at)))
+    WHERE i.source_instance=c.source_instance AND i.property_id=c.property_id AND i.status='completed'
+        AND i.envelope->>'event_type' IN ('pms.order.created','pms.stay.arrangement_changed')
+        AND i.envelope->>'origin'='live' AND i.envelope->>'aggregate_type'='order' AND i.envelope->>'aggregate_id'=c.order_id
+        AND i.envelope->'refs'->>'order_id'=c.order_id AND i.envelope->'refs'->>'stay_id'=c.stay_id
+        AND (i.envelope->>'recorded_at')::timestamptz>=r.activated_at
+        AND (i.envelope->>'recorded_at')::timestamptz>=s.admission_after
+        AND (i.envelope->>'aggregate_revision')::numeric<=v.revision
+    )";
+
 pub(super) async fn current(
     tx: &mut Transaction<'_, Postgres>,
     scope: &Scope,
@@ -27,7 +55,7 @@ pub(super) async fn resolve(
     read_basis: bool,
 ) -> Result<Value> {
     let case = req.case_ref.ok_or_else(|| anyhow!("invalid_request"))?;
-    let rows = sqlx::query("SELECT c.*,a.revision AS application_revision,a.consent_version,a.field_hash,a.record_ref,
+    let rows = sqlx::query(&format!("SELECT c.*,a.revision AS application_revision,a.consent_version,a.field_hash,a.record_ref,
         v.projection,v.projection_hash,s.execution_epoch,t.id AS target,t.version AS target_version,t.building_code,t.namespace,t.conversation_ref,
         r.id AS route,r.version AS route_version,r.authority_person,r.authority_grant,r.resource_sha256,f.scope_id
         FROM qintopia_agent_os.welcome_cases c
@@ -42,15 +70,9 @@ pub(super) async fn resolve(
         JOIN qintopia_agent_os.welcome_foundation_targets f ON f.target_id=t.id AND f.tenant_key=r.tenant_key
         JOIN qintopia_agent_os.collaboration_scopes sc ON sc.id=f.scope_id AND sc.tenant_key=f.tenant_key AND sc.status='active'
         JOIN qintopia_agent_os.collaboration_tenants ten ON ten.tenant_key=r.tenant_key AND ten.initialized AND ten.mode=$4
-        WHERE c.id=$1 AND NOT c.manual_hold AND EXISTS(
-            SELECT 1 FROM qintopia_agent_os.welcome_inbox i WHERE i.source_instance=c.source_instance AND i.property_id=c.property_id
-            AND i.status='completed' AND i.envelope->>'aggregate_type'='order' AND i.envelope->>'aggregate_id'=c.order_id
-            AND i.envelope->>'origin'='live' AND i.envelope->>'event_type' IN ('pms.order.created','pms.stay.arrangement_changed')
-            AND (i.envelope->>'recorded_at')::timestamptz>=r.activated_at
-            AND (i.envelope->>'recorded_at')::timestamptz>=s.admission_after
-            AND (i.envelope->>'aggregate_revision')::numeric<=v.revision)
+        WHERE c.id=$1 AND NOT c.manual_hold AND {PREVIEW_EVENT}
         AND EXISTS(SELECT 1 FROM qintopia_agent_os.capabilities cap WHERE cap.capability_key='resident_arrival.forward' AND cap.enabled AND $3=ANY(cap.allowed_callers))
-        ORDER BY r.id LIMIT 2 FOR SHARE OF c,a,l,p,ids,v,s,t,r,f,sc,ten")
+        ORDER BY r.id LIMIT 2 FOR SHARE OF c,a,l,p,ids,v,s,t,r,f,sc,ten"))
         .bind(case).bind(&scope.tenant).bind(&req.profile).bind(&scope.mode).fetch_all(&mut **tx).await?;
     ensure!(rows.len() == 1, "case_or_route_not_ready");
     let row = &rows[0];
