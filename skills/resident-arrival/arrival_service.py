@@ -8,7 +8,8 @@ import subprocess
 import tempfile
 from datetime import date
 
-from arrival_access import ArrivalError
+import socket
+from arrival_access import CHANNEL_SECONDS, ArrivalError, confirmed_receipt, peer_uid, qiwe_targets, unique_json
 
 FIELDS = ("自我介绍", "你的家乡", "专业|职业", "兴趣爱好是", "您最期待在社区入住期间获得什么")
 SENSITIVE = re.compile(
@@ -70,6 +71,112 @@ class Ledger:
             if isinstance(error, ArrivalError):
                 raise
             raise ArrivalError("ledger_unavailable") from None
+
+
+class BeforeCommit(Exception):
+    """No group send has been authorized on this connection."""
+
+
+class QiWeSender:
+    def __init__(self, config):
+        self.path = config["socket"]
+        self.uid = config["server_uid"]
+        self.routes = qiwe_targets(config)
+        if (not os.path.isabs(self.path) or type(self.uid) is not int or self.uid <= 0 or self.uid == os.geteuid()):
+            raise ArrivalError("incomplete_configuration")
+
+    def target_binding(self, target, profile):
+        return self.routes.get(target) if profile == "erhua" else None
+
+    def manual_route(self, target):
+        return None
+
+    def _query(self, target, fields, failure, data=b""):
+        namespace, chat = self.routes[target]
+        query = {"target": target, "namespace": namespace, "chat": chat, **fields}
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(20)
+                client.connect(self.path)
+                if peer_uid(client) != self.uid:
+                    raise PermissionError("gateway_identity_mismatch")
+                client.sendall(json.dumps(query, ensure_ascii=False).encode() + b"\n" + data)
+                with client.makefile("rb") as stream:
+                    reply = unique_json(stream.readline(2048))
+                if isinstance(reply, dict) and reply.get("target") == target:
+                    return reply
+        except (OSError, KeyError, ValueError, TypeError):
+            pass
+        raise ArrivalError(failure)
+
+    def draft(self, target, phase, sample, about):
+        req = {"phase": phase, "sample": sample, "about": about}
+        reply = self._query(target, {"draft": req}, "draft_unavailable")
+        if not isinstance(reply.get("draft"), str):
+            raise ArrivalError("draft_unavailable")
+        return reply["draft"]
+
+    def member_observation(self, target, member_hash):
+        reply = self._query(target, {"member_hash": member_hash}, "current_target_membership_required")
+        if reply.get("member_hash") == member_hash and reply.get("observed"):
+            return reply["observed"]
+        raise ArrivalError("current_target_membership_required")
+
+    def check_text(self, target, text):
+        data = text.encode("utf-8")
+        reply = self._query(target, {"check_text_size": len(data)}, "channel_not_committed", data)
+        if reply != {"target": target, "checked_text": sha(data)}:
+            raise ArrivalError("channel_not_committed")
+
+    def deliver(self, target, part, content, attempt, content_hash, validate, *, paired_text=None):
+        committing = False
+        try:
+            namespace, chat = self.routes[target]
+            data = content.read_bytes() if part == "image" else content.encode("utf-8")
+            if sha(data) != content_hash:
+                raise ArrivalError("source_changed")
+            header = {"target": target, "namespace": namespace, "chat": chat, "size": len(data),
+                      "digest": content_hash, "part": part, "attempt": attempt}
+            # Keep the caption off the provider's image request. Bind it to
+            # this private frame even when only the missing image is due.
+            caption = b""
+            if part == "image":
+                if paired_text is not None:
+                    caption = paired_text.encode("utf-8")
+                    if not 0 < len(caption) <= 32768:
+                        raise ArrivalError("source_changed")
+                header.update(media_checks=True, paired_size=len(caption), paired_digest=sha(caption))
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                # Per channel response. Host verification runs between reads.
+                client.settimeout(CHANNEL_SECONDS + 5)
+                client.connect(self.path)
+                if peer_uid(client) != self.uid:
+                    raise PermissionError("gateway_identity_mismatch")
+                client.sendall(json.dumps(header).encode() + b"\n" + data + caption)
+                with client.makefile("rb") as stream:
+                    steps = ("stage", "cdn", "commit") if part == "image" else ("commit",)
+                    for step in steps:
+                        expected = {"ready": attempt, "digest": content_hash}
+                        if part == "image":
+                            expected["paired_digest"] = header["paired_digest"]
+                        if step != "commit":
+                            expected["media"] = step
+                        if unique_json(stream.readline(1024)) != expected:
+                            raise ArrivalError("source_changed")
+                        validate()
+                        # A media permission cannot commit a group message.
+                        committing = step == "commit"
+                        client.sendall(json.dumps({step: attempt}).encode() + b"\n")
+                    reply = unique_json(stream.readline(1024))
+                    if reply == {"not_sent": attempt, "digest": content_hash}:
+                        raise BeforeCommit
+                    if reply["attempt"] != attempt:
+                        raise ValueError("mismatched_receipt")
+                    return confirmed_receipt(reply["receipt"])
+        except Exception as error:
+            if committing:
+                raise
+            raise BeforeCommit from error
 
 
 class ArrivalService:
