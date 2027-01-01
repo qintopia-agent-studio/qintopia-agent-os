@@ -720,7 +720,16 @@ async fn resident_arrival_postgres_shared_feed_cannot_own_live_route() -> Result
         .await?
         .unwrap();
     assert_eq!(held.inbox_id, shadow.receipt_id);
-    store.accept(&verified("queued-shadow")?).await?;
+    let queued = verified("queued-shadow")?;
+    store.accept(&queued).await?;
+    // Model an upgrade with a receipt already returned by the old listener.
+    // Neither the old Anan assignment nor the envelope identifies that listener.
+    let legacy = verified("legacy")?;
+    let unlabelled = store.accept(&legacy).await?;
+    let cleared=sqlx::query("UPDATE qintopia_agent_os.work_items w SET metadata=metadata-'arrival_mode'
+        FROM qintopia_agent_os.welcome_inbox i WHERE i.id=$1 AND w.id=i.work_item_id AND i.status='queued'")
+        .bind(unlabelled.receipt_id).execute(&store.pool).await?;
+    assert_eq!(cleared.rows_affected(), 1);
     sqlx::query(
         "UPDATE qintopia_agent_os.welcome_sources SET mode='live' WHERE source_instance=$1",
     )
@@ -738,6 +747,13 @@ async fn resident_arrival_postgres_shared_feed_cannot_own_live_route() -> Result
         store.finish(&held, false).await.unwrap_err().to_string(),
         "arrival_source_changed"
     );
+    conflict(
+        store
+            .accept_for(&legacy, Entry::ResidentArrival)
+            .await
+            .err()
+            .expect("do not adopt ambiguous old work"),
+    );
     let live = store
         .claim_for(source, property, Uuid::new_v4(), true)
         .await?
@@ -752,12 +768,117 @@ async fn resident_arrival_postgres_shared_feed_cannot_own_live_route() -> Result
         .bind(fixture_ack.receipt_id).fetch_one(&store.pool).await?);
     assert!(sqlx::query_scalar::<_,bool>("SELECT w.target_agent='anan' AND NOT (w.metadata ? 'arrival_epoch') FROM qintopia_agent_os.work_items w JOIN qintopia_agent_os.welcome_inbox i ON i.work_item_id=w.id WHERE i.id=$1")
         .bind(shadow.receipt_id).fetch_one(&store.pool).await?);
+
+    // A switch must not reinterpret queued or lease-expired shadow work.
+    sqlx::query("UPDATE qintopia_agent_os.work_items SET claim_expires_at=now()-interval '1 second' WHERE id=$1")
+        .bind(held.work_item_id).execute(&store.pool).await?;
+    sqlx::query(
+        "UPDATE qintopia_agent_os.welcome_sources SET mode='synthetic' WHERE source_instance=$1",
+    )
+    .bind(source)
+    .execute(&store.pool)
+    .await?;
+    let fixture = store
+        .claim(source, property, Uuid::new_v4())
+        .await?
+        .unwrap();
+    assert_eq!(fixture.inbox_id, fixture_ack.receipt_id);
+    store.finish(&fixture, false).await?;
+    let original = store
+        .claim(source, property, Uuid::new_v4())
+        .await?
+        .unwrap();
+    assert_eq!(original.inbox_id, unlabelled.receipt_id);
+    store.finish(&original, false).await?;
+    assert!(store
+        .claim(source, property, Uuid::new_v4())
+        .await?
+        .is_none());
+    sqlx::query(
+        "UPDATE qintopia_agent_os.welcome_sources SET mode='shadow' WHERE source_instance=$1",
+    )
+    .bind(source)
+    .execute(&store.pool)
+    .await?;
+    assert_eq!(store.accept(&old).await?.receipt_id, shadow.receipt_id);
+    let resumed = store
+        .claim(source, property, Uuid::new_v4())
+        .await?
+        .unwrap();
+    assert_eq!(resumed.inbox_id, held.inbox_id);
+    assert!(resumed.fence > held.fence);
+    Ok(())
+}
+
+// A fresh signature authenticates the delivery, not the time of the stay.
+async fn signed_check_in_time(ahead: bool, historical: bool) -> Result<()> {
+    use crate::resident_welcome::{
+        ingress::Entry,
+        protocol,
+        tests::{headers, key},
+    };
+    let f = configured(false).await?;
+    let store = &f.welcome;
+    let mut snapshot: Snapshot = serde_json::from_value(stored_projection(&f, 0).await?)?;
+    let version = snapshot.revision.parse::<u64>()? + 1;
+    snapshot.revision = version.to_string();
+    snapshot.state = StayState::InHouse;
+    let now = Utc::now();
+    sqlx::query(
+        "UPDATE qintopia_agent_os.welcome_sources SET mode='live', enabled=true,rebuilding=false,
+        execution_epoch=execution_epoch+1,admission_after=$2 WHERE source_instance=$1",
+    )
+    .bind(&snapshot.source)
+    .bind(now - Duration::minutes(1))
+    .execute(&store.pool)
+    .await?;
+    let mut fact = stay_event(&snapshot, "pms.stay.checked_in", "live")?.envelope;
+    if historical {
+        fact.recorded_at = now - Duration::days(1);
+    }
+    let raw = serde_json::to_vec(&fact)?;
+    let k = key(&snapshot.source);
+    let signed = protocol::verify(
+        &raw,
+        &headers(&raw, now.timestamp(), &k),
+        &[k],
+        now.timestamp(),
+    )?;
+    let mut events = vec![signed];
+    if ahead {
+        snapshot.revision = (version + 1).to_string();
+        events.push(stay_event(&snapshot, "pms.order.context_changed", "live")?);
+    }
+    for event in events {
+        let accepted = store.accept_for(&event, Entry::ResidentArrival).await?;
+        let claim = store
+            .claim_for(&snapshot.source, &snapshot.property, Uuid::new_v4(), true)
+            .await?
+            .unwrap();
+        assert_eq!(accepted.receipt_id, claim.inbox_id);
+        snapshot.observed_at = Utc::now();
+        store.consume_snapshot(&claim, &snapshot).await?;
+        if historical {
+            let saved = stored_projection(&f, 0).await?;
+            assert!(
+                saved.get("arrival_check_in").is_none()
+                    && saved.get("arrival_pending_check_in").is_none()
+            );
+        }
+    }
+    let saved = stored_projection(&f, 0).await?;
+    assert_eq!(saved.get("arrival_check_in").is_some(), !historical);
     Ok(())
 }
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL"]
 async fn resident_arrival_postgres_only_continuous_check_in_is_retained() -> Result<()> {
+    for ahead in [false, true] {
+        for historical in [false, true] {
+            signed_check_in_time(ahead, historical).await?;
+        }
+    }
     // Both workers read the newer PMS version, including when the check-in
     // notification arrives last. Only a pricing/context update is continuous.
     for reverse in [false, true] {

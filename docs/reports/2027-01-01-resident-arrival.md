@@ -31,6 +31,21 @@ PMS 的 `058_integration_events.sql` 将换房 `MOVE_UNIT` 映射为
 [空页越界]:
   https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/831#discussion_r5117166364
 
+### 来源切换与升级
+
+专用入口模拟签名后，经领取和订单回读复现了一个额外问题。正式来源的事件已经落库，随后旧工作台按模拟来源准备欢迎时查询失败。现在沿用旧工作台批量恢复的来源边界，正式回读只保存和核查事实，不再触发旧工作台准备。
+
+- [历史签到][]。签到能否授予入住依据取决于 PMS 记录时间。签名时间、重投时间和接收时间不能代替它。同版与领先回读共用原签到核验。
+- [跨模式领取][]。已标记来源的排队和租约过期任务只能在原模式领取，原回执不改写。
+- [升级积压][]。区分同版本恢复和旧版切换。旧工作先按[接收器升级约定](../../skills/resident-arrival/README.md#排房事件接收与消费)核清，正式入口不认领来源未确认的工作。
+
+[历史签到]:
+  https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/831#discussion_r5117746592
+[跨模式领取]:
+  https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/831#discussion_r5117746597
+[升级积压]:
+  https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/831#discussion_r5117746600
+
 ## 交付与验收约定
 
 1. R1 保留 Green
@@ -54,3 +69,4 @@ PMS 的 `058_integration_events.sql` 将换房 `MOVE_UNIT` 映射为
   - 排房入口 5 个场景 20 项（`20270101164533-edb0eb5e18`）。
   - 原欢迎工作台 16 个场景 83 项（`20270101164637-586bc92f53`）。
 - 另用独立 PostgreSQL 复验 6 项排房数据库测试。各组有交集，不相加。
+- 第二轮修复前，模拟有效签名的历史签到和来源切换后领取均复现失败。修复后重跑独立库 25 项，全部通过。覆盖当前与过期签到各自的同版本和领先回读、原模式恢复、租约到期重新领取及无来源标签的旧队列。

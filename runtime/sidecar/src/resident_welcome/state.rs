@@ -107,7 +107,8 @@ async fn continuous_check_in(
         "WITH facts AS (
            SELECT i.event_id, i.envelope AS e, (i.envelope->>'aggregate_revision')::numeric AS rev,
                   i.status='completed' OR i.id=$6 AS consumed,
-                  w.metadata->>'arrival_mode'=s.mode AND w.metadata->>'arrival_epoch'=s.execution_epoch::text AS current_epoch
+                  w.metadata->>'arrival_mode'=s.mode AND w.metadata->>'arrival_epoch'=s.execution_epoch::text
+                  AND (i.envelope->>'recorded_at')::timestamptz>=s.admission_after AS current_epoch
            FROM qintopia_agent_os.welcome_inbox i
            JOIN qintopia_agent_os.welcome_sources s USING(source_instance,property_id)
            JOIN qintopia_agent_os.work_items w ON w.id=i.work_item_id
@@ -392,7 +393,9 @@ impl Store {
                  JOIN qintopia_agent_os.work_items w ON w.id=i.work_item_id
                  JOIN qintopia_agent_os.welcome_sources s USING (source_instance,property_id)
                  WHERE i.source_instance=$1 AND i.property_id=$2 AND i.event_id=$3
-                   AND w.metadata->>'arrival_mode'=s.mode AND w.metadata->>'arrival_epoch'=s.execution_epoch::text FOR SHARE OF s",
+                   AND w.metadata->>'arrival_mode'=s.mode AND w.metadata->>'arrival_epoch'=s.execution_epoch::text
+                   AND (i.envelope->>'recorded_at')::timestamptz>=s.admission_after
+                 FOR SHARE OF s",
             )
             .bind(&snapshot.source)
             .bind(&snapshot.property)
@@ -508,8 +511,12 @@ impl Store {
             complete_tx(&mut tx, claim, false).await?;
         }
         tx.commit().await?;
-        for case in &affected {
-            self.reconcile_case(*case).await?;
+        // Match reconcile_scope: live arrival has its own consumer. Legacy
+        // preparation requires a simulated source and must not run after commit.
+        if source.get::<&str, _>("mode") != "live" {
+            for case in &affected {
+                self.reconcile_case(*case).await?;
+            }
         }
         Ok(cases)
     }

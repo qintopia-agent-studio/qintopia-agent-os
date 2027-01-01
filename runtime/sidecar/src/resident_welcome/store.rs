@@ -125,6 +125,7 @@ impl Store {
              JOIN qintopia_agent_os.welcome_sources s USING(source_instance,property_id)
              JOIN qintopia_agent_os.work_items w ON w.id=i.work_item_id
              WHERE i.source_instance=$1 AND i.property_id=$2 AND {SAME_INGRESS}
+               AND (NOT (w.metadata ? 'arrival_mode') OR w.metadata->>'arrival_mode'=s.mode)
                AND (NOT (w.metadata ? 'arrival_epoch') OR w.metadata->>'arrival_epoch'=s.execution_epoch::text)
                AND ((NOT $3 AND s.mode<>'live') OR ($3 AND s.mode='live' AND s.enabled
                     AND NOT s.rebuilding AND s.admission_after IS NOT NULL AND s.execution_epoch>0))
