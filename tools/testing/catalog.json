@@ -593,6 +593,27 @@
             "real": ["八页供稿共用、双时间窗、署名与改稿隔离"],
             "simulated": ["本机供稿和编辑服务"]
           }
+        },
+        {
+          "id": "daily-news/editor-budget",
+          "name": "满页长稿一次编辑、标题完整与省略材料隔离",
+          "aliases": [],
+          "executor": "cargo",
+          "target": {
+            "path": "runtime/sidecar/src/daily_news/provider_tests.rs",
+            "manifest": "runtime/sidecar/Cargo.toml",
+            "features": [],
+            "filter": "daily_news::provider::tests::full_pages_keep_all_titles_in_one_bounded_edit",
+            "args": ["--", "--exact"],
+            "count_strategy": "cargo"
+          },
+          "requires": ["rust"],
+          "timeout_seconds": 600,
+          "required": true,
+          "boundary": {
+            "real": ["满页长稿一次编辑、标题完整与省略材料隔离"],
+            "simulated": ["本机供稿和编辑服务"]
+          }
         }
       ]
     },

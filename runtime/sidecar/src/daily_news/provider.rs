@@ -159,7 +159,7 @@ impl Client {
     fn edit(
         &self,
         s: &Settings,
-        items: &[editor::Candidate],
+        items: &mut [editor::Candidate],
         previous: Option<&Comparison>,
         preview: Option<usize>,
         check: &dyn Fn() -> Result<()>,
@@ -169,14 +169,36 @@ impl Client {
         } else {
             30
         }));
-        let data = json!({"previous":previous,"budget":editor::budget(preview),"category":s.category,"preference":s.preference,"exclude":s.exclude,
-            "limit":s.limit,"template":{"title":s.template.title,"instructions":s.template.instructions,
-            "reference":layout(&s.template.reference)},"exclusive":editor::exclusive(items),"candidates":items});
-        let body = json!({"model":self.model,"messages":[{"role":"system","content":editor::RULES},
-            {"role":"user","content":data.to_string()}],"response_format":{"type":"json_object"}});
+        const MAX_INPUT: usize = 512 * 1024;
+        let encode = |items: &[editor::Candidate]| {
+            let data = json!({"previous":previous,"budget":editor::budget(preview),"category":s.category,"preference":s.preference,"exclude":s.exclude,
+                "limit":s.limit,"template":{"title":s.template.title,"instructions":s.template.instructions,
+                "reference":layout(&s.template.reference)},"exclusive":editor::exclusive(items),"candidates":items});
+            serde_json::to_vec(
+                &json!({"model":self.model,"messages":[{"role":"system","content":editor::RULES},
+                {"role":"user","content":data.to_string()}],"response_format":{"type":"json_object"}}),
+            )
+        };
+        let mut body = encode(items)?;
+        if body.len() > MAX_INPUT {
+            // The candidate JSON is itself a string in the request. Remove whole
+            // summaries oldest first, from the exact view later used by render.
+            let size = |s: &str| -> Result<usize> {
+                Ok(serde_json::to_vec(&serde_json::to_string(s)?)?.len())
+            };
+            let empty = size("")?;
+            let mut excess = body.len() - MAX_INPUT;
+            for item in items.iter_mut().rev() {
+                excess = excess.saturating_sub(size(&item.summary)? - empty);
+                item.summary.clear();
+                if excess == 0 {
+                    break;
+                }
+            }
+            body = encode(items)?;
+            ensure!(body.len() <= MAX_INPUT, "news_editor_input_too_large");
+        }
         let auth = Zeroizing::new(format!("Bearer {}", self.model_key.as_str()));
-        let body = serde_json::to_vec(&body)?;
-        ensure!(body.len() <= 512 * 1024, "news_editor_input_too_large");
         check()?;
         let response = client
             .request(
@@ -353,7 +375,7 @@ impl Batch<'_> {
             .into_iter()
             .flat_map(|e| e.keys.iter().cloned())
             .collect();
-        let candidates = editor::select(self.rows, &s, now, day, &evidence)?;
+        let mut candidates = editor::select(self.rows, &s, now, day, &evidence)?;
         let previous = latest.map(|e| e.comparison.clone());
         within(
             Timeout::from_secs(if preview_chars.is_some() { 5 } else { 35 }),
@@ -361,7 +383,7 @@ impl Batch<'_> {
             gate,
             move |check| {
                 let selection =
-                    client.edit(&s, &candidates, previous.as_ref(), preview_chars, check)?;
+                    client.edit(&s, &mut candidates, previous.as_ref(), preview_chars, check)?;
                 editor::render(preview_chars, &s, day, &candidates, selection)
             },
         )

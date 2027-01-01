@@ -480,6 +480,39 @@ fn object_only_and_instruction_isolation() -> Result<()> {
         }
         assert!(output(&c, json!([{"id":"c1","summary":"今晚取消12场。"}])).is_ok());
     }
+    for unwrapped in [
+        "https://example.invalid/n)/42",
+        "https://example.invalid/n]/42",
+    ] {
+        let mut linked = article(1);
+        linked["summary"] = json!(format!("详见 {unwrapped}。"));
+        let c = choose(&[linked], &HashSet::new())?;
+        assert_eq!(json!(c)[0]["summary"], "详见 □。");
+        assert!(output(&c, json!([{"id":"c1","summary":"取消42场。"}])).is_err());
+    }
+    for raw_link in ["https://example.invalid./n", "https://example.invalid/n"] {
+        for host in [
+            "example.invalid",
+            "example.invalid.",
+            "sub.example.invalid.",
+        ] {
+            let mut row = article(1);
+            row["url"] = json!(raw_link);
+            row["title"] = json!(format!("公告 {host}"));
+            row["summary"] = json!(format!("原文见 {host}，涉及 Node.js。"));
+            let c = choose(&[row.clone()], &HashSet::new())?;
+            assert!(!json!(c).to_string().contains("example.invalid"));
+            assert!(output(
+                &c,
+                json!([{"id":"c1","summary":"原文见 example.invalid。"}])
+            )
+            .is_err());
+            let edition = output(&c, json!([{"id":"c1","summary":"涉及 Node.js。"}]))?;
+            assert_eq!(edition.origins[0].link, raw_link);
+            row["author_name"] = json!(host);
+            assert!(choose(&[row], &HashSet::new()).is_err());
+        }
+    }
     for link in [
         "https://[2001:db8::1]/notice/42",
         "https://example.invalid/n(2)/42",
@@ -1086,6 +1119,17 @@ fn local_fallback_and_priority_prefix() -> Result<()> {
     assert_eq!(grouped.keys, explicit.keys);
     let numbered = output(&c, json!([prior, must, pick(3)]))?;
     assert!(numbered.text.contains("其他新闻\n2. ") && !numbered.text.contains("42 场活动"));
+    let excluded = Settings::default().changed(&json!({"exclude":["其他新闻"]}))?;
+    let separated = editor::render(
+        None,
+        &excluded,
+        day(),
+        &c,
+        json!({"items":[prior,must,pick(3)]}),
+    )?;
+    assert!(!separated.text.contains("其他新闻"));
+    assert!(separated.text.contains("──\n2. ") && !separated.text.contains("42 场活动"));
+    assert_eq!(separated.origins, numbered.origins);
     let next = json!({"id":"c3","section":"出行"});
     assert_eq!(
         output(&c, json!([prior, skipped, next]))?.text,

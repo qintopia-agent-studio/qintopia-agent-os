@@ -96,7 +96,7 @@ fn queued_request_cannot_start_after_timeout() -> Result<()> {
             Timeout::from_millis(25),
             "news_editor_failed",
             &mut allowed,
-            move |check| editor.edit(&Settings::default(), &[], None, Some(3500), check),
+            move |check| editor.edit(&Settings::default(), &mut [], None, Some(3500), check),
         )
         .await;
         assert!(matches!(result,Err(err) if err.to_string()=="news_editor_failed"));
@@ -661,8 +661,12 @@ async fn dialogue(
 ) -> Result<Value> {
     let mut responses = Vec::new();
     if let Some(rows) = feed {
-        responses.push(json!({"error_code":0,"result":{"list":rows}}));
-        responses.extend(vec![json!({"error_code":0,"result":{"list":[]}}); 7]);
+        assert!(rows.len() <= 160);
+        for page in 0..8 {
+            let start = (page * 20).min(rows.len());
+            let end = (start + 20).min(rows.len());
+            responses.push(json!({"error_code":0,"result":{"list":&rows[start..end]}}));
+        }
     }
     responses.push(
         json!({"choices":[{"finish_reason":"stop","message":{"content":selection.to_string()}}]}),
@@ -695,6 +699,74 @@ fn story(i: usize, title: &str, summary: &str) -> Value {
     json!({"id":format!("test{i}"),"title":title,"summary":summary,
         "author_name":"模拟资讯","url":format!("https://news.example.invalid/s/{i}"),
         "publish_date":"2026-12-28 07:20:00"})
+}
+
+#[tokio::test]
+async fn full_pages_keep_all_titles_in_one_bounded_edit() -> Result<()> {
+    let now: DateTime<Utc> = "2026-12-28T00:00:00Z".parse()?;
+    let rows: Vec<_> = (1..=160)
+        .map(|i| {
+            let mut row = story(
+                i,
+                &format!("第{i}项公告"),
+                &format!("{}，共 98765 份。", "文".repeat(1200)),
+            );
+            if i == 160 {
+                row["publish_date"] = json!("2026-12-28 06:00:00");
+            }
+            row
+        })
+        .collect();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    for (category, hidden) in [("general", false), ("ai", false), ("ai", true)] {
+        let settings = Settings::default().changed(&json!({"category":category}))?;
+        let selection = if hidden {
+            json!({"items":[{"id":"c160","summary":"共 98765 份。"}]})
+        } else {
+            json!({"items":[{"id":"c160"},{"id":"c1","summary":"共 98765 份。"}]})
+        };
+        let mut calls = 0;
+        let mut gate = || {
+            calls += 1;
+            allowed()
+        };
+        let run = produce_with(
+            loopback(listener.local_addr()?)?,
+            settings,
+            || now,
+            now.date_naive(),
+            None,
+            None,
+            &mut gate,
+        );
+        let (received, result) = tokio::time::timeout(Timeout::from_secs(8), async {
+            tokio::try_join!(dialogue(&listener, Some(&rows), selection), async {
+                match run.await {
+                    Err(e) if hidden && e.to_string() == "news_editor_invalid" => Ok(None),
+                    other => other.map(Some),
+                }
+            })
+        })
+        .await??;
+        assert_eq!(calls, 9);
+        let candidates = received["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 160);
+        assert_eq!(candidates[0]["summary"], rows[0]["summary"]);
+        assert_eq!(candidates[159]["summary"], "");
+        for (index, (view, row)) in candidates.iter().zip(&rows).enumerate() {
+            assert_eq!(view["title"], row["title"]);
+            assert_eq!(view["id"], format!("c{}", index + 1));
+            assert!(view["summary"] == row["summary"] || view["summary"] == "");
+        }
+        if hidden {
+            assert!(result.is_none(), "hidden number entered edition");
+        } else {
+            let edition = result.unwrap();
+            assert_eq!(edition.origins[0].link, rows[159]["url"]);
+            assert!(edition.text.contains("第160项公告") && edition.text.contains("共 98765 份。"));
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
