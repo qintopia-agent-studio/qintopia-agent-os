@@ -29,7 +29,7 @@ PUBLIC_ERRORS = frozenset({"disabled", "invalid_request", "permission_denied", "
                           "stay_not_applicable", "pms_refresh_required", "arrival_date_required", "changed_stay_requires_review",
                           "reservation_required", "direct_authority_required", "card_version_ambiguous", "source_changed",
                           "arrival_phase_conflict", "welcome_rule_required", "current_target_membership_required",
-                          "part_order_required", "channel_not_committed", "card_readback_required", "target_not_authorized", "ledger_unavailable"})
+                          "draft_unavailable", "part_order_required", "channel_not_committed", "card_readback_required", "target_not_authorized", "ledger_unavailable"})
 
 
 class ArrivalError(ValueError):
@@ -136,7 +136,7 @@ class Grant:
         self.digest = hashlib.sha256(token.encode()).hexdigest() if token else None
         self.context = turn(context) if not worker else None
 
-    def __call__(self, building=None, target=None):
+    def _profile_grants(self):
         try:
             root = unique_json(private_file(self.path))
             bindings = root["profiles"]
@@ -164,19 +164,71 @@ class Grant:
             routes = value["routes"]
             if not isinstance(routes, dict) or not routes:
                 raise PermissionError
-            if building is not None and (building not in routes or routes[building] != target):
-                raise RouteNotAuthorized("not_authorized")
-            return self.profile
-        except RouteNotAuthorized:
-            raise
+            return value
         except (KeyError, TypeError, ValueError, OSError):
             raise PermissionError("not_authorized") from None
+
+    def operator_route(self, sender):
+        if self.worker or self.context["chat_type"] != "group":
+            return None
+        # Resolve from the authenticated turn and local allowlist, never
+        # from the case or a model-provided target. No ambiguous binding.
+        matches = []
+        for building, target in self._profile_grants()["routes"].items():
+            binding = sender.target_binding(target, self.profile)
+            if binding and binding[1] == self.context["chat_id"] and sender.manual_route(target) is None:
+                matches.append({"target": target, "building": building,
+                                "namespace": binding[0], "conversation": binding[1]})
+        if len(matches) != 1:
+            raise RouteNotAuthorized("not_authorized")
+        return matches[0]
+
+    def __call__(self, building=None, target=None, *, formal=False, conversation=None):
+        value = self._profile_grants()
+        routes = value["routes"]
+        if building is not None and (building not in routes or routes[building] != target):
+            raise RouteNotAuthorized("not_authorized")
+        if (building is not None and not self.worker and self.context["chat_type"] == "group"
+                and self.context["chat_id"] != conversation):
+            raise RouteNotAuthorized("not_authorized")
+        if formal:
+            allowed = value.get("formal_routes")
+            if (self.profile != "erhua" or not isinstance(allowed, dict) or not building or not target
+                    or allowed.get(building) != target):
+                raise RouteNotAuthorized("not_authorized")
+        return self.profile
 
 
 def request_host(data, profile, context, *, socket_path, server_uid, credential_file):
     arguments(data)
     turn(context)
-    return host_frame({"turn": context, "arguments": data}, profile, socket_path, server_uid, credential_file)
+    reply = host_frame({"turn": context, "arguments": data}, profile, socket_path, server_uid, credential_file)
+    # Return only the contract of this action. Tick summaries and arbitrary
+    # host text must never reach the model as a confirmed delivery.
+    if reply["ok"] is False:
+        if (set(reply) == {"ok", "error"} and isinstance(reply["error"], str)
+                and reply["error"] in PUBLIC_ERRORS | {"invalid_envelope", "invalid_arguments", "not_authorized"}):
+            return reply
+        raise ValueError("host_result_unconfirmed")
+    result = reply.get("result")
+    if (set(reply) != {"ok", "result"} or not isinstance(result, dict)
+            or set(result) - {"phase", "status", "parts", "formal_status"} or not {"phase", "status", "parts"} <= set(result) or result["phase"] not in ("preview", "formal")):
+        raise ValueError("host_result_unconfirmed")
+    parts = result["parts"]
+    if (not isinstance(parts, dict) or set(parts) - {"image", "text"}
+            or any(state not in ("sent", "sending", "unknown", "prepared") for state in parts.values())):
+        raise ValueError("host_result_unconfirmed")
+    status = result["status"]
+    done = parts == {"text": "sent", "image": "sent"}
+    if "formal_status" in result and (not done or result["phase"] != "preview"
+                                      or result["formal_status"] != "membership_pending"):
+        raise ValueError("host_result_unconfirmed")
+    if (status not in ("complete", "unknown", "awaiting_card", "awaiting_approval")
+            or (status == "complete") != done
+            or (status == "awaiting_approval" and result["phase"] != "formal")
+            or (status != "unknown" and any(v in ("unknown", "sending") for v in parts.values()))):
+        raise ValueError("host_result_unconfirmed")
+    return reply
 
 
 def host_frame(body, profile, socket_path, server_uid, credential_file):
@@ -188,11 +240,16 @@ def host_frame(body, profile, socket_path, server_uid, credential_file):
     if len(frame) > FRAME_LIMIT:
         raise ValueError("invalid_arguments")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(300)
+        sock.settimeout(HOST_SECONDS)
         sock.connect(socket_path)
         if peer_uid(sock) != server_uid:
             raise PermissionError("host_identity_mismatch")
         sock.sendall(frame)
+        if "arguments" in body:
+            # A single manual request can finish a late preview and then
+            # handle a formal pair. Budget preparation and two outlet
+            # handoffs per phase without changing any delivery lease.
+            sock.settimeout(2 * (HOST_SECONDS + 2 * HOST_SECONDS))
         with sock.makefile("rb") as stream:
             response = stream.readline(FRAME_LIMIT + 1)
     if len(response) > FRAME_LIMIT or not response.endswith(b"\n"):

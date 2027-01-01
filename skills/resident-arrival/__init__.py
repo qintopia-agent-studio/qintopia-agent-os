@@ -139,7 +139,7 @@ def register(ctx):
     register_style(ctx, current_turn)
     if not enabled():
         return
-    description = "按已登记的排房事项发送入住预告或补发对应原卡。无卡先发文字；不制卡、不改卡、不额外发原照片。"
+    description = "办理唯一确定的住宿事项，可能向对应楼栋发消息。仅明确要求按现行规则办理时调用，查询、暂缓或未满足条件时不调用。后台核验阶段和本栋授权，两阶段分别转原卡。返回当前阶段及图文状态。"
     ctx.register_tool(name=access.TOOL, toolset="qintopia_resident_arrival", handler=handle, check_fn=enabled,
                       description=description, schema={"name": access.TOOL, "description": description, "parameters": {
                           "type": "object", "additionalProperties": False, "required": ["case_ref"],

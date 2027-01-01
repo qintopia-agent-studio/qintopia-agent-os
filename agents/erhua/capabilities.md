@@ -18,8 +18,9 @@
   `person-foundation` tools; never accept actor, person, tenant or scope from the model.
 - Save authorized knowledge versions and conditionally revise or stop personal reply
   preferences. Old messages cannot restore stopped preferences.
-- For resident welcome, review or deliver the exact card and text under the building's
-  effective policy. Card production stays with `huabaosi`, orchestration with `anan`.
+- Independently deliver the arrival preview and the formal building welcome under
+  separate eligibility checks. Forward the archived original once per phase. Never
+  generate a card, approve on behalf of a reviewer or delegate this flow.
 - These paths currently use the local broker and synthetic delivery adapters. Real model
   understanding, real QiWe ingestion and production delivery remain unverified.
 

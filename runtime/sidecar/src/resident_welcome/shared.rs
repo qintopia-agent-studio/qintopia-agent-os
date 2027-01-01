@@ -206,6 +206,64 @@ async fn authorized_application(
     })
 }
 
+// Manual media deliveries predate stage-specific receipts. A prior send
+// cannot be attributed to one of the two phases. Do not infer that it was
+// unsent, even when the original property binding has since been retired.
+pub(super) async fn check_manual_history(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant: &str,
+    application: Uuid,
+    target: Uuid,
+    case: Uuid,
+) -> Result<()> {
+    // Manual sends required exactly one case in the property. When more
+    // stays have since been linked, use the original image binding only
+    // if it distinguishes this stay. Retired building targets still count.
+    let conflict: bool = sqlx::query_scalar(
+        "WITH history AS (
+           SELECT t.id AS target, p.part, w.metadata->'manual_welcome' AS claim
+           FROM qintopia_agent_os.welcome_targets current
+           JOIN qintopia_agent_os.business_property_bindings b
+             ON b.source_instance=current.source_instance AND b.property_id=current.property_id
+           JOIN qintopia_agent_os.welcome_targets t
+             ON t.source_instance=b.source_instance AND t.property_id=b.property_id AND t.kind='building'
+           CROSS JOIN (VALUES ('image'),('text')) p(part)
+           JOIN qintopia_agent_os.work_items w ON w.idempotency_key=
+             concat('manual-welcome/',b.id,'/',
+               CASE WHEN w.metadata->'manual_welcome' ? 'case_ref'
+                 THEN split_part(w.idempotency_key,'/',3) ELSE $2::uuid::text END,
+               '/',t.id,'/',p.part)
+           WHERE b.tenant_key=$1 AND current.id=$3 AND w.metadata ? 'manual_welcome'
+        ), stays AS (
+           SELECT c.id FROM qintopia_agent_os.welcome_cases c
+           JOIN qintopia_agent_os.welcome_targets t
+             ON c.source_instance=t.source_instance AND c.property_id=t.property_id
+           WHERE t.id=$3 AND c.application_id=$2
+        )
+        SELECT EXISTS(SELECT 1 FROM history h
+          WHERE h.claim->>'status' IS DISTINCT FROM 'not_sent'
+          AND CASE WHEN h.claim ? 'case_ref' THEN h.claim->>'case_ref'=$4::uuid::text
+              -- Text never had an artifact binding. With no case reference
+              -- a different building cannot prove it belonged to another stay.
+              ELSE h.part='text' OR h.target=$3 OR NOT EXISTS (SELECT 1 FROM stays WHERE id<>$4)
+                OR (h.part='image' AND (
+                    SELECT bool_or(ab.case_id=$4) FROM qintopia_agent_os.welcome_artifact_bindings ab
+                    JOIN qintopia_agent_os.artifacts a ON a.id=ab.artifact_id
+                    JOIN stays ON stays.id=ab.case_id
+                    WHERE ab.application_id=$2 AND a.artifact_type='welcome_card'
+                      AND a.content_hash=h.claim->>'digest'))
+              END)",
+    )
+    .bind(tenant)
+    .bind(application)
+    .bind(target)
+    .bind(case)
+    .fetch_one(&mut **tx)
+    .await?;
+    ensure!(!conflict, "arrival_phase_conflict");
+    Ok(())
+}
+
 // Both archive paths hold the tenant lock before checking the same Feishu
 // cell. A changed template, material or stay key must never conceal a pending
 // upload. The owning work can still reconcile its original token and digest.
@@ -750,6 +808,10 @@ async fn begin_send(
         .bind(b.get::<&str,_>("source_instance")).bind(b.get::<&str,_>("property_id")).bind(r.namespace.as_deref()).bind(r.conversation.as_deref())
         .fetch_optional(&mut **tx).await?.ok_or_else(||anyhow!("approval_required"))?;
     let target: Uuid = target_row.get("id");
+    ensure!(
+        !super::arrival::owns_building(tx, case, target).await?,
+        "approval_required"
+    );
     if let Some(status) =
         manual::existing(tx, scope.binding, b.get("application_id"), target, part).await?
     {

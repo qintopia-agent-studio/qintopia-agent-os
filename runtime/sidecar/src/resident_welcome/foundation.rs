@@ -30,7 +30,7 @@ pub struct WelcomeSetting {
     pub text_template: String,
 }
 impl WelcomeSetting {
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         ensure!(
             matches!(self.mode.as_str(), "direct" | "review")
                 && matches!(self.phase.as_str(), "formal" | "preview")
@@ -387,8 +387,16 @@ impl Store {
     ) -> Result<Value> {
         ensure!(matches!(phase, "formal" | "preview"), "invalid_phase");
         let mut tx = self.pool.begin().await?;
-        let (tenant, scope) = target(&mut tx, target_ref).await?;
         check_case_target(&mut tx, case, target_ref).await?;
+        if super::arrival::owns_building(&mut tx, case, target_ref).await? {
+            // The independent host owns both phases, even when paused. Do not
+            // request a legacy plan or create a second set of review/send tasks.
+            return Ok(json!({"case_ref":case,"target_ref":target_ref,"actions":[],
+                "waiting":[{"reason":"resident_arrival_owned"}],"status":"waiting"}));
+        }
+        // Resolve the legacy simulation target only after ruling out the
+        // dedicated receiver. A live check-in may already be committed here.
+        let (tenant, scope) = target(&mut tx, target_ref).await?;
         let rule = effective_knowledge_in(&mut tx, &tenant, scope, "resident_welcome", Some(case))
             .await?
             .ok_or_else(|| anyhow::anyhow!("welcome_rule_required"))?;
@@ -1028,6 +1036,25 @@ pub(super) async fn decision(
     artifact: Uuid,
     source_mode: &str,
 ) -> Result<Value> {
+    ensure!(
+        !super::arrival::owns_building(tx, case, target_ref).await?,
+        "resident_arrival_owned"
+    );
+    ensure!(evaluate_tx(tx, case).await?.card_ready, "case_not_ready");
+    decision_for_eligible_case(pool, tx, case, target_ref, phase, artifact, source_mode).await
+}
+
+// The dedicated arrival entry has its own event-bound admission. All content,
+// member, scope, operation, review and publication checks below are shared.
+pub(super) async fn decision_for_eligible_case(
+    pool: &sqlx::PgPool,
+    tx: &mut Transaction<'_, Postgres>,
+    case: Uuid,
+    target_ref: Uuid,
+    phase: &str,
+    artifact: Uuid,
+    source_mode: &str,
+) -> Result<Value> {
     let (tenant, scope) = target_in_mode(tx, target_ref, source_mode).await?;
     check_case_target(tx, case, target_ref).await?;
     crate::person_collaboration::assert_welcome_operations_review(
@@ -1038,7 +1065,6 @@ pub(super) async fn decision(
         current_artifact(tx, case, target_ref, artifact).await?,
         "content_version_changed"
     );
-    ensure!(evaluate_tx(tx, case).await?.card_ready, "case_not_ready");
     let row=sqlx::query("SELECT c.version,c.person_id,a.artifact_type,a.content_hash,a.artifact_uri,b.case_version,b.application_revision,b.consent_version,app.revision,app.consent_version AS current_consent,t.version AS target_version,t.kind,t.building_code,v.projection FROM qintopia_agent_os.welcome_cases c JOIN qintopia_agent_os.welcome_applications app ON app.id=c.application_id JOIN qintopia_agent_os.welcome_artifact_bindings b ON b.case_id=c.id AND b.artifact_id=$3 AND b.revoked_at IS NULL JOIN qintopia_agent_os.artifacts a ON a.id=b.artifact_id JOIN qintopia_agent_os.welcome_targets t ON t.id=$2 AND t.source_instance=c.source_instance AND t.property_id=c.property_id JOIN qintopia_agent_os.welcome_source_versions v ON v.source_instance=c.source_instance AND v.property_id=c.property_id AND v.aggregate_type='order' AND v.aggregate_id=c.order_id WHERE c.id=$1")
         .bind(case).bind(target_ref).bind(artifact).fetch_one(&mut **tx).await?;
     ensure!(
@@ -1069,7 +1095,23 @@ pub(super) async fn decision(
     );
     if phase == "formal" {
         ensure!(s.state == StayState::InHouse, "actual_check_in_required");
-        let member:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_members m JOIN qintopia_identity.source_identity_links l ON l.id=m.identity_link_id WHERE m.target_id=$1 AND l.person_id=$2 AND l.status='confirmed' AND m.current AND m.observed_at>=clock_timestamp()-interval '60 seconds' AND m.observed_at<=clock_timestamp()+interval '5 seconds')").bind(target_ref).bind(row.get::<Uuid,_>("person_id")).fetch_one(&mut **tx).await?;
+        // Keep the positive observation and identity stable until the claim
+        // commits. A simultaneous departure must serialize with this decision.
+        let member = sqlx::query_scalar::<_, bool>(
+            "SELECT true FROM qintopia_agent_os.welcome_members m
+             JOIN qintopia_agent_os.welcome_targets t ON t.id=m.target_id
+             JOIN qintopia_identity.source_identity_links l ON l.id=m.identity_link_id
+               AND l.namespace=t.namespace AND l.subject_type='qiwe_sender'
+             WHERE m.target_id=$1 AND l.person_id=$2 AND l.status='confirmed' AND m.current
+               AND m.observed_at>=clock_timestamp()-interval '60 seconds'
+               AND m.observed_at<=clock_timestamp()+interval '5 seconds'
+             LIMIT 1 FOR SHARE OF m,l",
+        )
+        .bind(target_ref)
+        .bind(row.get::<Uuid, _>("person_id"))
+        .fetch_optional(&mut **tx)
+        .await?
+        .unwrap_or(false);
         ensure!(member, "current_target_membership_required");
     } else {
         ensure!(
@@ -1159,7 +1201,9 @@ pub(super) async fn decision(
             }
         );
         let expected = approval_basis(&tenant, scope, &rule, &publish, &auth, kind);
-        let approval:Option<Uuid>=sqlx::query_scalar("SELECT id FROM qintopia_agent_os.welcome_approvals WHERE artifact_id=$1 AND target_id=$2 AND target_version=$3 AND phase=$4 AND content_hash=$5 AND approved_by=$6 AND revoked_at IS NULL AND foundation_basis=$7 ORDER BY created_at DESC LIMIT 1")
+        // Keep the first decision valid while checking the second. A
+        // concurrent withdrawal fails this attempt instead of racing it.
+        let approval:Option<Uuid>=sqlx::query_scalar("SELECT id FROM qintopia_agent_os.welcome_approvals WHERE artifact_id=$1 AND target_id=$2 AND target_version=$3 AND phase=$4 AND content_hash=$5 AND approved_by=$6 AND revoked_at IS NULL AND foundation_basis=$7 ORDER BY created_at DESC LIMIT 1 FOR SHARE NOWAIT")
             .bind(artifact).bind(target_ref).bind(row.get::<i64,_>("target_version")).bind(phase).bind(row.get::<String,_>("content_hash")).bind(reviewer).bind(expected).fetch_optional(&mut **tx).await?;
         ensure!(approval.is_some(), "{}", missing);
         if kind == "content_review" {
@@ -1213,8 +1257,23 @@ async fn register_template_text(
     profile: Option<&str>,
 ) -> Result<Uuid> {
     ensure!(evaluate_tx(tx, case).await?.card_ready, "case_not_ready");
+    register_eligible_text(tx, case, target, template, rule, profile, None).await
+}
+
+pub(super) async fn register_eligible_text(
+    tx: &mut Transaction<'_, Postgres>,
+    case: Uuid,
+    target: Uuid,
+    template: &str,
+    rule: &str,
+    profile: Option<&str>,
+    public_name: Option<&str>,
+) -> Result<Uuid> {
     let row=sqlx::query("SELECT c.version,c.application_id,a.revision,a.consent_version,coalesce(p.preferred_name,p.display_name) AS name FROM qintopia_agent_os.welcome_cases c JOIN qintopia_agent_os.welcome_applications a ON a.id=c.application_id JOIN qintopia_identity.persons p ON p.id=c.person_id WHERE c.id=$1").bind(case).fetch_one(&mut **tx).await?;
-    let text = template.replace("{name}", &row.get::<String, _>("name"));
+    let text = template.replace(
+        "{name}",
+        public_name.unwrap_or_else(|| row.get::<&str, _>("name")),
+    );
     ensure!(
         !text.is_empty() && text.len() <= 8192,
         "invalid_welcome_text"
@@ -1223,7 +1282,11 @@ async fn register_template_text(
     let version: i64 = row.get("version");
     let revision: i64 = row.get("revision");
     let author = profile.unwrap_or("anan");
-    let key = format!("welcome-text/{case}/{target}/{version}/{revision}/{hash}");
+    let key = if public_name.is_some() {
+        format!("arrival-text/{case}/{target}/{version}/{revision}/{rule}/{hash}")
+    } else {
+        format!("welcome-text/{case}/{target}/{version}/{revision}/{hash}")
+    };
     let work =
         super::store::create_profile_work(tx, &key, "welcome_card", author, author, "completed")
             .await?;

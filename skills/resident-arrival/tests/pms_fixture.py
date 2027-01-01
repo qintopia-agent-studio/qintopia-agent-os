@@ -44,6 +44,12 @@ class OrderSource:
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
+    def check_in(self):
+        self.wire.update(order_revision="3", stay_status="IN_HOUSE", fulfillment_state="IN_HOUSE")
+        interval = self.wire["effective_arrangement"]["intervals"][0]
+        self.wire["read_context"].update(business_date=interval["arrival_date"], temporal_state="IN_HOUSE_TODAY",
+            current_interval={k: interval[k] for k in ("segment_id", "inventory_unit_id", "arrival_date", "departure_date")})
+
     def response(self):
         value = copy.deepcopy(self.wire)
         now = datetime.now(timezone.utc)
