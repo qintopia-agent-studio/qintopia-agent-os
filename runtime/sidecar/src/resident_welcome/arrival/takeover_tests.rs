@@ -123,6 +123,28 @@ pub(super) async fn manual_history() -> Result<()> {
             assert_eq!(result?["phase"], "formal");
         }
     }
+    // The same photo may be bound to more than one stay. Another matching
+    // stay does not exclude the current one from a legacy image receipt.
+    let other_artifact = registered_card(&f, other, false).await?;
+    let other_hash: String =
+        sqlx::query_scalar("SELECT content_hash FROM qintopia_agent_os.artifacts WHERE id=$1")
+            .bind(other_artifact)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(other_hash, hash);
+    for status in ["sent", "sending", "unknown", "not_sent"] {
+        sqlx::query(state)
+            .bind(work)
+            .bind(json!({"status":status,"digest":hash}))
+            .execute(pool)
+            .await?;
+        let result = context(&f, 0).await;
+        if status == "not_sent" {
+            assert_eq!(result?["phase"], "formal");
+        } else {
+            assert_eq!(result.unwrap_err().to_string(), "arrival_phase_conflict");
+        }
+    }
     // Old text-only delivery in the original building with multiple stays.
     let mut tx = pool.begin().await?;
     let text = crate::resident_welcome::store::create_profile_work(

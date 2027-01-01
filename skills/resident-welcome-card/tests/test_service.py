@@ -51,6 +51,28 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual((self.provider.uploads, self.provider.appends, self.ledger.status), (1, 1, "registered"))
         self.assertFalse(self.provider.sends)
 
+    def test_photo_changes_during_final_attachment_read_retire_the_original_attempt(self):
+        source = self.provider.read("recFixture")
+        args = {"profile": "silaoshi", "record": "recFixture", "internal_only": True,
+                "resource": source["resource_sha256"], "material": source["revision"],
+                "field_hash": source["intake_field_hash"], "template": "fixture-v1"}
+        reconcile = self.provider.reconcile
+        def change_photo(*params):
+            found = reconcile(*params)
+            if found:
+                self.provider.read = Mock(return_value={**source, "revision": "4" * 64})
+            return found
+        self.provider.reconcile = change_photo
+        self.ledger.step = Mock(wraps=self.ledger.step)
+        with self.assertRaisesRegex(WelcomeError, "source_changed"):
+            self.service.card(args, source, self.spool / "verified.png", lambda *_: None)
+        finishes = [c.kwargs for c in self.ledger.step.call_args_list if c.args == ("finish_upload",)]
+        self.assertEqual(len(finishes), 1)
+        self.assertTrue(finishes[0]["receipt_only"])
+        self.assertTrue(finishes[0]["attempt"])
+        self.assertEqual(finishes[0]["material"], source["revision"])
+        self.assertEqual((self.provider.uploads, self.provider.appends, self.provider.sends), (1, 1, []))
+
     def test_pre_upgrade_attempt_only_reconciles_the_submitted_original(self):
         self.recover_submitted(internal=True)
 

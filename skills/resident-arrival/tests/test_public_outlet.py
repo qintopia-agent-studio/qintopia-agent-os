@@ -24,6 +24,15 @@ class OutletTests(SimulatedQiWe, unittest.IsolatedAsyncioTestCase):
         return await asyncio.to_thread(self.sender.deliver, self.target, "text", text, str(uuid4()),
                                        service.sha(text.encode()), lambda: None)
 
+    async def test_roster_post_accepts_only_transport_options_and_exactly_one_room(self):
+        member = service.sha(b"synthetic-resident")
+        self.assertTrue(await self.adapter.arrival_member_present("building-1", member))
+        room = {"roomId": "building-1", "memberList": [{"userId": "synthetic-resident"}]}
+        self.rooms = [room, room]
+        self.assertFalse(await self.adapter.arrival_member_present("building-1", member))
+        self.assertEqual(self.queries, ["building-1", "building-1"])
+        self.assertEqual(self.calls, [])
+
     async def test_uses_common_wire_and_requires_unique_id(self):
         self.receipt["msgServerId"] = "123"
         with patch.object(self.adapter, "_submit_text", wraps=self.adapter._submit_text) as post:

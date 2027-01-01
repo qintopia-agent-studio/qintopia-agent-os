@@ -61,8 +61,13 @@ impl Store {
             "invalid page"
         );
         let mut tx = self.pool.begin().await?;
-        let row = sqlx::query("SELECT cursor FROM qintopia_agent_os.welcome_sources WHERE source_instance=$1 AND property_id=$2 FOR UPDATE")
+        let row = sqlx::query("SELECT cursor,mode FROM qintopia_agent_os.welcome_sources WHERE source_instance=$1 AND property_id=$2 FOR UPDATE")
             .bind(source).bind(property).fetch_one(&mut *tx).await?;
+        // Even an empty shared-feed page would advance the dedicated cursor.
+        ensure!(
+            row.get::<&str, _>("mode") != "live",
+            "live_ingress_not_activated"
+        );
         ensure!(
             row.get::<Option<String>, _>("cursor").as_deref() == expected,
             "cursor_conflict"

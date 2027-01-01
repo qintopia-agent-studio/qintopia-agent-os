@@ -2612,7 +2612,7 @@ class QiWeAdapter(BasePlatformAdapter):
             # This one-room read includes the roster. Upload and send replies
             # still have the transport's independent 64 KiB ceiling.
             data = await media_transport.post(
-                http, q.api_url, q.token, json=body, single_result=True, response_limit=ROOM_DETAIL_MAX_BYTES
+                http, q.api_url, q.token, json=body, response_limit=ROOM_DETAIL_MAX_BYTES
             )
         rooms = data.get("roomList")
         if not isinstance(rooms, list) or len(rooms) != 1 or not isinstance(rooms[0], dict):

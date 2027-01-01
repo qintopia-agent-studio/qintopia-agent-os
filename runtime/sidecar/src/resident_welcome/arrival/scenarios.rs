@@ -423,6 +423,44 @@ pub(super) async fn conflicting_receipts() -> Result<()> {
     let confirmed: i64 = sqlx::query_scalar("SELECT count(*) FROM qintopia_agent_os.resident_arrival_parts WHERE case_id=$1 AND status='sent'")
        .bind(case(&f,0)).fetch_one(&f.welcome.pool).await?;
     assert_eq!(confirmed, 2);
+    let conflicting = sqlx::query("INSERT INTO qintopia_identity.source_identity_links(namespace,subject_type,source_ref,person_id,status,evidence_ref,confirmed_by)
+        SELECT namespace,subject_type,'second-account',person_id,'confirmed',gen_random_uuid(),confirmed_by
+        FROM qintopia_identity.source_identity_links WHERE namespace=$1 AND subject_type='qiwe_sender' AND status='confirmed'")
+        .bind(format!("{}/qiwe",f.seed["source"].as_str().unwrap())).execute(&f.welcome.pool).await?;
+    assert_eq!(conflicting.rows_affected(), 1);
+    let unresolved = request(&f, 0, json!({"operation":"context","phase":"formal"})).await?;
+    assert_eq!(unresolved["parts"], json!({"image":"unknown"}));
+    assert!(unresolved.get("member").is_none() && unresolved["basis_hash"].is_null());
+
+    // Explicit non-submission permits only the original pair, even before
+    // rotation and even if the newly selected card is otherwise approved.
+    let f = configured(true).await?;
+    setting(&f, 0, "direct", &["image", "text"], None, 0).await?;
+    event(
+        &f,
+        0,
+        "pms.stay.checked_in",
+        "live",
+        StayState::InHouse,
+        None,
+    )
+    .await?;
+    let original = card(&f, 0, false).await?;
+    let started = request(&f, 0, image_request(&f, 0).await?).await?;
+    assert_eq!(started["status"], "started");
+    request(&f,0,json!({"operation":"finish","phase":"formal","part":"image","attempt":started["attempt"],"outcome":"not_sent"})).await?;
+    // Replacing the image must leave the valid text binding intact, or
+    // the earlier content eligibility check would mask the retry guard.
+    sqlx::query("UPDATE qintopia_agent_os.welcome_artifact_bindings SET revoked_at=clock_timestamp() WHERE artifact_id=$1")
+        .bind(original).execute(&f.welcome.pool).await?;
+    let replacement = card(&f, 0, false).await?;
+    assert_ne!(original, replacement);
+    let changed = image_request(&f, 0).await?;
+    assert_eq!(changed["artifact"], json!(replacement));
+    assert_eq!(
+        request(&f, 0, changed).await.unwrap_err().to_string(),
+        "arrival_phase_conflict"
+    );
 
     // Two different cases do not share a case lock. Concurrent finishes
     // for one channel receipt must still result in a single confirmation.

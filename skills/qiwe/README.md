@@ -884,3 +884,7 @@ newer send outcomes. No live enablement, resend, configuration change or product
 deployment is authorized merely by these tests passing.
 
 二花可单独启用舒适区管理私聊入口。经认证的直接消息绑定到发起人，申请、明确确认和撤权使用居民群提醒自己的授权记录。[管理与回退](../../workflows/comfort-reminder/cron-runbook.md#管理者私聊配置)
+
+### 楼栋成员回读契约
+
+二花办理正式欢迎前通过共用传输读取一个群。请求只传 JSON、认证头和禁止重定向的参数，响应长度上限由传输层消费。房间数量、群标识、账号和群成员唯一性由业务适配器核对。模拟客户端须拒绝未经支持的参数，成员读取不触发投递。

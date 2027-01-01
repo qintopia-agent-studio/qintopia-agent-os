@@ -282,6 +282,22 @@ pub(super) async fn resolve(
             json!({"phase":phase,"snapshot": snapshot, "destination":destination,"parts":parts,"field_hash":row.get::<String,_>("field_hash"),"consent_version":row.get::<i64,_>("consent_version"),"version":row.get::<i64,_>("version")}),
         );
     }
+    // A scoped status read must never turn an unknown send into a request
+    // for fresh membership. Do not expose materials or grant an attempt.
+    if formal
+        && req.operation == "context"
+        && req.attempt.is_none()
+        && parts
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|v| v == "unknown" || v == "sending")
+    {
+        return Ok(json!({"case_ref":case,"phase":phase,"profile":req.profile,
+            "target":destination["target"],"building":snapshot.building,
+            "namespace":destination["namespace"],"conversation":destination["conversation"],
+            "parts":parts,"basis_hash":null}));
+    }
     let member = if formal {
         super::formal::member(tx, &destination).await?
     } else {

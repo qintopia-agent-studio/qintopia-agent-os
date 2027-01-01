@@ -247,7 +247,7 @@ pub(super) async fn check_manual_history(
               -- a different building cannot prove it belonged to another stay.
               ELSE h.part='text' OR h.target=$3 OR NOT EXISTS (SELECT 1 FROM stays WHERE id<>$4)
                 OR (h.part='image' AND (
-                    SELECT bool_and(ab.case_id=$4) FROM qintopia_agent_os.welcome_artifact_bindings ab
+                    SELECT bool_or(ab.case_id=$4) FROM qintopia_agent_os.welcome_artifact_bindings ab
                     JOIN qintopia_agent_os.artifacts a ON a.id=ab.artifact_id
                     JOIN stays ON stays.id=ab.case_id
                     WHERE ab.application_id=$2 AND a.artifact_type='welcome_card'

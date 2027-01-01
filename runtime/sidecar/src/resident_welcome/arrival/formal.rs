@@ -578,8 +578,9 @@ pub(super) async fn begin(
             artifact_id=EXCLUDED.artifact_id,foundation_basis=EXCLUDED.foundation_basis,version=welcome_actions.version+1
         WHERE (welcome_actions.status IN ('prepared','retryable') OR (welcome_actions.status='cancelled' AND $11))
             AND welcome_actions.work_item_id=EXCLUDED.work_item_id
-            AND ($12 OR welcome_actions.execution_epoch=EXCLUDED.execution_epoch OR (
-                welcome_actions.status IN ('retryable','cancelled') AND welcome_actions.execution_epoch<EXCLUDED.execution_epoch
+            AND ($12 OR (welcome_actions.status='prepared' AND welcome_actions.attempt_id IS NULL
+                AND welcome_actions.execution_epoch=EXCLUDED.execution_epoch) OR (
+                welcome_actions.status IN ('retryable','cancelled') AND welcome_actions.execution_epoch<=EXCLUDED.execution_epoch
                 AND welcome_actions.receipt_hash IS NULL AND welcome_actions.foundation_basis ? 'arrival_destination'
                 AND welcome_actions.foundation_basis->'arrival_content'=EXCLUDED.foundation_basis->'arrival_content'))")
         .bind(case).bind(target).bind(part).bind(work).bind(basis["approval_ref"].as_str().map(Uuid::parse_str).transpose()?)

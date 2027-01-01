@@ -24,7 +24,7 @@ class EditorTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 asyncio.run(editor.draft(llm, {**request, "record": "隐私"}))
         self.assertEqual(llm.acomplete.await_count, 2)
-        for extra in ("已经入住", "预计明天入住", "住二楼", "房间三〇一", "电话", "３楼"):
+        for extra in ("已经入住", "预计明天入住", "住二楼", "房间三〇一", "电话", "３楼", "\u202e", "\u200b", "\ue000"):
             llm.acomplete.return_value = SimpleNamespace(text=sample + extra)
             with self.assertRaises(ValueError):
                 asyncio.run(editor.draft(llm, request))

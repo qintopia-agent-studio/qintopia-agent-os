@@ -102,6 +102,8 @@ class SimulatedQiWe:
             return Response({"code": 0, "data": {"cloudUrl": "https://media.example.test/card.png"}})
         body = kwargs["json"]
         if body["method"] == "/room/batchGetRoomDetail":
+            if set(kwargs) != {"json", "headers", "allow_redirects"}:
+                raise TypeError("unexpected_room_query_option")
             chat, = body["params"]["roomIdList"]
             assert body["params"]["guid"] == "simulated-device"
             assert chat in {value["conversation_ref"] for value in self.targets.values()}

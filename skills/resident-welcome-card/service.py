@@ -362,10 +362,21 @@ class WelcomeCardService:
         # An upload receipt is evidence of an already verified
         # attachment. Bind it to the issuing attempt, never a new approval.
         attempt = opened.get("attempt") if args.get("internal_only") or receipt_only else None
-        if not attempt:
-            self.check_current(record, source, authorize)
+        if not receipt_only:
+            try:
+                self.check_current(record, source, authorize)
+            except WelcomeError as error:
+                # The photo can change during the final attachment read without
+                # changing intake fields. Retire only a verified original upload.
+                if not attempt or error.code not in ("source_changed", "consent_required"):
+                    raise
+                pending = journal.read()
+                if not pending or pending["state"] != "submitted" or pending["token"] != found:
+                    raise WelcomeError("attachment_needs_review") from None
+                receipt_only = True
         receipt = {"attempt": attempt} if attempt else {}
         if receipt_only:
+            authorize(record)
             receipt.update(receipt_only=True)
             args = {**args, "field_hash": opened.get("receipt_field_hash") or args["field_hash"],
                     "material": pending["scope"]["material"], "template": pending["scope"]["template"]}
