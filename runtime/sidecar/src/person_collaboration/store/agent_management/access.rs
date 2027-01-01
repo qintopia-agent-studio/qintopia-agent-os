@@ -26,6 +26,7 @@ pub(super) struct Grant {
 
 pub(super) struct Group {
     pub binding: Uuid,
+    pub space: Uuid,
     pub version: i64,
     pub name: String,
     pub scope: String,
@@ -33,9 +34,20 @@ pub(super) struct Group {
     pub grants: Vec<Grant>,
 }
 
+struct Registration<'a> {
+    tenant: &'a str,
+    identity_namespace: &'a str,
+    gateway: &'a Gateway,
+    now: DateTime<Utc>,
+    actor_hash: Option<&'a str>,
+}
+
+#[derive(Default)]
 pub(super) struct Access {
     pub actor: Option<Actor>,
     pub member: Option<Uuid>,
+    pub member_person: Option<Uuid>,
+    pub issuer: Option<Uuid>,
     pub owner: bool,
     pub applications: Vec<Member>,
     pub groups: Vec<Group>,
@@ -58,14 +70,8 @@ impl Access {
             .bind(&store.tenant).bind(&g.key).bind(g.version).bind(&g.source)
             .bind(&g.namespace).bind(&turn.sender).fetch_optional(&mut **tx).await?;
         let mut access = Self {
-            actor: None,
-            member: None,
-            owner: false,
-            applications: vec![],
-            groups: vec![],
             simulated: !store.is_live(),
-            pending: None,
-            link: None,
+            ..Self::default()
         };
         let Some(link) = link else { return Ok(access) };
         access.link = Some((link.get("id"), link.get("version")));
@@ -98,7 +104,82 @@ impl Access {
         let Some(application) = application else {
             return Ok(access);
         };
-        let policy = store.policy(tx, turn.now).await?;
+        access
+            .registered(
+                tx,
+                application,
+                Registration {
+                    tenant: &store.tenant,
+                    identity_namespace: &store.identity_namespace,
+                    gateway: g,
+                    now: turn.now,
+                    actor_hash: Some(&turn.actor_hash),
+                },
+            )
+            .await
+    }
+
+    // Reuse live identity, appointment and scope checks without constructing a
+    // private session or requiring a management tool on the scheduled worker.
+    #[cfg(any(
+        feature = "qiwe-staging-adapter",
+        feature = "qiwe-production-adapter",
+        all(test, feature = "postgres-integration-tests")
+    ))]
+    pub(super) async fn for_news_execution(
+        tx: &mut Tx<'_>,
+        tenant: &str,
+        application: Uuid,
+    ) -> Result<Self> {
+        let row = sqlx::query(
+            "SELECT t.identity_namespace,t.mode,r.gateway_key,r.source_hash,clock_timestamp() AS at_time
+             FROM qintopia_agent_os.collaboration_tenants t
+             JOIN qintopia_agent_os.agent_management_requests r ON r.tenant_key=t.tenant_key
+             WHERE t.tenant_key=$1 AND t.initialized AND r.id=$2 AND r.revoked_at IS NULL
+               AND r.verified_by IS NOT NULL FOR SHARE OF t,r")
+            .bind(tenant).bind(application).fetch_optional(&mut **tx).await?
+            .context("management_scope_denied")?;
+        let simulated = crate::daily_news::simulated();
+        ensure!(
+            row.get::<String, _>("mode") == if simulated { "synthetic" } else { "live" },
+            "management_scope_denied"
+        );
+        let gateway =
+            Gateway::load(tx, tenant, row.get("gateway_key"), row.get("source_hash")).await?;
+        ensure!(gateway.agent_active, "management_scope_denied");
+        Self {
+            simulated,
+            ..Self::default()
+        }
+        .registered(
+            tx,
+            application,
+            Registration {
+                tenant,
+                identity_namespace: row.get("identity_namespace"),
+                gateway: &gateway,
+                now: row.get("at_time"),
+                actor_hash: None,
+            },
+        )
+        .await
+    }
+
+    async fn registered(
+        mut self,
+        tx: &mut Tx<'_>,
+        application: Uuid,
+        source: Registration<'_>,
+    ) -> Result<Self> {
+        let Registration {
+            tenant,
+            identity_namespace,
+            gateway: g,
+            now,
+            actor_hash,
+        } = source;
+        let policy =
+            super::super::foundation::load_policy(tx, tenant, identity_namespace, now).await?;
         let members = sqlx::query(
             "SELECT r.id,r.person_id,coalesce(nullif(p.preferred_name,''),p.display_name) AS label,
                     a.scope_id AS owner_scope
@@ -123,28 +204,30 @@ impl Access {
                AND NOT EXISTS (SELECT 1 FROM qintopia_agent_os.collaboration_ledger e
                     WHERE e.tenant_key=$1 AND e.kind='person' AND e.object_ref=r.person_id::text AND e.status<>'active')
              ORDER BY r.id FOR SHARE OF r,l,p")
-            .bind(&store.tenant).bind(&g.key).bind(g.version).bind(&g.source).bind(&g.namespace)
-            .bind(turn.now).bind(&store.identity_namespace).fetch_all(&mut **tx).await?
+            .bind(tenant).bind(&g.key).bind(g.version).bind(&g.source).bind(&g.namespace)
+            .bind(now).bind(identity_namespace).fetch_all(&mut **tx).await?
             .iter().map(|r| Member {id:r.get("id"),person:r.get("person_id"),name:r.get("label"),owner_scope:r.get("owner_scope")})
             .collect::<Vec<_>>();
         let Some(current) = members.iter().find(|m| m.id == application) else {
-            return Ok(access);
+            return Ok(self);
         };
-        access.member = Some(current.id);
-        access.pending = None;
+        self.member = Some(current.id);
+        self.member_person = Some(current.person);
+        self.pending = None;
         let Some(owner) = members.iter().find(|m| m.owner_scope.is_some()) else {
-            return Ok(access);
+            return Ok(self);
         };
         let owner_scope = owner.owner_scope.context("management_denied")?;
         if !policy.in_scope(g.scope, owner_scope, true) {
-            return Ok(access);
+            return Ok(self);
         }
-        access.owner = current.id == owner.id;
+        self.owner = current.id == owner.id;
+        self.issuer = Some(owner.id);
 
         // A scope can contain several rooms. Always intersect with an exact,
         // unambiguous active binding and the original issuer's current authority.
         let rows = sqlx::query(
-            "SELECT b.id,b.scope_id,b.version,c.display_name,s.label AS scope_label,d.id AS grant_id,d.recipient,
+            "SELECT b.id,b.conversation_id,b.scope_id,b.version,c.display_name,s.label AS scope_label,d.id AS grant_id,d.recipient,
                     d.capability,d.actions,d.expires_at
              FROM qintopia_agent_os.collaboration_scope_bindings b
              JOIN qintopia_agent_os.collaboration_scopes s ON s.id=b.scope_id AND s.tenant_key=b.tenant_key
@@ -154,7 +237,7 @@ impl Access {
              LEFT JOIN qintopia_agent_os.agent_management_grants d ON d.tenant_key=b.tenant_key
                AND d.binding_id=b.id AND d.binding_version=b.version AND d.revoked_at IS NULL
                AND d.issuer=$2 AND (d.expires_at IS NULL OR d.expires_at>$3)
-               AND ($4 OR d.recipient=$5) AND ($6 OR d.capability='group_operations')
+               AND ($4 OR d.recipient=$5) AND (d.capability='group_operations' OR ($6 AND d.capability='broadcast_plan') OR ($7 AND d.capability='daily_news'))
              WHERE b.tenant_key=$1 AND b.revoked_at IS NULL
                AND NOT EXISTS (SELECT 1 FROM qintopia_agent_os.collaboration_ledger ledger
                  WHERE ledger.tenant_key=b.tenant_key AND ledger.kind='group'
@@ -162,29 +245,33 @@ impl Access {
                AND NOT EXISTS (SELECT 1 FROM qintopia_agent_os.collaboration_scope_bindings x
                  WHERE x.tenant_key=$1 AND x.conversation_id=b.conversation_id AND x.id<>b.id AND x.revoked_at IS NULL)
              ORDER BY c.display_name,b.id,d.id FOR SHARE OF b,c,s")
-            .bind(&store.tenant).bind(owner.id).bind(turn.now).bind(access.owner).bind(current.id)
-            .bind(access.simulated).fetch_all(&mut **tx).await?;
+            .bind(tenant).bind(owner.id).bind(now).bind(self.owner).bind(current.id)
+            .bind(self.simulated).bind(actor_hash.is_none() || crate::daily_news::management_enabled()).fetch_all(&mut **tx).await?;
         for row in rows {
             let binding: Uuid = row.get("id");
             if !policy.in_scope(row.get("scope_id"), g.scope, true) {
                 continue;
             }
             let version = row.get("version");
-            if access
+            if self
                 .groups
                 .last()
                 .is_none_or(|group| group.binding != binding)
             {
-                access.groups.push(Group {
+                self.groups.push(Group {
                     binding,
+                    space: row.get("conversation_id"),
                     version,
                     name: row.get("display_name"),
                     scope: row.get("scope_label"),
-                    choice: format!(
-                        "group-{}",
-                        &digest(format!("{}:{binding}:{version}", turn.actor_hash).as_bytes())
-                            [..16]
-                    ),
+                    choice: actor_hash
+                        .map(|hash| {
+                            format!(
+                                "group-{}",
+                                &digest(format!("{hash}:{binding}:{version}").as_bytes())[..16]
+                            )
+                        })
+                        .unwrap_or_default(),
                     grants: vec![],
                 });
             }
@@ -193,8 +280,7 @@ impl Access {
                 if members.iter().any(|m| {
                     m.id == recipient && m.owner_scope.is_none() && m.person != owner.person
                 }) {
-                    access
-                        .groups
+                    self.groups
                         .last_mut()
                         .context("management_denied")?
                         .grants
@@ -208,15 +294,15 @@ impl Access {
                 }
             }
         }
-        if access.owner {
-            access.applications = members
+        if self.owner {
+            self.applications = members
                 .into_iter()
                 .filter(|m| m.owner_scope.is_none())
                 .collect();
         } else {
-            access.groups.retain(|group| !group.grants.is_empty());
+            self.groups.retain(|group| !group.grants.is_empty());
         }
-        Ok(access)
+        Ok(self)
     }
 
     pub fn group(&self, target: &str) -> Result<&Group> {
@@ -254,6 +340,11 @@ impl Access {
     fn summary(&self, group: &Group) -> Value {
         let rights = if self.owner {
             let mut rights = json!({"group_operations":["view","history"]});
+            if crate::daily_news::management_enabled() {
+                let mut actions = crate::daily_news::RIGHTS.to_vec();
+                actions.extend(crate::daily_news::PUBLICATION_ACTIONS);
+                rights["daily_news"] = json!(actions);
+            }
             if self.simulated {
                 rights["broadcast_plan"] = json!(["view", "change_time", "pause", "resume"]);
             }
@@ -350,7 +441,7 @@ impl Access {
                           'confirmed_at',confirmed_at,'simulated',result->'simulated')
                      FROM qintopia_agent_os.agent_management_proposals
                      WHERE tenant_key=$1 AND change->>'binding'=$2 AND change->>'binding_version'=$3
-                       AND confirmed_at IS NOT NULL AND ($4 OR change->>'action'<>'plan')
+                       AND confirmed_at IS NOT NULL AND change->>'action'<>'news' AND ($4 OR change->>'action'<>'plan')
                      ORDER BY confirmed_at DESC LIMIT 1",
                 )
                 .bind(&store.tenant)

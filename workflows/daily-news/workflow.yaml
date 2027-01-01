@@ -1,0 +1,30 @@
+id: workflows/daily-news
+type: workflow
+name: Daily News
+owner: PatrickLiveCool
+status: draft
+risk_level: high
+description: Governed scheduled external news for authorized group plans.
+source:
+  path: runtime/sidecar/src/space_automation_execution.rs
+  reference: daily-news-v1
+  disposition: adopt
+production_boundary:
+  external_sends: true
+  database_writes: true
+  runtime_profile: false
+  secrets: true
+validation:
+  commands:
+    - pnpm registry:check
+    - pnpm test:sidecar daily_news
+dependencies:
+  - runtime/sidecar
+  - skills/daily-news
+  - skills/person-foundation
+  - skills/qiwe
+tags:
+  - workflow
+  - daily-news
+next_actions:
+  - Keep disabled pending supplier, model, approval and real group acceptance.

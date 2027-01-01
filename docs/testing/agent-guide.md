@@ -110,6 +110,10 @@ macOS 同跑制品预检和入住预告时，可先在当前终端执行
 在 macOS 运行前核对 Rust 1.96、项目指定 pnpm、Python 3.12 与 Allure 所需的 Java
 17 路径；系统 Python 3.9 不能替代 QiWe 测试所需的新版解释器。
 
+macOS 的排房用例返回
+`host_result_unconfirmed`，或部署包模拟检查拒绝可写父目录时，先核对临时目录。确认系统分配的用户临时目录归当前用户独占、各级父目录可信，再在本次测试进程使用
+`TMPDIR="$(cd "$TMPDIR" && pwd -P)" pnpm check:pr:auto`。保留一次性测试库的显式设置。不要放开权限或将临时根目录切到共享可写目录。见[每日新闻本机验收](../reports/2026-12-26-daily-news-local.md)。
+
 设置 `QINTOPIA_MANAGEMENT_UI_TEST_DATABASE_URL`
 后，既有完整管理 HTTP 场景也会使用该角色，不只是联系人查询。
 

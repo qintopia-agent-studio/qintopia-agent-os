@@ -5,6 +5,7 @@ use crate::person_collaboration::{
     foundation_server::{broker_invoke, parse_broker_request},
     store::StoreMode,
 };
+mod daily_news;
 const GATEWAY: &str = "synthetic-qiwe-one";
 const OWNER: &str = "sim-owner";
 const PEER: &str = "sim-peer";
@@ -65,11 +66,24 @@ impl Scenario {
     }
 
     async fn message(&self, sender: &str, text: &str) -> Result<String> {
+        self.message_with_reference(sender, text, None).await
+    }
+
+    async fn message_with_reference(
+        &self,
+        sender: &str,
+        text: &str,
+        reference: Option<&str>,
+    ) -> Result<String> {
         let event = Uuid::new_v4().to_string();
         let sent = Utc::now();
-        let payload = json!({"data":{"cmd":15000,"timestamp":sent.timestamp(),"senderId":sender,"userId":"sim-receiver",
+        let mut payload = json!({"data":{"cmd":15000,"timestamp":sent.timestamp(),"senderId":sender,"userId":"sim-receiver",
             "guid":"sim-device","fromRoomId":0,"msgUniqueIdentifier":event,
             "msgData":{"content":text},"senderName":"相同昵称","msgType":2}});
+        if let Some(id) = reference {
+            payload["data"]["msgData"]["reply"] =
+                json!({"msgId":id,"userId":"sim-receiver","msgType":0});
+        }
         let raw:Uuid=sqlx::query_scalar("INSERT INTO qintopia_messages.raw_events
             (event_id,source,subject,received_at,payload,ingress_auth_verified)
             VALUES($1,'qiwe','qintopia.qiwe.raw.authenticated',clock_timestamp(),$2,true) RETURNING id")
