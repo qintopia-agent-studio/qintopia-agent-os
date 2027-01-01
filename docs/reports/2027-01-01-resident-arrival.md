@@ -3,6 +3,12 @@
 从主线 `dd8ef5c8` 提取
 [原业务实现及回归依据](https://github.com/qintopia-agent-studio/qintopia-agent-os/pull/818)。
 
+## 接收入口与代次复核
+
+共享入口整页检查来源，空页也不能推进正式游标。即使订单版本不变，沿用签到前仍比对该事件原工作记录的执行代次。Green
+PMS 的 `058_integration_events.sql` 将换房 `MOVE_UNIT` 映射为
+`pms.stay.arrangement_changed`。正常计价变更与换房分开验证，不能把换房当作普通上下文更新。
+
 ## 交付与验收约定
 
 1. R1 保留 Green

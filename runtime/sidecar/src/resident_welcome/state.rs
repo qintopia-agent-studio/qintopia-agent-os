@@ -382,6 +382,27 @@ impl Store {
                 }
             }
         }
+        // A readback or delayed claim may refer to an earlier activation even
+        // at the same PMS revision. Check the event's original intake, never
+        // infer its epoch from the worker currently handling the order.
+        if let Some(proof) = check_in.as_ref().or(pending.as_ref()) {
+            let current = sqlx::query(
+                "SELECT 1 FROM qintopia_agent_os.welcome_inbox i
+                 JOIN qintopia_agent_os.work_items w ON w.id=i.work_item_id
+                 JOIN qintopia_agent_os.welcome_sources s USING (source_instance,property_id)
+                 WHERE i.source_instance=$1 AND i.property_id=$2 AND i.event_id=$3
+                   AND w.metadata->>'arrival_epoch'=s.execution_epoch::text FOR SHARE OF s",
+            )
+            .bind(&snapshot.source)
+            .bind(&snapshot.property)
+            .bind(proof["event"].as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
+            if current.is_none() {
+                check_in = None;
+                pending = None;
+            }
+        }
         if let (Some(claim), Some(proof)) = (claim, pending.as_ref()) {
             if continuous_check_in(&mut tx, snapshot, claim, proof).await? {
                 check_in = pending.take();
