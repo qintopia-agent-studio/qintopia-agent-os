@@ -1148,6 +1148,106 @@ async fn postgres_space_control_plane_is_versioned_authorized_and_isolated() {
     .await
     .expect("read exhausted proposal status");
     assert_eq!(attempts_status["confirmation"]["attempts_remaining"], 0);
+    // Same public entrypoints, different input and no template or real transport.
+    assert_count_recipe(&pool, owner_id, &owner_user, &suffix, &dispatcher_options).await;
+}
+
+async fn assert_count_recipe(
+    pool: &PgPool,
+    owner: Uuid,
+    user: &str,
+    suffix: &str,
+    options: &DispatcherOptions,
+) {
+    use crate::qiwe_text_send::SendOutcome;
+    let capability = format!("erhua.demo_count_{suffix}");
+    sqlx::query(r#"INSERT INTO qintopia_agent_os.capabilities
+        (capability_key,provider_agent,display_name,allowed_callers,allowed_work_item_types,metadata)
+        VALUES ($1,'erhua','模拟待办',ARRAY['system'],ARRAY['space_automation_run'],
+        '{"space_invocable":true,"space_scope_binding":"work_item_space_id","invocation_boundary":"erhua.execute_space_business","space_execution_recipe":"demo_count"}')"#)
+        .bind(&capability).execute(pool).await.unwrap();
+    for (case, count, expected, outcome) in [
+        ("empty", 0, "space_automation_no_content", "not_sent"),
+        ("failure", 101, "demo_count_unavailable", "not_sent"),
+        ("send", 3, "space_automation_qiwe_text_sent", "sent"),
+        (
+            "unknown",
+            3,
+            "space_automation_qiwe_send_ambiguous",
+            "unknown",
+        ),
+        (
+            "revoke",
+            3,
+            "space_automation_authorization_revoked_before_send",
+            "not_sent",
+        ),
+    ] {
+        let chat = format!("demo-{case}-{suffix}");
+        let key = format!("demo_{case}_{suffix}");
+        seed_channel_identity(pool, owner, user, &chat).await;
+        let mut intent = deterministic_schedule_intent("active", &key, "space_admin_confirmation");
+        let changes = &mut intent["changes"];
+        changes[0]["policy_config"]["capability_grants"] = json!([capability]);
+        changes[1]["definition"] = json!({"capability_key":capability,"input":{"count":count}});
+        changes[1]["allowed_capabilities"] = json!([capability]);
+        prepare_and_confirm(pool, session(&chat, user, &key), intent).await;
+        let now = Utc.with_ymd_and_hms(2026, 8, 14, 1, 5, 0).unwrap();
+        let automation: Uuid = sqlx::query_scalar(
+            "UPDATE qintopia_agent_os.automation_definition_versions SET next_run_at=$1
+              WHERE definition_key=$2 AND status='active' RETURNING id",
+        )
+        .bind(now)
+        .bind(&key)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        automation_dispatcher::dispatch_once_for_integration_test(pool, now, options)
+            .await
+            .unwrap();
+        let id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM qintopia_agent_os.work_items
+             WHERE payload->>'automation_definition_id'=$1",
+        )
+        .bind(automation.to_string())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let mut calls = 0;
+        let status = space_automation_execution::simulate_scheduled_text(
+            pool,
+            id,
+            case == "revoke",
+            |room, text| {
+                calls += 1;
+                assert_eq!(room, chat);
+                assert_eq!(text, "待办 3 项");
+                match case {
+                    "send" => SendOutcome::Sent {
+                        response_summary: json!({"simulated":true}),
+                    },
+                    "unknown" => SendOutcome::Ambiguous {
+                        failure_code: "simulated_timeout",
+                        response_summary: None,
+                    },
+                    _ => panic!("unexpected external handoff"),
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, expected);
+        assert_eq!(calls, i32::from(matches!(case, "send" | "unknown")));
+        let saved: String = sqlx::query_scalar(
+            "SELECT metadata#>>'{space_automation_execution,external_send_outcome}'
+             FROM qintopia_agent_os.work_items WHERE id=$1 AND attempts=1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(saved, outcome);
+    }
 }
 
 #[tokio::test]

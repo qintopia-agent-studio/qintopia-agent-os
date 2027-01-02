@@ -1793,17 +1793,9 @@ fn validate_active_approval_policy_contract(
     approval_policy: &str,
 ) -> Result<()> {
     match execution_mode {
-        "deterministic" => match deterministic_recipe
+        "deterministic" => deterministic_recipe
             .context("active deterministic automation has no registered execution recipe")?
-        {
-            crate::space_capability_recipe::RegisteredRecipe::QiweTextTemplateV1 => {
-                if approval_policy != "space_admin_confirmation" {
-                    bail!(
-                        "active qiwe_text_template_v1 automation requires space_admin_confirmation"
-                    );
-                }
-            }
-        },
+            .validate_approval(approval_policy)?,
         "agent_turn" => {
             if !matches!(approval_policy, "none" | "space_admin_confirmation") {
                 bail!("active agent_turn automation has an unsupported per-run approval policy");
@@ -6207,18 +6199,18 @@ mod tests {
 
     #[test]
     fn active_runtime_contract_accepts_only_executable_approval_policies() {
-        use crate::space_capability_recipe::RegisteredRecipe;
+        use crate::space_capability_recipe::TEMPLATE;
 
         validate_active_approval_policy_contract(
             "deterministic",
-            Some(RegisteredRecipe::QiweTextTemplateV1),
+            Some(TEMPLATE),
             "space_admin_confirmation",
         )
         .expect("confirmed QiWe template is executable");
         for approval_policy in ["none", "before_external_use", "human_final_confirmation"] {
             assert!(validate_active_approval_policy_contract(
                 "deterministic",
-                Some(RegisteredRecipe::QiweTextTemplateV1),
+                Some(TEMPLATE),
                 approval_policy,
             )
             .is_err());
