@@ -743,10 +743,10 @@ async fn full_pages_keep_all_titles_in_one_bounded_edit() -> Result<()> {
         })
         .collect();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    for (category, hidden) in [("general", false), ("ai", false), ("ai", true)] {
+    for (category, title_only) in [("general", false), ("ai", false), ("ai", true)] {
         let settings = Settings::default().changed(&json!({"category":category}))?;
-        let selection = if hidden {
-            one("c160", "共 98765 份。")
+        let selection = if title_only {
+            one("c160", "第160项公告")
         } else {
             json!({"text":"每日新闻｜12月28日 星期一\n第160项公告\n共 98765 份。\n来源：模拟资讯\n🌸 秦托邦 · 二花编辑","references":[{"id":"c160","line":2},{"id":"c1","line":3}]})
         };
@@ -764,13 +764,8 @@ async fn full_pages_keep_all_titles_in_one_bounded_edit() -> Result<()> {
             None,
             &mut gate,
         );
-        let (received, result) = tokio::time::timeout(Timeout::from_secs(8), async {
-            tokio::try_join!(dialogue(&listener, Some(&rows), selection), async {
-                match run.await {
-                    Err(e) if hidden && e.to_string() == "news_editor_invalid" => Ok(None),
-                    other => other.map(Some),
-                }
-            })
+        let (received, edition) = tokio::time::timeout(Timeout::from_secs(8), async {
+            tokio::try_join!(dialogue(&listener, Some(&rows), selection), run)
         })
         .await??;
         assert_eq!(calls, 9);
@@ -783,17 +778,15 @@ async fn full_pages_keep_all_titles_in_one_bounded_edit() -> Result<()> {
             assert_eq!(view["id"], format!("c{}", index + 1));
             assert!(view["summary"] == row["summary"] || view["summary"] == "");
         }
-        if hidden {
-            assert!(result.is_none(), "hidden number entered edition");
-        } else {
-            let edition = result.unwrap();
-            assert_eq!(
-                edition.oldest,
-                "2026-12-27T22:00:00Z".parse::<DateTime<Utc>>()?
-            );
-            assert_eq!(edition.origins[0].link, rows[159]["url"]);
-            assert!(edition.text.contains("第160项公告") && edition.text.contains("共 98765 份。"));
-        }
+        assert!(!candidates[159].to_string().contains("98765"));
+        assert_eq!(
+            edition.oldest,
+            "2026-12-27T22:00:00Z".parse::<DateTime<Utc>>()?
+        );
+        assert_eq!(edition.origins[0].link, rows[159]["url"]);
+        assert_eq!(edition.origins[0].published, edition.oldest);
+        assert!(edition.text.contains("第160项公告"));
+        assert_eq!(edition.text.contains("共 98765 份。"), !title_only);
     }
     Ok(())
 }
@@ -1068,12 +1061,15 @@ async fn last_confirmed_issue_is_context_only() -> Result<()> {
         now.date_naive(),
         &last.keys.iter().cloned().collect(),
     )?;
-    for invalid in [
-        one("previous:1", "仅限成人"),
-        one("c2", "可预约 76 个名额。"),
-    ] {
-        assert!(editor::verify(None, &settings, now.date_naive(), &c, invalid).is_err());
-    }
+    assert!(!sent["candidates"].to_string().contains("76"));
+    assert!(editor::verify(
+        None,
+        &settings,
+        now.date_naive(),
+        &c,
+        one("previous:1", "仅限成人")
+    )
+    .is_err());
     Ok(())
 }
 

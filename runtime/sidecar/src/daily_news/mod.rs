@@ -178,6 +178,7 @@ pub(crate) struct Attribution {
     pub title: String,
     pub source: String,
     pub link: String,
+    pub published: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]

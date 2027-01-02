@@ -386,14 +386,14 @@
         },
         {
           "id": "daily-news/numbers",
-          "name": "摘要数字仅引用本条材料",
+          "name": "数字材料原样提供与分组引用留证",
           "aliases": [],
           "executor": "cargo",
           "target": {
             "path": "runtime/sidecar/src/daily_news/tests.rs",
             "manifest": "runtime/sidecar/Cargo.toml",
             "features": [],
-            "filter": "daily_news::tests::numbers_belong_to_the_selected_record",
+            "filter": "daily_news::tests::number_material_and_grouped_references",
             "args": ["--", "--exact"],
             "count_strategy": "cargo"
           },
@@ -401,7 +401,7 @@
           "timeout_seconds": 600,
           "required": true,
           "boundary": {
-            "real": ["摘要数字仅引用本条材料"],
+            "real": ["数字材料原样提供与分组引用留证"],
             "simulated": ["本地新闻和配置数据"]
           }
         },
