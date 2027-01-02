@@ -6,6 +6,47 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 repository uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) when packages
 become versioned.
 
+## [0.3.29](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.28...v0.3.29) (2027-01-02)
+
+
+### Features
+
+* **daily-news:** 支持可配置新闻来源、筛选与离线成稿 ([#829](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/829)) ([62f833a](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/62f833afeb6d2641a4ac86bd7f6dea57fe4b4ea6))
+* **erhua:** add verified private management through QiWe ([#814](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/814)) ([a1e6b6b](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/a1e6b6bade755fcd654cdb21579097603a8f49cd))
+* **person-foundation:** 支持私聊引用确认与每日新闻权限委派 ([#837](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/837)) ([e706217](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/e706217ae80396d59f5cfff9a1dc86dfb59c72be))
+* **qiwe:** share text protocol evidence across Python and Rust ([#826](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/826)) ([9c8a151](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/9c8a151beb85c9cada2e5f0357c988ff814d8fa0))
+* **welcome:** 修复四老师企微连接争用并支持内部自动发卡和人工索卡 ([#813](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/813)) ([1cdc55d](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/1cdc55d07d224c8a95c5de71022df4cd09c71fdb))
+
+
+### Bug Fixes
+
+* **qiwe:** unify gateway and worker text delivery evidence ([#827](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/827)) ([b33fd4b](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/b33fd4bcc479b9450265b23f0eb7b00392f3b1a7))
+
+
+### Refactoring
+
+* **qiwe:** share text receipts across handoff, image intros and notifications ([#828](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/828)) ([dd8ef5c](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/dd8ef5c82d05790866173e5c20365e79816996ea))
+
+
+### CI / Deployment
+
+* expand review coverage and isolate comment runs ([#819](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/819)) ([9612379](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/9612379d63d044e15b296d68972bb11f0672d48f))
+* speed up business tests with verified PostgreSQL templates ([#820](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/820)) ([6dd4a43](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/6dd4a4343ef348632d7d7c8862ab37d277c9e783))
+* validate PR descriptions early and select independent test suites ([#821](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/821)) ([b5e0b0a](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/b5e0b0a4d2915ecf17be9c7a187a2f7f80e1df2c))
+
+
+### Documentation
+
+* **architecture:** 统一三层架构与十项公共基础设施的职责边界 ([#838](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/838)) ([83eb0c8](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/83eb0c802b8e1277c0768712524b10b682f49b54))
+* **engineering:** establish capability development standard v1 ([#811](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/811)) ([5d840eb](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/5d840ebe5a9f713a59df821b37731555848b6fd2))
+* **engineering:** 明确主管理员统一管理原则 ([#816](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/816)) ([6bf1d47](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/6bf1d472a8eb944cd93d53272fa353e1454b339e))
+* **engineering:** 明确最小必要复杂度原则并调整 PR-Agent 评审提示词 ([#836](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/836)) ([7bd5e32](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/7bd5e323b6595ab9fdf1483ae2457547fbdebb74))
+
+
+### Maintenance
+
+* **pr-agent:** use compatible sampling for GPT-6.2 Sol reviews ([#815](https://github.com/qintopia-agent-studio/qintopia-agent-os/issues/815)) ([c928b36](https://github.com/qintopia-agent-studio/qintopia-agent-os/commit/c928b360dfd3d2c9b7954cb93b700989c120e902))
+
 ## [0.3.28](https://github.com/qintopia-agent-studio/qintopia-agent-os/compare/v0.3.27...v0.3.28) (2026-12-25)
 
 
