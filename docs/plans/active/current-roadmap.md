@@ -125,8 +125,8 @@ unless correcting historical evidence.
 ## Active Directions
 
 1. Hermes cron source of truth
-   - Recurring Hermes Profile timers live in Hermes cron. Schedule or script changes
-     require registry review.
+   - Recurring Hermes Profile timers follow the
+     [Hermes Cron change rules](../../operations/hermes-cron-source-of-truth.md#rule).
      [Space automation](../../operations/space-automation-runtime-production-runbook.md)
      owns its own plans. For Hermes jobs, the repository keeps sanitized declarations
      plus a copy-based snapshot sync for version history.
