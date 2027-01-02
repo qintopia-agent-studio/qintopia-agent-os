@@ -24,6 +24,7 @@ async fn same_profile_through_broker() -> Result<()> {
         return Ok(());
     }
     enable_fixture();
+    env::set_var("QINTOPIA_ERHUA_DAILY_NEWS_MANAGEMENT", "1");
     let s = Scenario::new().await?;
     s.enroll(OWNER, true).await?;
     s.enroll(PEER, false).await?;
@@ -77,6 +78,8 @@ async fn same_profile_through_broker() -> Result<()> {
         .env_clear()
         .env("PATH", env::var("PATH")?)
         .env("HOME", root.path())
+        .env("HERMES_HOME", root.path().join(".hermes/profiles/erhua"))
+        .env("QINTOPIA_ERHUA_DAILY_NEWS_MANAGEMENT", "1")
         .env("QINTOPIA_FOUNDATION_LOCAL_ENABLE", "1")
         .env("QINTOPIA_PROFILE_ID", "erhua")
         .env("QINTOPIA_FOUNDATION_SOCKET", &path)
@@ -91,11 +94,17 @@ async fn same_profile_through_broker() -> Result<()> {
     let mut turns = 0;
     for line in BufReader::new(client.stdout.take().unwrap()).lines() {
         let [raw, message]: [Value; 2] = serde_json::from_str(&line?)?;
-        let mut raw = RawQiweEvent::from_value(raw)?;
-        assert!(!raw.ingress_auth_verified);
-        // Only the protected subject establishes this fact on actual NATS.
-        raw.ingress_auth_verified = true;
-        crate::db::persist_raw_event(&pool, "qintopia.qiwe.raw.authenticated", &raw).await?;
+        let bytes = serde_json::to_vec(&raw)?;
+        assert!(!RawQiweEvent::from_slice(&bytes)?.ingress_auth_verified);
+        let (raw, turn) = RawQiweEvent::from_ingress_slice(&bytes, true)?;
+        ensure!(turn.is_some(), "missing authenticated private turn");
+        crate::db::persist_raw_event_with_management_turn(
+            &pool,
+            "qintopia.qiwe.raw.authenticated",
+            &raw,
+            turn,
+        )
+        .await?;
         let message = NormalizedMessageEvent::from_value(message)?;
         let id = crate::db::persist_message(&pool, "qintopia.qiwe.message", &message).await?;
         // The channel writer defaults to qintopia. Scope this unique fixture

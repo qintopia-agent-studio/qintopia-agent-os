@@ -70,7 +70,14 @@ pub(super) fn formal_route(path: &str) -> bool {
     )
 }
 
+const MANAGEMENT_DELIVERY: &str = "person_foundation_management_delivery";
+
 fn erhua_tool_allowed(operation: &str, tool: &str) -> bool {
+    if operation == MANAGEMENT_DELIVERY {
+        return tool == "management_prepare"
+            && super::store::agent_management::mounted(tool)
+            && super::store::agent_management::news_enabled();
+    }
     operation == "person_foundation_tool"
         && (super::store::agent_management::mounted(tool)
             || matches!(
@@ -1648,6 +1655,23 @@ pub(super) async fn broker_invoke(
                 },
             "agent_tool_denied"
         );
+    }
+    // Transport acknowledgement, never a model-callable management action.
+    if r.operation == MANAGEMENT_DELIVERY {
+        ensure!(
+            r.schema_version == 1
+                && profile == "erhua"
+                && r.agent == profile
+                && erhua_tool_allowed(&r.operation, &r.tool),
+            "agent_tool_denied"
+        );
+        return super::store::agent_management::record_management_delivery(
+            store,
+            gateway,
+            &r.trusted_context,
+            r.arguments,
+        )
+        .await;
     }
     ensure!(
         matches!(

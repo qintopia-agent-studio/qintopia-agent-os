@@ -154,7 +154,7 @@ impl Access {
              LEFT JOIN qintopia_agent_os.agent_management_grants d ON d.tenant_key=b.tenant_key
                AND d.binding_id=b.id AND d.binding_version=b.version AND d.revoked_at IS NULL
                AND d.issuer=$2 AND (d.expires_at IS NULL OR d.expires_at>$3)
-               AND ($4 OR d.recipient=$5) AND ($6 OR d.capability='group_operations')
+               AND ($4 OR d.recipient=$5) AND (d.capability='group_operations' OR ($6 AND d.capability='broadcast_plan') OR ($7 AND d.capability='daily_news'))
              WHERE b.tenant_key=$1 AND b.revoked_at IS NULL
                AND NOT EXISTS (SELECT 1 FROM qintopia_agent_os.collaboration_ledger ledger
                  WHERE ledger.tenant_key=b.tenant_key AND ledger.kind='group'
@@ -163,7 +163,7 @@ impl Access {
                  WHERE x.tenant_key=$1 AND x.conversation_id=b.conversation_id AND x.id<>b.id AND x.revoked_at IS NULL)
              ORDER BY c.display_name,b.id,d.id FOR SHARE OF b,c,s")
             .bind(&store.tenant).bind(owner.id).bind(turn.now).bind(access.owner).bind(current.id)
-            .bind(access.simulated).fetch_all(&mut **tx).await?;
+            .bind(access.simulated).bind(news_enabled()).fetch_all(&mut **tx).await?;
         for row in rows {
             let binding: Uuid = row.get("id");
             if !policy.in_scope(row.get("scope_id"), g.scope, true) {
@@ -254,6 +254,9 @@ impl Access {
     fn summary(&self, group: &Group) -> Value {
         let rights = if self.owner {
             let mut rights = json!({"group_operations":["view","history"]});
+            if news_enabled() {
+                rights["daily_news"] = json!(delegation::ACTIONS);
+            }
             if self.simulated {
                 rights["broadcast_plan"] = json!(["view", "change_time", "pause", "resume"]);
             }

@@ -27,7 +27,9 @@ pub(super) enum Action {
         #[serde(skip_serializing_if = "Option::is_none")]
         time: Option<String>,
     },
-    CheckReply {},
+    CheckReply {
+        receipt: Option<Uuid>,
+    },
 }
 
 fn tool_for(action: &Action) -> &'static str {
@@ -40,6 +42,7 @@ fn tool_for(action: &Action) -> &'static str {
 struct Proposal {
     change: Value,
     preview: Value,
+    display: Option<String>,
 }
 
 impl Proposal {
@@ -65,7 +68,23 @@ impl Proposal {
             }
         }
         change["intent"] = intent;
-        Ok(Self { change, preview })
+        Ok(Self {
+            change,
+            preview,
+            display: None,
+        })
+    }
+
+    fn delegation(mut self, access: &Access) -> Result<Self> {
+        if self.change["intent"]["capability"] == "daily_news"
+            || self.change["before"]["capability"] == "daily_news"
+        {
+            ensure!(news_enabled(), "management_not_supported");
+            let text = delegation::display(&self.preview, access)?;
+            self.change["display_hash"] = json!(digest(text.as_bytes()));
+            self.display = Some(text);
+        }
+        Ok(self)
     }
 }
 
@@ -117,13 +136,15 @@ async fn resolve(
             );
             let g = access.group(group)?;
             let actions: &[&str] = match capability.as_str() {
+                "daily_news" if news_enabled() => delegation::ACTIONS,
                 "group_operations" => &["view", "history"],
                 "broadcast_plan" if access.simulated => &["view", "change_time", "pause", "resume"],
                 _ => bail!("management_not_supported"),
             };
             ensure!(
                 !permissions.is_empty()
-                    && (capability != "broadcast_plan" || permissions.iter().any(|a| a == "view"))
+                    && (capability == "group_operations"
+                        || permissions.iter().any(|a| a == "view"))
                     && permissions.len() <= actions.len()
                     && permissions.iter().enumerate().all(
                         |(i, a)| actions.contains(&a.as_str()) && !permissions[..i].contains(a)
@@ -144,7 +165,7 @@ async fn resolve(
             )?;
             p.preview["applicant_name"] = json!(target.name);
             p.change["applicant_hash"] = json!(digest(target.name.as_bytes()));
-            Ok(p)
+            p.delegation(access)
         }
         Action::Revoke { grant } => {
             let (g, current) = access.grant(*grant)?;
@@ -161,7 +182,7 @@ async fn resolve(
             )?;
             p.preview["applicant_name"] = json!(target.name);
             p.change["applicant_hash"] = json!(digest(target.name.as_bytes()));
-            Ok(p)
+            p.delegation(access)
         }
         Action::Plan {
             group,
@@ -205,7 +226,7 @@ async fn resolve(
                 .map(|grant| grant.id));
             Ok(p)
         }
-        Action::CheckReply {} => bail!("invalid_arguments"),
+        Action::CheckReply { .. } => bail!("invalid_arguments"),
     }
 }
 
@@ -275,6 +296,11 @@ pub(super) async fn prepare(
                 && expires > turn.now,
             "management_preview_conflict"
         );
+        if p.display.is_some() {
+            return Ok(
+                json!({"status":"not_confirmed","receipt":turn.message,"expires_at":expires}),
+            );
+        }
         expires
     } else {
         sqlx::query_scalar(
@@ -287,6 +313,12 @@ pub(super) async fn prepare(
         .bind(&p.change).bind(&hash).bind(digest(code.as_bytes())).fetch_optional(&mut **tx)
         .await?.context("management_preview_conflict")?
     };
+    if let Some(display) = p.display {
+        return Ok(
+            json!({"status":"awaiting_confirmation","receipt":turn.message,"display":display,
+            "expires_at":expires,"simulated":access.simulated}),
+        );
+    }
     Ok(
         json!({"status":"awaiting_confirmation","receipt":turn.message,"preview":p.preview,"expires_at":expires,
         "reply":format!("确认管理 {code}"),"simulated":access.simulated}),
@@ -367,12 +399,22 @@ pub(super) async fn confirm(
     turn: &Turn,
     access: &Access,
     tool: &str,
+    receipt: Option<Uuid>,
 ) -> Result<Value> {
-    let code = turn
-        .text
-        .strip_prefix("确认管理 ")
-        .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .context("explicit_reply_required")?;
+    let expected = if let Some(id) = receipt {
+        ensure!(
+            tool == PREPARE && news_enabled(),
+            "management_not_supported"
+        );
+        delivery::reply_proof(tx, &store.tenant, turn, id).await?
+    } else {
+        let code = turn
+            .text
+            .strip_prefix("确认管理 ")
+            .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .context("explicit_reply_required")?;
+        digest(code.as_bytes())
+    };
     let row = sqlx::query(
         "SELECT operation_id,expected_version,change,change_hash,created_at,expires_at,
                 confirmed_by_message,result FROM qintopia_agent_os.agent_management_proposals
@@ -380,12 +422,16 @@ pub(super) async fn confirm(
     )
     .bind(&store.tenant)
     .bind(&turn.actor_hash)
-    .bind(digest(code.as_bytes()))
+    .bind(&expected)
     .fetch_optional(&mut **tx)
     .await?
     .context("management_reply_invalid")?;
     let operation: Uuid = row.get("operation_id");
     let stored: Value = row.get("change");
+    ensure!(
+        stored.get("display_hash").is_some() == receipt.is_some(),
+        "management_reply_invalid"
+    );
     let action: Action = serde_json::from_value(stored["intent"].clone())?;
     ensure!(tool_for(&action) == tool, "agent_tool_denied");
     if let Some(confirmed) = row.get::<Option<Uuid>, _>("confirmed_by_message") {
@@ -406,7 +452,9 @@ pub(super) async fn confirm(
     let p = resolve(store, tx, access, &action).await?;
     let hash = binding(turn, operation, &p.change)?;
     ensure!(
-        p.change == stored && row.get::<String, _>("change_hash") == hash && proof(&hash)? == code,
+        p.change == stored
+            && row.get::<String, _>("change_hash") == hash
+            && digest(proof(&hash)?.as_bytes()) == expected,
         "management_preview_conflict"
     );
     let mut result = apply(store, tx, turn, access, &action, &p.change).await?;

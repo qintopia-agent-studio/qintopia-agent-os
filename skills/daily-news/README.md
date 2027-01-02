@@ -42,6 +42,13 @@ KiB。先用完整材料筛选、去重和判断更正。若实际请求过大�
 
 编辑响应总量上限为 64 KiB，允许预算内的 JSON 转义。终稿解码后按 4000 字及预览上限验收。
 
+## 私聊委派 P2
+
+通过 [Person Foundation](../person-foundation/README.md#p2-对话式业务委派)
+委派 daily_news。允许查看 view、试稿 preview、改时 change_time、设置 configure、暂停 pause、恢复 resume。
+
+委派包含查看，确认前展示全部变化与期限。仅登记授权，尚不能据此实际操作计划。不得转授、审批发布或调用外发。P1 编辑核心保持离线。
+
 ## 主编和二花一起定稿
 
 主编在私聊中每次只需描述想改的地方。二花从当前样稿接着改，保留未提及的条件。复用 limit、preference 和 template。上限适用于所有分组之和，超出 1 至 20 时明确拒绝，不静默截断。

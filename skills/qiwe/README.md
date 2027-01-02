@@ -869,3 +869,8 @@ newer send outcomes. No live enablement, resend, configuration change or product
 deployment is authorized merely by these tests passing.
 
 二花可单独启用舒适区管理私聊入口。经认证的直接消息绑定到发起人，申请、明确确认和撤权使用居民群提醒自己的授权记录。[管理与回退](../../workflows/comfort-reminder/cron-runbook.md#管理者私聊配置)
+
+## 管理预览受理与前驱
+
+[Person Foundation 私聊委派](../person-foundation/README.md#p2-对话式业务委派)
+仅信任已认证单网关的私聊链。等待前以设备、接收账号、发信人关联前驱，原始受保护消息首次入库后不改序。重启或丢失前驱须重新预览。平台受理完整原文且有可靠编号才可回写管理服务，不从消息正文判断同意或选择业务。记录失败不重发。多网关并行未验，不启用。

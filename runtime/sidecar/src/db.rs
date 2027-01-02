@@ -10,8 +10,8 @@ use sqlx::{
 use uuid::Uuid;
 
 use crate::event::{
-    mention_display_name, mention_key, mention_user_id, NormalizedMessageEvent, RawQiweEvent,
-    SenderIdentityEvent,
+    mention_display_name, mention_key, mention_user_id, ManagementTurn, NormalizedMessageEvent,
+    RawQiweEvent, SenderIdentityEvent,
 };
 
 const PROCESSING_JOBS: [&str; 3] = [
@@ -134,7 +134,17 @@ pub struct DbCheck {
 }
 
 pub async fn persist_raw_event(pool: &PgPool, subject: &str, event: &RawQiweEvent) -> Result<Uuid> {
+    persist_raw_event_with_management_turn(pool, subject, event, None).await
+}
+
+pub(crate) async fn persist_raw_event_with_management_turn(
+    pool: &PgPool,
+    subject: &str,
+    event: &RawQiweEvent,
+    turn: Option<ManagementTurn>,
+) -> Result<Uuid> {
     let event = event.sanitized_for_storage();
+    let turn = turn.filter(|_| event.ingress_auth_verified);
     let mut tx = pool.begin().await.context("begin raw event transaction")?;
     let space_id = if event.ingress_auth_verified {
         match event.unique_group_chat_id() {
@@ -159,8 +169,8 @@ pub async fn persist_raw_event(pool: &PgPool, subject: &str, event: &RawQiweEven
         r#"
         INSERT INTO qintopia_messages.raw_events
             (event_id, source, subject, received_at, payload, space_id,
-             ingress_auth_verified)
-        VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ingress_auth_verified, management_turn_id, management_previous_turn_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
         ON CONFLICT (source, event_id) DO UPDATE SET
             subject = CASE
                 WHEN NOT qintopia_messages.raw_events.ingress_auth_verified
@@ -186,6 +196,18 @@ pub async fn persist_raw_event(pool: &PgPool, subject: &str, event: &RawQiweEven
                 THEN COALESCE(EXCLUDED.space_id, qintopia_messages.raw_events.space_id)
                 ELSE qintopia_messages.raw_events.space_id
             END,
+            management_turn_id = CASE
+                WHEN NOT qintopia_messages.raw_events.ingress_auth_verified
+                     AND EXCLUDED.ingress_auth_verified
+                THEN EXCLUDED.management_turn_id
+                ELSE qintopia_messages.raw_events.management_turn_id
+            END,
+            management_previous_turn_id = CASE
+                WHEN NOT qintopia_messages.raw_events.ingress_auth_verified
+                     AND EXCLUDED.ingress_auth_verified
+                THEN EXCLUDED.management_previous_turn_id
+                ELSE qintopia_messages.raw_events.management_previous_turn_id
+            END,
             ingress_auth_verified = qintopia_messages.raw_events.ingress_auth_verified
                 OR EXCLUDED.ingress_auth_verified,
             last_seen_at = now(),
@@ -200,6 +222,8 @@ pub async fn persist_raw_event(pool: &PgPool, subject: &str, event: &RawQiweEven
     .bind(&event.payload)
     .bind(space_id)
     .bind(event.ingress_auth_verified)
+    .bind(turn.map(|turn| turn.id))
+    .bind(turn.and_then(|turn| turn.previous_id))
     .fetch_one(&mut *tx)
     .await
     .context("upsert raw event")?;

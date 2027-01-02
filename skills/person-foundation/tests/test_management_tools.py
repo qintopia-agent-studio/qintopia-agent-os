@@ -38,6 +38,39 @@ class ManagementTools(TestCase):
         self.shell.register(ctx)
         return ctx.tools
 
+    def test_news_preview_and_confirmation_have_separate_evidence(self):
+        import hashlib
+        receipt = "545920a2-c2a4-422d-b010-65fb9f180734"
+        args = dict(action="grant", group="模拟群", application=receipt, capability="daily_news",
+                    permissions=["view", "preview", "configure", "change_time", "pause", "resume"])
+        def call(arguments):
+            return self.plugin.invoke("management_prepare", arguments, agent_id="erhua",
+                                      session_provider=lambda: self.session, transport=transport)
+
+        def transport(request):
+            self.sent.append(request)
+            return {"ok": True, "result": {"display": "模拟委派", "receipt": receipt}}
+
+        self.assertFalse(call(args)["ok"])
+        os.environ["QINTOPIA_ERHUA_DAILY_NEWS_MANAGEMENT"] = "1"
+        self.assertTrue(call(args)["ok"])
+        confirm = dict(action="check_reply", receipt=receipt)
+        for forged in (dict(approved=True), dict(text="请办理"), dict(group="其他群"), dict(code="1")):
+            self.assertFalse(call({**confirm, **forged})["ok"])
+        self.assertEqual(len(self.sent), 1)
+        with patch.object(self.plugin, "socket_call", return_value={"ok": True, "result": {"recorded": True}}) as broker:
+            def record(text):
+                return self.plugin.record_management_preview(self.session, display_hash=hashlib.sha256(text.encode()).hexdigest(),
+                                                             source_hash="a"*64, delivery_hash="b"*64)
+            self.assertFalse(record("模拟委派（有改动）"))
+            self.assertTrue(record("模拟委派"))
+            self.assertFalse(record("模拟委派"))
+            broker.assert_called_once()
+            self.assertEqual(broker.call_args.args[0]["operation"], "person_foundation_management_delivery")
+        self.session["source_message_id"] = "sim-reply"
+        self.assertTrue(call(confirm)["ok"])
+        self.assertEqual(self.sent[-1]["arguments"], confirm)
+
     def test_pause_unmount_remount_preserves_unrelated_tools(self):
         q, r, p = [self.plugin.PREFIX + tool for tool in self.plugin.MANAGEMENT_TOOLS]
         tools = self.mount()
