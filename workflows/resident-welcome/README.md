@@ -14,9 +14,13 @@ OS 的统一设置；本流程只使用这些设置，不要求用户为欢迎�
 `collaboration_grants` 与有效 Space 规则版本；这些目标拒绝旧 `welcome_grants`
 执行路径。旧未接入 fixture 保留原行为以回归历史接收和恢复契约。
 
-客房领域通过结构化 WorkItem 协调，阿靓由 huabaosi 处理产物，二花面向社区/楼栋，四老师处理内部协作。
+楼栋排房预告和正式欢迎由[二花独立执行](../../skills/resident-arrival/README.md)。方案 B 要求两个阶段分别转发原卡，使用各自的资格和回执。原卡来自飞书原申请，制卡、内部发布和普通入群问候独立授权。
 
-本批本地任务由岸岸 `anan` 编排，阿靓 `huabaosi` 渲染受控卡片，二花 `erhua`
+### 旧版多智能体模拟回归
+
+以下脚本分工仅用于保留历史测试，不能作为楼栋投递的依赖或第二条发送路径。
+
+历史模拟任务由岸岸 `anan` 编排，阿靓 `huabaosi` 渲染受控卡片，二花 `erhua`
 传递具体版本审核并转发。内部可信上下文从持久 WorkItem 的固定 Agent、capability 和来源构造；模型不能自行填 Agent 身份。不恢复 call_agent，不启用生产 Profile。
 
 本地 Runtime 通过固定 `scripts/local_agent_runtime.py` 子进程加载

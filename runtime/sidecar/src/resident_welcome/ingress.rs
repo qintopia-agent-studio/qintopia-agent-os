@@ -5,6 +5,13 @@ use super::{
 use crate::local_http::Request;
 use serde_json::{json, Value};
 
+/// Selected by the listening endpoint, never by the event or a client flag.
+#[derive(Clone, Copy)]
+pub(super) enum Entry {
+    Shared,
+    ResidentArrival,
+}
+
 pub struct Response {
     pub status: u16,
     pub body: Value,
@@ -16,7 +23,7 @@ pub(super) async fn receive(
     request: &Request,
     keys: &[SigningKey],
     now: i64,
-    live: bool,
+    entry: Entry,
 ) -> Response {
     if request.method != "POST" || request.path != protocol::PATH {
         return Response {
@@ -33,7 +40,7 @@ pub(super) async fn receive(
             }
         }
     };
-    match store.accept_for(&event, live).await {
+    match store.accept_for(&event, entry).await {
         Ok(ack) => Response {
             status: if ack.status == "accepted" { 202 } else { 200 },
             body: serde_json::to_value(ack).unwrap(),

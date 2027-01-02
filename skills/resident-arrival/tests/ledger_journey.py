@@ -1,5 +1,6 @@
 """Driven by the Rust PostgreSQL test; only the Feishu/channel boundaries are simulated."""
-import base64
+import asyncio
+from contextlib import ExitStack
 from contextvars import ContextVar
 import hashlib
 import importlib.util
@@ -22,11 +23,9 @@ sys.path.insert(0, str(ROOT))
 from arrival_access import ArrivalError, request_host
 from arrival_host import ArrivalHost, Server
 from arrival_service import ArrivalService
+from simulated_qiwe import PNG, SimulatedQiWe
 sys.path.insert(0, str(ROOT.parent / "resident-welcome-card"))
-from adapters import FeishuWelcomeStore, RegisteredWeComSender
-
-PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+BhcAAAAAASUVORK5CYII=")
-
+from adapters import FeishuWelcomeStore, RegisteredWeComSender, load_intake
 
 class DatabaseLedger:
     def __init__(self, socket_path):
@@ -38,7 +37,7 @@ class DatabaseLedger:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(20)
             sock.connect(self.path)
-            sock.sendall(json.dumps(value).encode() + b"\n")
+            sock.sendall(json.dumps(value, ensure_ascii=False, allow_nan=False).encode() + b"\n")
             with sock.makefile("rb") as stream:
                 reply = json.loads(stream.readline(65537))
         if not reply["ok"]:
@@ -51,15 +50,33 @@ class Provider(FeishuWelcomeStore):
         self.contexts = {item["record"]: item for item in contexts}
         self.resource_sha256 = contexts[0]["resource_sha256"]
         self.card_field = "fldSimulatedCard"
+        self.photo_field = "照片"
+        self.intake = load_intake()
 
-    def _read_row(self, record):
-        item = self.contexts[record]
-        fields = {"花名": "模拟" + record, "自我介绍": "喜欢散步，期待认识朋友。", "手机号码": "13800138000"}
-        return fields, {"valid": True, "consent_active": True, "field_hash": item["field_hash"]}
+    def _field_observation(self, record, field):
+        return ["模拟原卡列"], self._field_files(record, field)
+
+    def _read_row(self, record, *, include_fields=False):
+        fields = {"花名": "模拟" + record, "姓名": "模拟登记名", "自我介绍": "喜欢散步，期待认识朋友。",
+                  "手机号码": "13800138000", "允许公开": True}
+        fields["模拟原卡列"] = [{"file_token": token, "size": size}
+                              for token, size in self._field_files(record, self.card_field)]
+        config = {"fields": {"nickname": "花名", "name": "姓名", "phone": "手机号码", "consent": "允许公开"},
+                  "consent_value": True}
+        if record == "recArrival1":
+            fields.update({"兴趣": "阅读。" * 500, "职业": "绘画。" * 500})
+            config["fields"].update(interests="兴趣", occupation="职业")
+        raw = {"code": 0, "data": {"record": {"record_id": record, "fields": fields}}}
+        observed = self.intake.projection(raw, record, config, include_fields=include_fields)
+        assert observed["field_hash"] == self.contexts[record]["field_hash"]
+        return fields, observed
 
     def _field_files(self, record, field):
         assert record in self.contexts and field == self.card_field
-        return [("simulated-" + record, len(PNG))]
+        if not self.contexts[record].get("available"):
+            return []
+        older = [("simulated-stale", len(PNG))] if record == "recArrival1" else []
+        return older + [("simulated-" + record, len(PNG))]
 
     def _download(self, record, token, directory):
         assert token == "simulated-" + record
@@ -87,7 +104,8 @@ class Sender(RegisteredWeComSender):
     def __call__(self, target, part, content, attempt):
         value = content if part == "text" else content.read_bytes()
         if part == "text":
-            assert value.startswith(self.residents[target] + "预计于") and "13800138000" not in value and "已入住" not in value
+            assert "13800138000" not in value
+            assert value.startswith(self.residents[target] + "预计于") and "已入住" not in value
         else:
             assert value == PNG
         receipt = super().__call__(target, part, content, attempt)
@@ -96,12 +114,129 @@ class Sender(RegisteredWeComSender):
 
 
 def restarted_host(root, path, contexts, calls, ready):
-    sender = Sender(contexts)
-    sender.calls = calls
-    service = ArrivalService(DatabaseLedger(path), Provider(contexts), sender, root, refresh_stale=True)
-    with Server(root / 'host.sock', ArrivalHost(root / 'grants.json', service)) as server:
-        ready.set()
-        server.serve_forever()
+    # Run the real, independently authenticated outlet after remounting. Only
+    # OS peer identities, the Feishu/PMS sources and provider HTTP are simulated.
+    async def serve():
+        targets = {c["target"]: {"namespace": c["namespace"], "conversation_ref": c["conversation"]} for c in contexts}
+        by_chat = {c["conversation"]: c for c in contexts}
+        with ExitStack() as stack:
+            provider = SimulatedQiWe()
+            await provider.start(stack, root.resolve(), targets)
+            actual = provider.adapter.send_resident_arrival
+
+            async def record(chat, part, raw, attempt, hosts, check_route, authorize):
+                c = by_chat[chat]
+                if part == "text":
+                    assert raw.decode() == f"欢迎 模拟{c['record']} 来到社区，一起从容生活。"
+                    assert chat in provider.queries
+                else:
+                    assert raw == PNG
+                provider.receipt = {"isSendSuccess": 1, "msgUniqueIdentifier": "receipt-" + attempt, "toId": chat}
+                async def after_callback(step="commit"):
+                    nonlocal uploaded_attempt
+                    if part == "image" and step == "commit" and c == contexts[0]:
+                        uploaded_attempt = attempt
+                        # The callback used up the remaining observation lifetime.
+                        # No channel timeout and no replacement send attempt.
+                        DatabaseLedger(path).step(fixture="expire")
+                    await authorize(step)
+                receipt = await actual(chat, part, raw, attempt, hosts, check_route, after_callback)
+                assert provider.calls[-1]["params"]["toId"] == chat
+                if c == contexts[1] and part == "image" and first_claim:
+                    assert len(provider.queries) > first_claim[1]
+                if expired and c == contexts[0] and part == "image":
+                    assert member_expired and attempt == uploaded_attempt
+                calls.append((c["target"], part, attempt))
+                return receipt
+
+            provider.adapter.send_resident_arrival = record
+            ledger = DatabaseLedger(path)
+            original_step = ledger.step
+            expired = False
+            member_expired = False
+            uploaded_attempt = None
+            first_claim = None
+
+            def step(operation, **value):
+                nonlocal expired, member_expired, first_claim
+                if (operation == "begin" and value["phase"] == "formal" and value["part"] == "image"
+                        and value["case_ref"] == contexts[1]["case_ref"]):
+                    if first_claim is None:
+                        first_claim = (value, len(provider.queries))
+                        original_step(fixture="expire", member=True, member_only=True, index=1)
+                    else:
+                        assert first_claim[0] == value and len(provider.queries) > first_claim[1]
+                if (not member_expired and operation == "verify_formal" and value["part"] == "image"
+                        and value["case_ref"] == contexts[0]["case_ref"] and value["attempt"] == uploaded_attempt):
+                    member_expired = True
+                    original_step(fixture="expire", member=True, member_only=True)
+                if (not expired and operation == "begin" and value["phase"] == "formal"
+                        and value["part"] == "image" and value["case_ref"] == contexts[0]["case_ref"]):
+                    # Preparation and file verification consumed the observation
+                    # before the first formal claim. No attempt exists yet.
+                    expired = True
+                    original_step(fixture="expire", member=True)
+                return original_step(operation, **value)
+
+            ledger.step = step
+            service = ArrivalService(ledger, Provider(contexts), provider.sender, root, refresh_stale=True)
+            with Server(root / "host.sock", ArrivalHost(root / "grants.json", service)) as server:
+                ready.set()
+                try:
+                    await asyncio.to_thread(server.serve_forever)
+                finally:
+                    await provider.gateway.stop()
+
+    asyncio.run(serve())
+
+
+async def joint_delivery(path, current):
+    """One actual local PMS phase, with only Feishu and the QiWe service simulated."""
+    target, chat = current["target"], current["conversation"]
+    routes = {current["building"]: target}
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+        root = Path(directory).resolve()
+        grants = root / "grants.json"
+        grants.write_text(json.dumps({"profiles": {"erhua": {"capability": "resident_arrival.forward", "enabled": True,
+                          "worker_enabled": True, "routes": routes, "formal_routes": routes}}}))
+        grants.chmod(0o600)
+        gateway = SimulatedQiWe()
+        await gateway.start(stack, root, {target: {"namespace": current["namespace"], "conversation_ref": chat}})
+        try:
+            current["available"] = True
+            service = ArrivalService(DatabaseLedger(path), Provider([current]), gateway.sender, root, refresh_stale=True)
+            host = ArrivalHost(grants, service)
+            send = gateway.adapter.send_resident_arrival
+            parts = []
+
+            async def record(destination, part, data, attempt, hosts, check_route, authorize):
+                assert destination == chat
+                gateway.receipt = {"isSendSuccess": 1, "msgUniqueIdentifier": "receipt-" + attempt, "toId": chat}
+                receipt = await send(destination, part, data, attempt, hosts, check_route, authorize)
+                assert gateway.calls[-1]["params"]["toId"] == chat
+                parts.append((part, data))
+                return receipt
+
+            gateway.adapter.send_resident_arrival = record
+            result = await asyncio.to_thread(host.once)
+            if current.get("after_replay"):
+                assert result == [] and not parts and not gateway.uploads and not gateway.calls
+                print(json.dumps({"empty_after_replay": True}))
+                return
+            assert result == [{"case_ref": current["case_ref"], "status": "complete"}], result
+            assert await asyncio.to_thread(host.once) == []
+            assert len(gateway.calls) == len(parts) == 2 and parts[0] == ("image", PNG) and parts[1][0] == "text"
+            text = parts[1][1].decode()
+            if current["phase"] == "preview":
+                y, m, d = map(int, current["arrival_date"].split("-"))
+                assert text.startswith(f"模拟recJoint预计于{y}年{m}月{d}日入住。") and "13800138000" not in text
+                assert not gateway.queries
+            else:
+                assert text == "欢迎 模拟recJoint 来到社区，一起从容生活。"
+                assert set(gateway.queries) == {chat}
+            print(json.dumps({"phase": current["phase"], "target": target}))
+        finally:
+            await gateway.gateway.stop()
 
 
 def main():
@@ -152,6 +287,11 @@ def main():
         source = sources[0]
         for n, src in enumerate(sources):
             ledger.step(fixture='wire', wire=src.response(), root=src.root, index=n)
+        def check_in(n):
+            sources[n].check_in()
+            ledger.step(fixture="check_in", index=n)
+            ledger.step(fixture="wire", wire=sources[n].response(), root=sources[n].root, index=n)
+
         service = ArrivalService(ledger, Provider(contexts), sender, root, refresh_stale=True)
         host = ArrivalHost(grants, service)
         server = Server(root / "host.sock", host)
@@ -177,6 +317,12 @@ def main():
             with patch.dict(os.environ, env), patch.dict(sys.modules, {"gateway": gateway}):
                 mounted = Registry()
                 plugin.register(mounted)
+                # Missing and out-of-room cases must be indistinguishable
+                # before a source refresh, even with both grants present.
+                for inaccessible in (contexts[1]["case_ref"], "00000000-0000-4000-8000-000000000000"):
+                    denied = json.loads(mounted.tools["qintopia_resident_arrival"]({"case_ref": inaccessible}))
+                    assert denied == {"ok": False, "error": "not_authorized"}, denied
+                assert not sender.calls and not source.reads and not sources[1].reads
                 routes = config['profiles']['erhua']['routes']
                 revoked_building = contexts[0]['building']
                 revoked_target = routes.pop(revoked_building)
@@ -195,12 +341,14 @@ def main():
                 save()
                 result = json.loads(mounted.tools["qintopia_resident_arrival"]({"case_ref": contexts[0]["case_ref"]}))
                 assert result.get("ok") and result["result"]["status"] == "awaiting_card", result
+                assert result["result"]["phase"] == "preview"
                 tick()
                 assert [c[1] for c in sender.calls] == ["text", "text"]
                 tick()
                 assert len(sender.calls) == 2 and source.reads == [('same', True)]
                 source.reads.clear()
                 ledger.step(fixture="card", index=0)
+                contexts[0]["available"] = True
                 source.mode = 'moved'
                 tick(expected=3)
                 assert source.reads == [('moved', True)] and len(sender.calls) == 2
@@ -214,6 +362,7 @@ def main():
                 server.server_close()
                 thread.join()
                 ready = mp.Event()
+                contexts[1]["available"] = True
                 replacement = mp.Process(target=restarted_host, args=(root, sys.argv[1], contexts, sender.calls, ready))
                 replacement.start()
                 assert ready.wait(10), 'isolated host did not restart'
@@ -227,7 +376,15 @@ def main():
                 revoked = request_host({"case_ref": contexts[1]["case_ref"]}, "erhua", turn,
                     socket_path=str(root / "host.sock"), server_uid=os.geteuid(), credential_file=credentials)
                 assert revoked.get("error") == "not_authorized", revoked
-                ledger.step(fixture="card", index=1)
+                check_in(1)
+                material = Provider(contexts).arrival_material(contexts[1]["record"])
+                ledger.step(fixture="archive", material=material["card_material"], digest=hashlib.sha256(PNG).hexdigest())
+                try:
+                    ledger.step("context", profile="erhua", phase="formal", case_ref=contexts[1]["case_ref"])
+                except ArrivalError as blocked:
+                    assert blocked.code == "arrival_phase_conflict", blocked
+                else:
+                    raise AssertionError("formal request overtook the late preview")
                 tick(expected=1)
                 assert host.once() == [] and len(sender.calls) == 2
                 config["profiles"]["erhua"]["enabled"] = True
@@ -236,21 +393,71 @@ def main():
                 save()
                 remounted = Registry()
                 plugin.register(remounted)
+                # A manual completion in the correct room must report the
+                # late preview receipt even without a formal route. Another
+                # call is a new request, now for the unauthorized formal phase.
+                second_chat = contexts[1]["conversation"]
+                config["profiles"]["erhua"]["operators"].append(dict(turn, chat_id=second_chat))
+                save()
+                variables["HERMES_SESSION_CHAT_ID"].set(second_chat)
+                variables["HERMES_SESSION_MESSAGE_ID"].set("simulated-late-preview")
+                run = remounted.tools["qintopia_resident_arrival"]
+                args = {"case_ref": contexts[1]["case_ref"]}
+                preview = json.loads(run(args))
+                assert [call[1] for call in sender.calls] == ["text", "text", "image"]
+                assert preview == {"ok": True, "result": {"phase": "preview", "status": "complete",
+                    "parts": {"text": "sent", "image": "sent"}}}, preview
+                variables["HERMES_SESSION_MESSAGE_ID"].set("simulated-formal-without-grant")
+                blocked = json.loads(run(args))
+                assert blocked == {"ok": False, "error": "not_authorized"}, blocked
+                variables["HERMES_SESSION_CHAT_ID"].set(turn["chat_id"])
+                variables["HERMES_SESSION_MESSAGE_ID"].set("simulated-other-room")
                 tick(expected=3)
                 tick(expected=3)
                 assert [call[:2] for call in sender.calls] == [(contexts[1]['target'], 'text'),
                     (contexts[0]['target'], 'text'), (contexts[1]['target'], 'image')]
                 assert source.reads == [(mode, True) for mode in ('moved', 'unavailable', 'stale', 'new_revision', 'moved', 'cancelled')]
+                # This building has checked in. It can finish the late preview card,
+                # but cannot use its preview grant to deliver the formal pair.
+                denied = json.loads(remounted.tools["qintopia_resident_arrival"]({"case_ref": contexts[1]["case_ref"]}))
+                assert denied.get("error") == "not_authorized", denied
+                config["profiles"]["erhua"]["formal_routes"] = dict(routes)
+                save()
+                tick(expected=3)
+                # The other building is still blocked. A member-only expiry
+                # must recover in this first round, not on a new scheduled run.
+                assert len(sender.calls) == 5, sender.calls[:]
+                tick(expected=3)
+                assert [c[:2] for c in sender.calls[3:]] == [(contexts[1]["target"], "image"), (contexts[1]["target"], "text")], sender.calls[:]
+                # Profile and operator are authorized, but the current group
+                # must not even learn the status of the other building.
+                other = json.loads(remounted.tools["qintopia_resident_arrival"]({"case_ref": contexts[1]["case_ref"]}))
+                assert other == {"ok": False, "error": "not_authorized"}, other
+                variables["HERMES_SESSION_CHAT_ID"].set(second_chat)
+                variables["HERMES_SESSION_MESSAGE_ID"].set("simulated-second-request")
                 done = json.loads(remounted.tools["qintopia_resident_arrival"]({"case_ref": contexts[1]["case_ref"]}))
+                assert done.get("ok") and done["result"]["phase"] == "formal", done
                 assert done.get("ok") and done["result"]["status"] == "complete", done
                 routes[revoked_building] = revoked_target
                 save()
+                source.reads.clear()
                 tick()
-                assert source.reads[-1] == ('same', True)
+                assert source.reads == [('same', True)] * 2, source.reads
                 assert sender.calls[-1][:2] == (contexts[0]['target'], 'image')
-                ledger.step(fixture='card', index=0, replace=True)
+                check_in(0)
+                tick(expected=3)
+                assert len(sender.calls) == 6
+                config["profiles"]["erhua"]["formal_routes"] = dict(routes)
+                save()
+                source.reads.clear()
+                tick()
+                # Entry, pre-claim expiry, in-flight PMS expiry and member-only expiry.
+                assert source.reads == [('same', True)] * 4, source.reads
+                tick()
+                assert [c[:2] for c in sender.calls[6:]] == [(contexts[0]["target"], "image"), (contexts[0]["target"], "text")]
+                ledger.step(fixture="card", index=0, replace=True)
                 host.once()
-                assert len(sender.calls) == 4
+                assert len(sender.calls) == len({c[2] for c in sender.calls}) == 8
         finally:
             if thread.is_alive():
                 server.shutdown()
@@ -266,4 +473,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[3] == "--joint":
+        asyncio.run(joint_delivery(sys.argv[1], json.loads(sys.argv[2])))
+    else:
+        main()

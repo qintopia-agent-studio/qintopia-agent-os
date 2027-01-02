@@ -87,9 +87,17 @@ class MediaReceipt:
         self.scope = {key: args[key] for key in ("work", "record", "resource", "material", "template")}
         self.scope["digest"] = digest
 
-    def read(self):
+    def read(self, recovery=None):
         try:
             value = unique_json(private_file(self.path, limit=4096))
+            if recovery:
+                # Only the original material and template may differ from
+                # today's source. Work, record, resource and PNG must match.
+                template = value["scope"]["template"]
+                if (not isinstance(template, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", template)
+                        or hashlib.sha256(template.encode()).hexdigest() != recovery["receipt_template_hash"]):
+                    raise ValueError
+                self.scope.update(material=recovery["receipt_material"], template=template)
             if (value["scope"] != self.scope or value["state"] not in ("ready", "submitted")
                     or not isinstance(value["token"], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", value["token"])):
                 raise ValueError
@@ -330,7 +338,10 @@ class WelcomeCardService:
             raise WelcomeError("artifact_conflict")
 
         journal = MediaReceipt(path, downloaded.parent, args, digest)
-        pending = journal.read()
+        receipt_only = opened.get("receipt_only", False)
+        pending = journal.read(opened if receipt_only else None)
+        if receipt_only and (not opened.get("attempt") or not pending or pending["state"] != "submitted"):
+            raise WelcomeError("attachment_needs_review")
         if pending and pending["state"] == "submitted":
             pending_hash = hashlib.sha256(pending["token"].encode()).hexdigest()
             if token_hash and token_hash != pending_hash:
@@ -338,6 +349,8 @@ class WelcomeCardService:
             token_hash = pending_hash
         self.check_current(record, source, authorize)
         found = self.provider.reconcile(record, digest, downloaded, token_hash)
+        if receipt_only and found != pending["token"]:
+            raise WelcomeError("attachment_needs_review")
         if historical_token is not None and found != historical_token:
             raise WelcomeError("attachment_needs_review")
         if not found:
@@ -346,13 +359,26 @@ class WelcomeCardService:
         if (not found or (token_hash and hashlib.sha256(found.encode()).hexdigest() != token_hash)
                 or not downloaded.is_file() or png_hash(downloaded) != digest):
             raise WelcomeError("upload_unconfirmed")
-        self.check_current(record, source, authorize)
-        result = self.ledger.step("finish_upload", digest=digest, attachment=found, **args)
+        # An upload receipt is evidence of an already verified
+        # attachment. Bind it to the issuing attempt, never a new approval.
+        attempt = opened.get("attempt") if args.get("internal_only") or receipt_only else None
+        if not attempt:
+            self.check_current(record, source, authorize)
+        receipt = {"attempt": attempt} if attempt else {}
+        if receipt_only:
+            receipt.update(receipt_only=True)
+            args = {**args, "field_hash": opened.get("receipt_field_hash") or args["field_hash"],
+                    "material": pending["scope"]["material"], "template": pending["scope"]["template"]}
+        result = self.ledger.step("finish_upload", digest=digest, attachment=found, **args, **receipt)
         if path.exists():
             if png_hash(path) != digest:
                 raise WelcomeError("artifact_conflict")
             path.unlink()
         journal.path.unlink(missing_ok=True)
+        if receipt_only or result.get("historical"):
+            raise WelcomeError("source_changed")
+        if attempt:
+            self.check_current(record, source, authorize)
         return result["artifact"], digest, hashlib.sha256(found.encode()).hexdigest()
 
     def complete_attachment(self, record, source, args, opened, path, downloaded, digest, journal, pending, authorize):
@@ -366,6 +392,8 @@ class WelcomeCardService:
             claim = self.ledger.step("begin_upload", digest=digest, **args)
             if not claim["started"]:
                 raise WelcomeError("upload_unconfirmed")
+            if args.get("internal_only"):
+                opened["attempt"] = claim["attempt"]
             try:
                 authorize(record)
             except Exception:

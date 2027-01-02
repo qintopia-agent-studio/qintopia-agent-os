@@ -104,7 +104,14 @@ async fn handle(
         }
     };
     if request.method == "POST" && request.path == protocol::PATH {
-        let r = super::ingress::receive(store, &request, keys, Utc::now().timestamp(), false).await;
+        let r = super::ingress::receive(
+            store,
+            &request,
+            keys,
+            Utc::now().timestamp(),
+            super::ingress::Entry::Shared,
+        )
+        .await;
         return respond(
             stream,
             r.status,

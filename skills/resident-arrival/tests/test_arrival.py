@@ -1,11 +1,13 @@
 import base64
 from collections import deque
 from contextvars import ContextVar
+import errno
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import socket
 import sys
 import tempfile
 import threading
@@ -16,7 +18,7 @@ from uuid import UUID
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from arrival_access import ArrivalError, Grant, arguments, request_host
+from arrival_access import ArrivalError, Grant, arguments, request_host, socket_directory
 from arrival_host import ArrivalHost, Server
 from arrival_service import ArrivalService, compose
 
@@ -58,10 +60,21 @@ class Source:
         self.material = {"花名": "小禾", "自我介绍": "喜欢散步，希望认识新朋友。", "兴趣爱好是": "阅读"}
         self.consent = True
         self.png = PNG
+        self.attachments = []
 
-    def arrival_material(self, record):
+    def arrival_attachments(self, record):
+        return "模拟原卡列", self.attachments
+
+    def arrival_material(self, record, *, formal=False, card_name=None):
+        assert card_name in (None, "模拟原卡列")
         assert record == "recArrivalA"
-        return {"consent": self.consent, "field_hash": "1" * 64, "resource_sha256": "2" * 64, "material": dict(self.material)}
+        data = {"consent": self.consent, "field_hash": "1" * 64, "resource_sha256": "2" * 64, "material": dict(self.material)}
+        if self.consent:
+            data["attachment_hashes"] = sorted(self.attachments)
+        if self.consent and formal:
+            data["verification_fields"] = {"nickname": self.material["花名"], "name": "模拟登记名",
+                                           "phone": "13800138000", "consent": True}
+        return data
 
     def reconcile(self, record, expected, output, token_hash):
         assert record == "recArrivalA" and expected == digest(PNG) and token_hash == digest(TOKEN.encode())
@@ -102,21 +115,95 @@ class ServiceTests(unittest.TestCase):
         self.provider, self.sender = Source(), Sender()
 
     def service(self, responses):
+        if responses[0][1].get("card"):
+            self.provider.attachments = [digest(TOKEN.encode())]
         ledger = ScriptedLedger(responses)
         return ArrivalService(ledger, self.provider, self.sender, self.temp.name), ledger
 
-    @staticmethod
-    def grant(building=None, target=None):
-        if building is not None:
-            assert building == "一栋" and target == TARGET
-        return "erhua"
+    class BackgroundGrant:
+        worker = True
+
+        def operator_route(self, sender):
+            return None
+
+        def __call__(self, building=None, target=None, *, formal=False, conversation=None):
+            if building is not None:
+                assert building == "一栋" and target == TARGET and conversation == TURN["chat_id"]
+            return "erhua"
+
+    grant = BackgroundGrant()
+
+    def test_slow_preparation_rechecks_the_original_pair_before_claim(self):
+        for change in ("none", "basis", "approval", "attachment", "still_stale", "lost_reply"):
+            with self.subTest(change=change):
+                provider, sender = Source(), Sender()
+                provider.attachments = [digest(TOKEN.encode())]
+                state = dict(context(card=True), phase="formal")
+                age = 0
+                reads, attempts, claims = [], [], []
+                material, reconcile = provider.arrival_material, provider.reconcile
+
+                def row(*args, **kwargs):
+                    nonlocal age
+                    if len(reads) == 1:
+                        age += 12
+                    return material(*args, **kwargs)
+
+                def image(*args):
+                    nonlocal age
+                    age += 12
+                    return reconcile(*args)
+
+                def step(operation, **data):
+                    nonlocal age
+                    if operation == "context":
+                        return state
+                    if operation == "refresh_route":
+                        return state
+                    if operation == "refresh":
+                        reads.append(age)
+                        age = 0
+                        if len(reads) == 2 and change == "basis":
+                            return {"refreshed": True, "basis_hash": "8"*64}
+                        if len(reads) == 2 and change == "attachment":
+                            provider.attachments = []
+                        return {"refreshed": True, "basis_hash": state["basis_hash"]}
+                    if operation == "prepare_formal":
+                        age += 8
+                        changed = len(reads) > 1 and change == "approval"
+                        return {"status": "ready", "proof_hash": ("2" if changed else "1")*64, "text": "欢迎 小禾"}
+                    if operation == "begin":
+                        attempts.append(data["part"])
+                        if change == "lost_reply":
+                            raise ArrivalError("ledger_unavailable")
+                        if age > 60 or change == "still_stale":
+                            raise ArrivalError("pms_refresh_required")
+                        claims.append(data["part"])
+                        state["parts"][data["part"]] = "sending"
+                        return {"status": "started", "attempt": str(UUID(int=len(claims)))}
+                    if operation == "verify_formal":
+                        return {"verified": True}
+                    self.assertEqual(operation, "finish")
+                    state["parts"][data["part"]] = data["outcome"]
+                    return {"status": data["outcome"]}
+
+                provider.arrival_material, provider.reconcile = row, image
+                worker = ArrivalService(types.SimpleNamespace(step=step), provider, sender, self.temp.name, refresh_stale=True)
+                if change == "none":
+                    self.assertEqual(worker.process(CASE, self.grant)["status"], "complete")
+                    self.assertEqual((claims, [call[1] for call in sender.calls]), (["image", "text"], ["image", "text"]))
+                else:
+                    with self.assertRaises(ArrivalError):
+                        worker.process(CASE, self.grant)
+                    self.assertEqual((sender.calls, claims), ([], []))
+                self.assertEqual(reads, [0] if change == "lost_reply" else [0, 68])
+                self.assertEqual(attempts.count("image"), 2 if change in ("none", "still_stale") else 1)
 
     def test_no_card_sends_only_date_and_public_text(self):
         c = context()
         service, ledger = self.service([("context", c), ("context", c), ("context", c),
             ("begin", {"status": "started", "attempt": ATTEMPT}),
-            ("context", context({"text": "sending"})), ("finish", {"status": "sent"}),
-            ("context", context({"text": "sent"}))])
+            ("context", context({"text": "sending"})), ("finish", {"status": "sent"})])
         result = service.process(CASE, self.grant)
         self.assertEqual(result["status"], "awaiting_card")
         self.assertEqual([call[1] for call in self.sender.calls], ["text"])
@@ -130,7 +217,7 @@ class ServiceTests(unittest.TestCase):
             ("begin", {"status": "started", "attempt": ATTEMPT}), ("context", context({"image": "sending"}, True)),
             ("finish", {"status": "sent"}), ("context", context({"image": "sent"}, True)),
             ("begin", {"status": "started", "attempt": ATTEMPT}), ("context", context({"image": "sent", "text": "sending"}, True)),
-            ("finish", {"status": "sent"}), ("context", context({"image": "sent", "text": "sent"}, True))])
+            ("finish", {"status": "sent"})])
         self.assertEqual(service.process(CASE, self.grant)["status"], "complete")
         self.assertEqual([x[1] for x in self.sender.calls], ["image", "text"])
         self.assertEqual(self.sender.calls[0][2], PNG)
@@ -140,11 +227,22 @@ class ServiceTests(unittest.TestCase):
         c = context({"text": "sent"}, True)
         service, ledger = self.service([("context", c), ("context", c),
             ("begin", {"status": "started", "attempt": ATTEMPT}),
-            ("context", context({"text": "sent", "image": "sending"}, True)), ("finish", {"status": "sent"}),
-            ("context", context({"text": "sent", "image": "sent"}, True)),
-            ("context", context({"text": "sent", "image": "sent"}, True))])
+            ("context", context({"text": "sent", "image": "sending"}, True)), ("finish", {"status": "sent"})])
         self.assertEqual(service.process(CASE, self.grant)["status"], "complete")
         self.assertEqual([x[1] for x in self.sender.calls], ["image"])
+        self.assertFalse(ledger.responses)
+
+    def test_conflicting_formal_image_receipt_stops_the_text(self):
+        state = dict(context(card=True), phase="formal")
+        sending = dict(state, parts={"image": "sending"})
+        ready = {"status": "ready", "proof_hash": "1"*64, "text": "欢迎 小禾"}
+        worker, ledger = self.service([("context", state), ("prepare_formal", ready), ("context", state),
+            ("begin", {"status": "started", "attempt": ATTEMPT}), ("context", sending),
+            ("prepare_formal", ready), ("verify_formal", {"verified": True}), ("finish", {"status": "unknown"})])
+        result = worker.process(CASE, self.grant)
+        self.assertEqual(result, {"phase": "formal", "status": "unknown", "parts": {"image": "unknown"}})
+        self.assertEqual([c[1] for c in self.sender.calls], ["image"])
+        self.assertEqual(ledger.calls[-1][1]["receipt"], digest(("simulated-receipt-" + ATTEMPT).encode()))
         self.assertFalse(ledger.responses)
 
     def test_completed_or_unknown_never_calls_provider_again(self):
@@ -166,6 +264,36 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(len(self.sender.calls), 1)
         self.assertEqual(ledger.calls[-1][1]["outcome"], "unknown")
 
+    def test_unknown_or_unreadable_attachment_is_never_treated_as_empty(self):
+        for situation in ("unknown", "unreadable", "ambiguous", "stale_material"):
+            c = context(card=situation in ("ambiguous", "stale_material"))
+            service, ledger = self.service([("context", c)])
+            if situation == "stale_material":
+                c["card"]["material"] = "a" * 64
+            values = self.provider.attachments + [digest(TOKEN.encode())] if situation != "stale_material" else self.provider.attachments
+            failure = OSError() if situation == "unreadable" else None
+            with patch.object(self.provider, "arrival_attachments", return_value=("模拟原卡列", values), side_effect=failure):
+                with self.assertRaises(ArrivalError):
+                    service.process(CASE, self.grant)
+            self.assertEqual([op for op, _ in ledger.calls], ["context"])
+        self.assertFalse(self.sender.calls)
+
+    def test_formal_waits_for_card_and_for_both_approvals(self):
+        for has_card, alias in ((False, ""), (True, "微信123456789"), (True, "")):
+            self.provider.material.update({"花名": alias, "姓名": "模拟登记名"})
+            c = {**context(card=has_card), "phase": "formal"}
+            calls = [("context", c)]
+            if has_card:
+                calls.append(("prepare_formal", {"status": "awaiting_approval"}))
+            service, ledger = self.service(calls)
+            result = service.process(CASE, self.grant)
+            self.assertEqual(result["status"], "awaiting_approval" if has_card else "awaiting_card")
+            self.assertEqual(set(result), {"phase", "status", "parts"})
+            if has_card:
+                self.assertEqual(ledger.calls[-1][1]["display_name"], "新伙伴")
+            self.assertFalse(ledger.responses)
+        self.assertFalse(self.sender.calls)
+
     def test_changed_card_bytes_do_not_send(self):
         self.provider.png = PNG + b"changed"
         c = context(card=True)
@@ -178,6 +306,7 @@ class ServiceTests(unittest.TestCase):
     def test_revoked_consent_does_not_degrade_to_public_text(self):
         self.provider.consent = False
         service, ledger = self.service([("context", context())])
+        self.provider.arrival_attachments = lambda _: self.fail("initial consent required before attachment read")
         with self.assertRaisesRegex(ArrivalError, "source_changed"):
             service.process(CASE, self.grant)
         self.assertFalse(self.sender.calls)
@@ -203,6 +332,11 @@ class ServiceTests(unittest.TestCase):
         for secret in ("secret", "13800138000", "123456789", "private.invalid", "1999"):
             self.assertNotIn(secret, text)
         self.assertIn("一位新伙伴", compose({}, "2026-12-03"))
+        private = compose({"花名": "微信123456789", "姓名": "模拟登记名"}, "2026-12-03")
+        self.assertIn("一位新伙伴", private)
+        self.assertNotIn("模拟登记名", private)
+        for raw in ({"姓名": "模拟登记名"}, {"花名": "", "姓名": "模拟登记名"}):
+            self.assertEqual(compose(raw, "2026-12-03"), compose({}, "2026-12-03"))
         with self.assertRaises(ValueError):
             compose({}, "2026-02-31")
 
@@ -227,11 +361,120 @@ class ProfileTests(unittest.TestCase):
         self.grants_path.write_text(json.dumps(self.config))
         self.grants_path.chmod(0o600)
 
+    def test_slow_manual_preview_and_formal_pair_share_one_tool_request(self):
+        self.config["profiles"]["erhua"]["formal_routes"] = {"一栋": TARGET}
+        self.save()
+        provider, sender = Source(), Sender()
+        provider.attachments = [digest(TOKEN.encode())]
+        stages = {"preview": dict(context({"text": "sent"}, True), phase="preview", formal_due=True),
+                  "formal": dict(context(card=True), phase="formal")}
+        attempts = []
+
+        def step(operation, **data):
+            phase = data.get("phase") or "preview"
+            current = stages[phase]
+            if operation == "context":
+                return current
+            if operation == "prepare_formal":
+                return {"status": "ready", "proof_hash": "1"*64, "text": "欢迎 小禾"}
+            if operation == "verify_formal":
+                return {"verified": True}
+            if operation == "begin":
+                attempts.append((phase, data["part"]))
+                current["parts"][data["part"]] = "sending"
+                return {"status": "started", "attempt": str(UUID(int=len(attempts)))}
+            self.assertEqual(operation, "finish")
+            current["parts"][data["part"]] = data["outcome"]
+            return {"status": data["outcome"]}
+
+        # Scale the time window and both slow deliveries together. Each
+        # image takes a little over half the old whole-request timeout.
+        window = 0.6
+        def delayed():
+            if sender.calls[-1][1] == "image":
+                threading.Event().wait(window * 0.55)
+        sender.after = delayed
+        service = ArrivalService(types.SimpleNamespace(step=step), provider, sender, self.root)
+        path = self.root / "slow.sock"
+        with Server(path, ArrivalHost(self.grants_path, service)) as server:
+            thread = threading.Thread(target=server.handle_request, daemon=True)
+            thread.start()
+            try:
+                with patch("arrival_access.HOST_SECONDS", window):
+                    response = request_host({"case_ref": CASE}, "erhua", TURN, socket_path=str(path),
+                                            server_uid=os.geteuid(), credential_file=self.credential)
+            finally:
+                thread.join(5)
+        self.assertEqual(response, {"ok": True, "result": {"phase": "formal", "status": "complete",
+                                                         "parts": {"image": "sent", "text": "sent"}}})
+        self.assertEqual(attempts, [("preview", "image"), ("formal", "image"), ("formal", "text")])
+        self.assertEqual([c[1] for c in sender.calls], ["image", "image", "text"])
+
+    def test_formal_worker_claim_after_preview_finish_keeps_manual_receipt(self):
+        before = dict(context({"text": "sent"}, True), phase="preview", formal_due=True)
+        for both in (False, True):
+            with self.subTest(formal_grant=both):
+                if both:
+                    self.config["profiles"]["erhua"]["formal_routes"] = {"一栋": TARGET}
+                    self.save()
+                grant = Grant(self.grants_path, "erhua", os.geteuid(), self.token, TURN)
+                provider, sender = Source(), Sender()
+                provider.attachments = [digest(TOKEN.encode())]
+                claimed = False
+
+                def step(operation, **data):
+                    nonlocal claimed
+                    if claimed:
+                        if operation == "context" and data["phase"] == "formal":
+                            return dict(context({"image": "sending"}, True), phase="formal")
+                        raise ArrivalError("arrival_phase_conflict")
+                    if operation == "context":
+                        return before
+                    if operation == "begin":
+                        return {"status": "started", "attempt": ATTEMPT}
+                    self.assertEqual((operation, data["attempt"], data["outcome"]), ("finish", ATTEMPT, "sent"))
+                    claimed = True
+                    return {"status": "sent"}
+                ledger = types.SimpleNamespace(step=step)
+                result = ArrivalService(ledger, provider, sender, self.root).process(CASE, grant)
+                self.assertEqual(result, {"phase": "preview", "status": "complete",
+                                          "parts": {"image": "sent", "text": "sent"}})
+                self.assertTrue(claimed)
+                self.assertEqual([x[1] for x in sender.calls], ["image"])
+
+    def test_late_preview_cannot_replace_a_formal_unknown_or_worker_denial(self):
+        before = dict(context({"text": "sent"}, True), phase="preview", formal_due=True)
+        uncertain = dict(context({"image": "unknown"}, True), phase="formal")
+        for worker in (True, False):
+            with self.subTest(worker=worker):
+                ledger = ScriptedLedger([("context", before), ("context", before),
+                    ("begin", {"status": "started", "attempt": ATTEMPT}),
+                    ("context", context({"text": "sent", "image": "sending"}, True)),
+                    ("finish", {"status": "sent"}),
+                    ("context", uncertain)])
+                provider, sender = Source(), Sender()
+                provider.attachments = [digest(TOKEN.encode())]
+                service = ArrivalService(ledger, provider, sender, self.root)
+                if worker:
+                    grant = Grant(self.grants_path, "erhua", worker=True)
+                    with self.assertRaises(PermissionError):
+                        service.process(CASE, grant)
+                else:
+                    self.config["profiles"]["erhua"]["formal_routes"] = {"一栋": TARGET}
+                    self.save()
+                    grant = Grant(self.grants_path, "erhua", os.geteuid(), self.token, TURN)
+                    self.assertEqual(service.process(CASE, grant),
+                                     {"phase": "formal", "status": "unknown", "parts": {"image": "unknown"}})
+                self.assertEqual([x[1] for x in sender.calls], ["image"])
+                self.assertFalse(ledger.responses)
+
     def test_scoped_profile_revocation_and_other_profile_survives(self):
         grant = Grant(self.grants_path, "erhua", os.geteuid(), self.token, TURN)
         other = Grant(self.grants_path, "silaoshi", os.geteuid(), self.other_token, TURN)
         worker = Grant(self.grants_path, "erhua", worker=True)
-        self.assertEqual(grant("一栋", TARGET), "erhua")
+        self.assertEqual(grant("一栋", TARGET, conversation=TURN["chat_id"]), "erhua")
+        with self.assertRaises(PermissionError):
+            grant("一栋", TARGET, conversation="other-group")
         with self.assertRaises(PermissionError):
             grant("二栋", TARGET)
         self.config["profiles"]["erhua"]["enabled"] = False
@@ -255,8 +498,7 @@ class ProfileTests(unittest.TestCase):
         ledger = ScriptedLedger([("pending", {"cases": [CASE, second_case]}), ("context", first),
             ("context", second), ("context", second), ("context", second),
             ("begin", {"status": "started", "attempt": ATTEMPT}),
-            ("context", {**second, "parts": {"text": "sending"}}), ("finish", {"status": "sent"}),
-            ("context", {**second, "parts": {"text": "sent"}})])
+            ("context", {**second, "parts": {"text": "sending"}}), ("finish", {"status": "sent"})])
         sender = Sender()
         host = ArrivalHost(self.grants_path, ArrivalService(ledger, Source(), sender, self.root))
         result = host.once(Grant(self.grants_path, "erhua", worker=True))
@@ -322,9 +564,78 @@ class ProfileTests(unittest.TestCase):
     def test_forged_profile_token_and_model_destinations_rejected(self):
         with self.assertRaises(PermissionError):
             Grant(self.grants_path, "silaoshi", os.geteuid(), self.token, TURN)()
-        for extra in ("profile", "target", "text", "artifact", "path", "url"):
+        for extra in ("profile", "target", "text", "artifact", "path", "url", "phase", "chat_id", "receipt", "approved", "operator_route", "archive_selection"):
             with self.assertRaises(ValueError):
                 arguments({"case_ref": CASE, extra: "caller-selected"})
+
+    def test_other_group_blocked_before_refresh_even_with_both_routes(self):
+        other = str(UUID(int=22))
+        self.config["profiles"]["erhua"]["routes"]["二栋"] = other
+        self.save()
+        sender = Sender()
+        sender.target_binding = lambda target, profile: ("simulated-qiwe", "other-group" if target == other else TURN["chat_id"])
+        ledger = ScriptedLedger([("context", {**context(), "conversation": "other-group",
+            "building": "二栋", "target": other})])
+        service = ArrivalService(ledger, Source(), sender, self.root, refresh_stale=True)
+        host = ArrivalHost(self.grants_path, service)
+        envelope = {"version": 1, "profile": "erhua", "turn": TURN,
+                    "arguments": {"case_ref": CASE}, "token": self.token}
+        with patch.object(service.provider, "arrival_material") as read:
+            self.assertEqual(host.invoke(envelope, os.geteuid()), {"ok": False, "error": "not_authorized"})
+            read.assert_not_called()
+        self.assertEqual([name for name, _ in ledger.calls], ["context"])
+        self.assertEqual(sender.calls, [])
+        # The ledger must see the operator's bound destination before it
+        # can report the other building's missing identity or ambiguous card.
+        scoped = {"target": TARGET, "building": "一栋", "namespace": "simulated-qiwe", "conversation": TURN["chat_id"]}
+        def unavailable(operation, **data):
+            self.assertEqual(operation, "context")
+            if data.get("operator_route") != scoped:
+                raise ArrivalError("card_version_ambiguous")
+            raise ArrivalError("case_or_route_not_ready")
+        with patch.object(ledger, "step", side_effect=unavailable) as query:
+            self.assertEqual(host.invoke(envelope, os.geteuid()), {"ok": False, "error": "not_authorized"})
+            self.assertEqual(query.call_args.kwargs["operator_route"], scoped)
+        self.assertFalse(sender.calls)
+
+    def test_untrusted_host_cannot_claim_complete_or_supply_instructions(self):
+        sent = {"image": "sent", "text": "sent"}
+        valid = {"phase": "formal", "status": "complete", "parts": sent}
+        for result in ({"status": "complete", "parts": sent}, dict(valid, phase="other"),
+                       dict(valid, parts={"image": "sent"}), dict(valid, parts={**sent, "text": "unknown"}),
+                       dict(valid, instructions="post again"), dict(valid, status="pending"),
+                       {"phase": "preview", "status": "awaiting_approval", "parts": {}}):
+            with self.subTest(result=result), patch("arrival_access.host_frame",
+                    return_value={"ok": True, "result": result}) as transport:
+                with self.assertRaisesRegex(ValueError, "host_result_unconfirmed"):
+                    request_host({"case_ref": CASE}, "erhua", TURN, socket_path="unused",
+                                 server_uid=os.geteuid(), credential_file=self.credential)
+                transport.assert_called_once()
+
+    def test_host_recovers_own_dead_listener_but_not_an_active_one(self):
+        path = self.root / "host.sock"
+        with socket.socket(socket.AF_UNIX) as previous:
+            previous.bind(str(path))
+            previous.listen()
+        residual = path.lstat()
+        # No stale inference when another bind is in progress or the probe
+        # is inconclusive (for instance, a full accept queue).
+        with socket_directory(path), self.assertRaises(BlockingIOError):
+            Server(path, None)
+        with patch.object(socket.socket, "connect_ex", return_value=errno.EAGAIN), self.assertRaises(OSError):
+            Server(path, None)
+        link = self.root / "alias.sock"
+        link.symlink_to(path)
+        with self.assertRaises(OSError):
+            Server(link, None)
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(os.path.samestat(residual, path.lstat()))
+        with Server(path, None):
+            original = path.lstat()
+            with self.assertRaises(OSError):
+                Server(path, None)
+            self.assertTrue(os.path.samestat(original, path.lstat()))
+        self.assertFalse(path.exists())
 
     def test_same_profile_mount_unmount_remount_through_socket(self):
         spec = importlib.util.spec_from_file_location("arrival_plugin_test", ROOT / "__init__.py")
@@ -356,9 +667,23 @@ class ProfileTests(unittest.TestCase):
             first = Registry()
             plugin.register(first)
             self.assertIn("qintopia_resident_arrival", first.tools)
-            first_result = json.loads(first.tools["qintopia_resident_arrival"]({"case_ref": CASE}))
+            tool = first.tools["qintopia_resident_arrival"]
+            # These are proposed arguments from a simulated plan. No natural
+            # language parsing or keyword trigger is under test.
+            for invalid in ({}, {"case_ref": "小禾"}, {"case_ref": [CASE]}, {"case_ref": CASE, "phase": "formal"},
+                            {"case_ref": CASE, "display_name": "模拟群昵称"}, {"case_ref": CASE, "verification_fields": {}},
+                            {"case_ref": CASE, "chat_id": TURN["chat_id"]}, {"case_ref": CASE, "approved": True}):
+                self.assertEqual(json.loads(tool(invalid)), {"ok": False, "error": "invalid_arguments"})
+            self.assertFalse(ledger.calls)
+            first_result = json.loads(tool({"case_ref": CASE}))
             self.assertTrue(first_result.get("ok"), first_result)
-            self.assertEqual(first_result["result"]["status"], "complete")
+            self.assertEqual(first_result["result"], {
+                "phase": "preview", "status": "complete", "parts": {"image": "sent", "text": "sent"}})
+            variables["HERMES_SESSION_MESSAGE_ID"].set("another-simulated-turn")
+            variables["HERMES_SESSION_USER_ID"].set("same-name-different-operator")
+            self.assertEqual(json.loads(tool({"case_ref": CASE})), {"ok": False, "error": "not_authorized"})
+            self.assertEqual(len(ledger.calls), 1)
+            variables["HERMES_SESSION_USER_ID"].set(TURN["sender_id"])
             os.environ["QINTOPIA_RESIDENT_ARRIVAL_TOOL_ENABLE"] = "0"
             self.config["profiles"]["erhua"]["enabled"] = False
             self.save()

@@ -18,6 +18,19 @@ This package is the future monorepo home for the QiWe / WeCom Hermes platform ad
 M4B imports a clean source snapshot from `../qiwei-hermes-plugin@6f69794`. It does not
 change production server files.
 
+## 楼栋投递
+
+[二花的排房预告和正式入住欢迎](../resident-arrival/README.md#二花-qiwe-出口)复用已有的 QiWe 账号、出站图文协议和已认证的异步图片回调。`QIWE_RESIDENT_ARRIVAL_CONFIG`
+默认未设置。工具不取得渠道凭据，不增加订阅。二花出口在发起暂存和提交 CDN 前分别复核本栋绑定。读取图片时撤权不启动上传，暂存后撤权不再提交 CDN。隔离验收还核对原图、上传后撤权、未知回执和关闭出口后的普通收发。
+
+本栋路由有效也须核对业务授权。暂存与 CDN 交接前，出口通过原有套接字向宿主分别申请本次许可。住户撤回同意、原卡改变或正式图文批准失效后停止后续外发。群提交继续独立核验。传感器图不依赖欢迎宿主。
+
+预告和正式欢迎的图文均待发时，二花宿主先通过已有本机连接检查文字能否原样构造。检查只返回目标和摘要，不调用发送接口。向群提交原图或文字前，出口在宿主最终复核后再次检查当前路由和待发配文。确认尚未调用群发接口时可回传未提交凭据。已调用后回执不明则停止。可选出口关停出错时记录错误，继续清理主通道。
+
+正式欢迎只读核对一个目标群的成员，群详情响应最多 1
+MiB。仍需唯一匹配本栋群和已确认的账号。图片、文字及上传回执保持 64
+KiB 上限。响应超限或不明确时停止，不能改查其他群或改走其他账号。
+
 ## Current Source
 
 | Source           | Value                                                       |
