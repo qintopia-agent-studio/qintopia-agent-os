@@ -1,5 +1,7 @@
 # Reports
 
+- [2026-12-28 每日新闻 P1 内容核心](2026-12-28-daily-news-content.md)
+
 - [2026-12-27 业务测试耗时与隔离](2026-12-27-business-runner.md)
 
 - [2026-12-26 PR-Agent 评审模型适配](2026-12-26-pr-agent-sol.md)

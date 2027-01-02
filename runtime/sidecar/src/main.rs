@@ -20,6 +20,8 @@ mod daily_case_report_mcp;
 mod daily_case_report_narrative;
 mod daily_case_report_render;
 mod daily_digest_publisher;
+#[cfg(test)]
+mod daily_news;
 mod db;
 mod embedding_worker;
 mod erhua_morning_brief_news;

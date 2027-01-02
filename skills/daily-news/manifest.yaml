@@ -1,0 +1,27 @@
+id: skills/daily-news
+type: skill
+name: Daily News
+owner: PatrickLiveCool
+status: draft
+risk_level: high
+description: Offline validation of source-bound news selection and formatting.
+source:
+  path: runtime/sidecar/src/daily_news
+  reference: daily-news-content
+  disposition: adopt
+production_boundary:
+  external_sends: false
+  database_writes: false
+  runtime_profile: false
+  secrets: false
+validation:
+  commands:
+    - pnpm registry:check
+    - pnpm test:sidecar daily_news
+dependencies:
+  - runtime/sidecar
+tags:
+  - skill
+  - daily-news
+next_actions:
+  - Review the first authorized caller separately.
