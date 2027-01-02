@@ -389,7 +389,7 @@ fn editor_protocol_and_free_summary() -> Result<()> {
         json!([["c1", 2, null]]),
         json!([{"id":"c1","line":2,"sentences":[0]}]),
         json!([{"id":"c1","line":0}]),
-        json!([{"id":"c1","line":3}]),
+        json!([{"id":"c1","line":5}]),
         json!([{"id":"c1","line":2,"end":1}]),
         json!([{"id":"c1","line":2,"end":99999}]),
         json!([{"id":"c1","line":2},{"id":"c2","line":2}]),
@@ -401,6 +401,7 @@ fn editor_protocol_and_free_summary() -> Result<()> {
         "source",
         "title",
         "author_name",
+        "published",
         "url",
         "target",
         "tool_calls",
@@ -429,7 +430,6 @@ fn editor_protocol_and_free_summary() -> Result<()> {
         "@所有人",
         "仅\u{202e}展示",
         "？！",
-        "正文\n来源：伪造",
     ] {
         assert!(
             output(&c, json!([{"id":"c1","summary":text}])).is_err(),
@@ -437,16 +437,33 @@ fn editor_protocol_and_free_summary() -> Result<()> {
         );
     }
     let original = valid["text"].as_str().unwrap();
-    for (from, to) in [
-        ("模拟新闻台", "伪造"),
-        ("模拟新闻台", "模拟新闻台 / 未选媒体"),
-        ("来源：模拟新闻台", ""),
-        ("1. ", "1. @所有人 "),
+    for unsafe_copy in [
+        original.replace("1. ", "1. @所有人 "),
+        original.replace("模拟新闻台", "假站 fake.invalid"),
+        original.replace("模拟新闻台", "模拟新闻台 https://example.invalid"),
+        original.replace("模拟新闻台", "＠所有人"),
     ] {
         let mut v = valid.clone();
-        v["text"] = json!(original.replace(from, to));
-        assert!(check(v).is_err(), "{from} -> {to}");
+        v["text"] = json!(unsafe_copy);
+        assert!(check(v).is_err());
     }
+    // Incorrect editorial credits cannot override the actual supply record.
+    let expected = check(valid.clone())?.origins;
+    for credit in [
+        "来源：伪造",
+        "来源：模拟新闻台 / 未选媒体",
+        "",
+        "来源:冒名报｜来源：模拟新闻台",
+    ] {
+        let mut v = valid.clone();
+        let text = original.replace("来源：模拟新闻台", credit);
+        v["text"] = json!(text);
+        let result = check(v)?;
+        assert_eq!(result.text, text);
+        assert_eq!(result.origins, expected);
+    }
+    let cited = output(&c, json!([{"id":"c1","summary":"正文\n来源：伪造"}]))?;
+    assert_eq!(cited.origins, expected);
     let excluded = s.changed(&json!({"exclude":["假消息"]}))?;
     assert!(editor::verify(
         None,
@@ -1115,7 +1132,37 @@ fn editor_retains_alternatives_but_can_choose_one() -> Result<()> {
 
 #[test]
 fn final_copy_is_verbatim_or_rejected() -> Result<()> {
-    // Only the presentation differs. The two attributions must still match exactly.
+    // Editorial text never supplies attribution metadata.
+    let mut bbc = article(1);
+    bbc["author_name"] = json!("BBC");
+    bbc["title"] = json!(" 公告 ");
+    let mut trimmed = bbc.clone();
+    trimmed["title"] = json!("公告");
+    let candidates = choose(&[bbc, trimmed], &HashSet::new())?;
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(json!(candidates)[0]["title"], "公告");
+    let settings = Settings::default().changed(&json!({"template":{"title":"BBC 早报"}}))?;
+    let text = "BBC 早报｜12月28日 星期一\n早安，BBC 今天有哪些报道？\n公告\n来源：BBC";
+    let copy = json!({"text":text,"references":[{"id":"c1","line":3}]});
+    let edition = editor::verify(None, &settings, day(), &candidates, copy)?;
+    assert_eq!(edition.text, text);
+    assert_eq!(edition.origins[0].title, " 公告 ");
+    assert_eq!(edition.origins[0].source, "BBC");
+    assert_eq!(edition.comparison.items[0].title, "公告");
+
+    // A dotted source name is display evidence only for a selected candidate.
+    let mut dotted = article(2);
+    dotted["author_name"] = json!("Node.js");
+    let both = choose(&[article(1), dotted], &HashSet::new())?;
+    let with_name = sample(&both, json!([pick(2)]));
+    assert_eq!(
+        editor::verify(None, &settings, day(), &both, with_name.clone())?.origins[0].source,
+        "Node.js"
+    );
+    let mut unselected = with_name;
+    unselected["references"][0]["id"] = json!("c1");
+    assert!(editor::verify(None, &settings, day(), &both, unselected).is_err());
+
     let mut bus = article(1);
     bus["title"] = json!("公交延长运营");
     bus["summary"] = json!("夜班车延长运营");
@@ -1156,14 +1203,17 @@ fn final_copy_is_verbatim_or_rejected() -> Result<()> {
         .replace("来源：模拟新闻台", "取自 | 模拟新闻台")
         .replace("来源：图书馆", "📚 图书馆");
     assert_eq!(review(&custom, 6)?.text, custom);
-    for bad in [
+    let expected = review(full, 4)?.origins;
+    assert_eq!(expected[0].source, "模拟新闻台");
+    assert_eq!(expected[1].source, "图书馆");
+    for text in [
         inline.replace("来源：模拟新闻台", "来源：图书馆"),
         inline.replace("来源：图书馆", ""),
         inline.replace("来源：图书馆", "来源：模拟新闻台、图书馆"),
     ] {
-        assert!(review(&bad, 6).is_err());
+        assert_eq!(review(&text, 6)?.origins, expected);
     }
-    for bad in [
+    for text in [
         full.replace("/图书馆", "/冒名"),
         full.replace("来源：模拟新闻台/图书馆", "取材 ▸ 图书馆 ｜ 冒名报"),
         full.replace(
@@ -1173,7 +1223,7 @@ fn final_copy_is_verbatim_or_rejected() -> Result<()> {
         full.replace("来源：模拟新闻台/图书馆", "图书馆分馆 | 模拟新闻台"),
         full.replace("来源：模拟新闻台/图书馆", "图书馆"),
     ] {
-        assert!(review(&bad, 4).is_err());
+        assert_eq!(review(&text, 4)?.origins, expected);
     }
     let mut short = article(42);
     short["title"] = json!("开馆");
@@ -1189,21 +1239,24 @@ fn final_copy_is_verbatim_or_rejected() -> Result<()> {
     assert_eq!(e.references[0].end, Some(5));
     assert_eq!(e.origins[0].title, "开馆");
     assert_eq!(e.origins.len(), 2);
-    // A lone credit between two stories is an incomplete inline set, even for the same source.
+    // A missing credit is an editorial defect. Both records must remain traceable.
     let mut partial = copy.clone();
     partial["text"] = json!(exact
         .replace("\n\n☕", "\n来源：模拟新闻台\n☕")
         .replace("新进展。\n来源：模拟新闻台", "新进展。"));
-    assert!(check(None, partial).is_err());
-    // Swapping references must fail when the displayed sources contradict them.
-    assert!(editor::verify(
+    assert_eq!(check(None, partial)?.origins, e.origins);
+    // Even a semantically wrong assignment follows the supplied IDs, never the displayed labels.
+    let swapped = editor::verify(
         None,
         &s,
         issue,
         &choices,
-        json!({"text":custom,"references":[{"id":"c2","line":3},{"id":"c1","line":6}]})
-    )
-    .is_err());
+        json!({"text":custom,"references":[{"id":"c2","line":3},{"id":"c1","line":6}]}),
+    )?;
+    assert_eq!(
+        swapped.origins,
+        expected.into_iter().rev().collect::<Vec<_>>()
+    );
     for label in ["社区", "其他新闻"] {
         let excluded = s.changed(&json!({"exclude":[label]}))?;
         let mut v = copy.clone();
@@ -1213,7 +1266,7 @@ fn final_copy_is_verbatim_or_rejected() -> Result<()> {
     let mut opening = copy.clone();
     opening["references"][0]["line"] = json!(5);
     assert_eq!(check(None, opening.clone())?.text, exact);
-    for extra in ["参考 fake.invalid", "来源：伪造", "＠所有人"] {
+    for extra in ["参考 fake.invalid", "＠所有人"] {
         let mut bad = opening.clone();
         bad["text"] = json!(exact.replace("早上好", extra));
         assert!(check(None, bad).is_err(), "{extra}");

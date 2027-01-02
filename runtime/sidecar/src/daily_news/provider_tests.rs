@@ -611,12 +611,16 @@ async fn offline_editions_and_rejected_responses() -> Result<()> {
     assert!(samples[3].contains("• 图书馆开放声音档案\n来源：") && !samples[3].contains("99999"));
     let mut swapped = standard.clone();
     swapped["text"] = json!(samples[0].replace("模拟城市交通报", "模拟公共文化周刊"));
-    let wrong = simulate(
+    let displayed = swapped["text"].clone();
+    let edition = simulate(
         Settings::default().changed(&json!({"template":{"title":"综合新闻"}}))?,
         vec![(200, feed.clone()), (200, answer(swapped))],
     )
-    .await?;
-    assert_eq!(wrong.unwrap_err().to_string(), "news_editor_invalid");
+    .await??;
+    assert_eq!(edition.text, displayed);
+    assert_eq!(edition.origins[0].source, "模拟城市交通报");
+    assert_eq!(edition.origins[1].source, "模拟公共文化周刊");
+    assert_eq!(edition.origins[0].link, rows[0]["url"]);
     let dupe = json!({"error_code":0,"result":{"list":[rows[0],rows[0]]}}).to_string();
     let single = simulate(
         Settings::default(),
