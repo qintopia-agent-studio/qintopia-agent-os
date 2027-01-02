@@ -1,6 +1,6 @@
 # Architecture
 
-Start with [agent-os-overview.md](agent-os-overview.md).
+从[三层架构与十项公共基础设施](agent-os-overview.md#三层架构)查职责、复用入口和历史差异。追踪一次请求时再看同页的[运行路径](agent-os-overview.md#architecture)。
 
 This directory records stable system boundaries, data flow, and architecture decisions.
 Detailed historical architecture documents should be adopted here only after owner

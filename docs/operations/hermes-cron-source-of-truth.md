@@ -1,15 +1,21 @@
 # Hermes Cron as Source of Truth
 
-Updated: 2026-08-10 Scope: all recurring Agent tasks ("定时任务") on the production
-Hermes host
+Updated: 2026-08-10 Scope: recurring Hermes Profile jobs on the production Hermes host.
+
+For plans owned by [Space automation](space-automation-runtime-production-runbook.md),
+the Space dispatcher is the sole scheduler. Do not mirror these plans into Hermes cron.
+See the [ownership map](../architecture/agent-os-overview.md#三层架构).
 
 ## Rule
 
-Recurring Agent tasks live in Hermes cron, not in release-managed systemd timers. The
-live declarations in `/home/ubuntu/.hermes/profiles/<profile>/cron/jobs.json` are the
-source of truth, so anyone can adjust a schedule, pause a task, or rewrite a prompt by
-talking to the Agent. The gateway ticks every minute and picks up changes without a
-restart.
+Recurring Hermes Profile tasks live in Hermes cron, not in release-managed systemd
+timers. The live declarations in
+`/home/ubuntu/.hermes/profiles/<profile>/cron/jobs.json` define what runs. The gateway
+polls every minute and picks up changes without a restart. This describes how changes
+take effect. For reviewed jobs, a conversation can request a change, but changes to
+`schedule.expr` or `script` require a reviewed registry PR before applying them.
+Authorized pauses and resumes that only change `enabled` remain subject to the job's
+existing approval rules. See [Governance Notes](#governance-notes).
 
 This reverses the 2026-08-09 direction that moved the Xiaoman/Erhua timers into
 release-managed systemd units. Those units are being retired task by task; see
@@ -134,15 +140,16 @@ Paths below are repository-relative; Sidecar subsections use `runtime/sidecar/`.
   deploy runner executes the fixed script path directly, so a missing execute bit fails
   production apply with exit 126. Keep `tools/deploy/check-deploy-contracts.mjs`
   enforcing this.
-- Recurring Agent timers are moving back to Hermes cron as the source of truth (owner
-  decision, 2026-08-10): live `jobs.json` under
-  `/home/ubuntu/.hermes/profiles/<profile>/cron/` is conversation-editable and wins; the
-  repository keeps sanitized declaration templates under `runtime/hermes/cron/`, wrapper
-  templates under `runtime/hermes/scripts/`, and the
-  `runtime/hermes/cron/reviewed-cron-jobs.json` allowlist registry. Version history is
-  copy-based via `deploy/sidecar/scripts/sync-hermes-cron-snapshot.sh` into a
-  server-local git repo; `jobs.json` must never be a symlink or hardlink because the
-  daemon atomically replaces it after every run. New recurring Agent tasks must follow
+- Recurring Hermes Profile timers are moving back to Hermes cron as the source of truth
+  (owner decision, 2026-08-10): live `jobs.json` under
+  `/home/ubuntu/.hermes/profiles/<profile>/cron/` defines live state under the
+  [same review rules](#governance-notes). The repository keeps sanitized declaration
+  templates under `runtime/hermes/cron/`, wrapper templates under
+  `runtime/hermes/scripts/`, and the `runtime/hermes/cron/reviewed-cron-jobs.json`
+  allowlist registry. Version history is copy-based via
+  `deploy/sidecar/scripts/sync-hermes-cron-snapshot.sh` into a server-local git repo;
+  `jobs.json` must never be a symlink or hardlink because the daemon atomically replaces
+  it after every run. New recurring Hermes Profile tasks must follow
   `docs/operations/hermes-cron-source-of-truth.md` and the migration shape in
   `docs/plans/active/hermes-cron-migration/`. Until each per-timer migration task lands,
   the existing release-managed timer rules below still apply to that timer.

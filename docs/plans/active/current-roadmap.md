@@ -125,8 +125,11 @@ unless correcting historical evidence.
 ## Active Directions
 
 1. Hermes cron source of truth
-   - Recurring Agent timers live in Hermes cron, conversation-editable; the repository
-     keeps sanitized declarations plus a copy-based snapshot sync for version history.
+   - Recurring Hermes Profile timers follow the
+     [Hermes Cron change rules](../../operations/hermes-cron-source-of-truth.md#rule).
+     [Space automation](../../operations/space-automation-runtime-production-runbook.md)
+     owns its own plans. For Hermes jobs, the repository keeps sanitized declarations
+     plus a copy-based snapshot sync for version history.
    - Execute the migration through the task breakdown in
      [hermes-cron-migration](hermes-cron-migration/README.md): task 0 builds the shared
      registry, wrapper template, snapshot sync, and smoke redesign; tasks 1-5 migrate
