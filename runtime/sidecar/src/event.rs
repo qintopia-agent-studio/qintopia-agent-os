@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use uuid::Uuid;
 
 use crate::strict_json::{
     parse_strict_bounded_slice, parse_strict_bounded_str, QIWE_STRING_DATA_LIMITS,
@@ -12,6 +13,32 @@ use crate::strict_json::{
 
 const QIWE_ASYNC_CALLBACK_COMMAND: i64 = 20_000;
 const MAX_CONVERSATION_DISPLAY_NAME_CHARS: usize = 200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ManagementTurn {
+    pub(crate) id: Uuid,
+    pub(crate) previous_id: Option<Uuid>,
+}
+
+impl ManagementTurn {
+    fn from_envelope(envelope: &Value) -> Option<Self> {
+        fn turn_id(value: &Value) -> Option<Uuid> {
+            let text = value.as_str()?;
+            let id = Uuid::parse_str(text).ok()?;
+            (text.len() == 36
+                && id.get_version() == Some(uuid::Version::Random)
+                && id.get_variant() == uuid::Variant::RFC4122)
+                .then_some(id)
+        }
+
+        let id = turn_id(envelope.get("management_turn_id")?)?;
+        let previous_id = match envelope.get("management_previous_turn_id") {
+            None => None,
+            Some(value) => Some(turn_id(value)?),
+        };
+        (previous_id != Some(id)).then_some(Self { id, previous_id })
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RawQiweEvent {
@@ -24,6 +51,20 @@ pub struct RawQiweEvent {
 }
 
 impl RawQiweEvent {
+    pub(crate) fn from_ingress_slice(
+        bytes: &[u8],
+        ingress_auth_verified: bool,
+    ) -> Result<(Self, Option<ManagementTurn>)> {
+        if !ingress_auth_verified {
+            return Ok((Self::from_slice(bytes)?, None));
+        }
+        let value = parse_strict_bounded_slice(bytes, RAW_EVENT_ENVELOPE_LIMITS)?;
+        let turn = ManagementTurn::from_envelope(&value);
+        let mut event = Self::from_value(value)?;
+        event.set_ingress_auth_verified(true);
+        Ok((event, turn))
+    }
+
     pub fn from_slice(bytes: &[u8]) -> Result<Self> {
         let value = parse_strict_bounded_slice(bytes, RAW_EVENT_ENVELOPE_LIMITS)?;
         Self::from_value(value)
@@ -810,6 +851,74 @@ mod tests {
     }
 
     #[test]
+    fn management_turn_requires_authenticated_outer_envelope() {
+        let id = Uuid::new_v4();
+        let previous_id = Uuid::new_v4();
+        let mut envelope = json!({
+            "event_id": "news-turn",
+            "ingress_auth_verified": true,
+            "payload": {"management_turn_id": previous_id, "management_previous_turn_id": id}
+        });
+        let parse = |value: &Value, authenticated| {
+            RawQiweEvent::from_ingress_slice(value.to_string().as_bytes(), authenticated)
+                .expect("ordinary message still parses")
+        };
+        assert_eq!(parse(&envelope, true).1, None);
+        envelope["management_turn_id"] = json!(id);
+        assert_eq!(
+            parse(&envelope, true).1,
+            Some(ManagementTurn {
+                id,
+                previous_id: None
+            })
+        );
+        envelope["management_previous_turn_id"] = json!(previous_id);
+        let (untrusted, turn) = parse(&envelope, false);
+        assert!(!untrusted.ingress_auth_verified);
+        assert_eq!(turn, None);
+        envelope["ingress_auth_verified"] = json!(false);
+        let (trusted, turn) = parse(&envelope, true);
+        assert!(trusted.ingress_auth_verified);
+        assert_eq!(trusted.payload, envelope["payload"]);
+        assert_eq!(
+            turn,
+            Some(ManagementTurn {
+                id,
+                previous_id: Some(previous_id)
+            })
+        );
+    }
+
+    #[test]
+    fn invalid_management_turn_discards_only_order_evidence() {
+        let id = Uuid::new_v4();
+        for invalid in [
+            Value::Null,
+            json!(42),
+            json!("not-a-uuid"),
+            json!("abccff00-e522-11cf-9987-00aa00bdce0b"),
+            json!("abccff00-e522-41cf-0987-00aa00bdce0b"),
+            json!(Uuid::new_v4().simple().to_string()),
+            json!(id),
+        ] {
+            for (current, previous) in [(json!(id), invalid.clone()), (invalid, json!(id))] {
+                let envelope = json!({
+                    "event_id": "news-invalid-turn",
+                    "payload": {"marker": "ordinary"},
+                    "management_turn_id": current,
+                    "management_previous_turn_id": previous,
+                });
+                let (event, turn) =
+                    RawQiweEvent::from_ingress_slice(envelope.to_string().as_bytes(), true)
+                        .expect("bad optional metadata must not dead-letter a valid raw event");
+                assert!(event.ingress_auth_verified);
+                assert_eq!(event.payload, envelope["payload"]);
+                assert_eq!(turn, None);
+            }
+        }
+    }
+
+    #[test]
     fn spoofed_redaction_marker_is_rebuilt_without_unknown_values() {
         let event = RawQiweEvent::from_value(json!({
             "event_id": "qiwe-callback:raw-callback-secret",
@@ -1049,6 +1158,63 @@ mod tests {
             .as_str()
             .is_some_and(|value| value.starts_with("sha256:")));
         assert!(!summary.contains("dead-letter-secret"));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "postgres-integration-tests")]
+    #[ignore = "requires guarded disposable qintopia_test PostgreSQL"]
+    async fn postgres_management_turn_freezes_on_first_authenticated_capture() -> Result<()> {
+        let pool = crate::db::connect(&postgres_integration_database_url(), 2).await?;
+        crate::db::run_migrations(&pool).await?;
+        let raw = "qintopia.qiwe.raw";
+        let trusted = "qintopia.qiwe.raw.authenticated";
+        let turn = ManagementTurn {
+            id: Uuid::new_v4(),
+            previous_id: Some(Uuid::new_v4()),
+        };
+        let read_turn = |row_id: Uuid| {
+            sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>)>(
+                "SELECT management_turn_id, management_previous_turn_id FROM qintopia_messages.raw_events WHERE id = $1",
+            )
+            .bind(row_id)
+            .fetch_one(&pool)
+        };
+        for first_turn in [Some(turn), None] {
+            let mut event = RawQiweEvent::from_value(json!({
+                "event_id": format!("news-turn-{}", Uuid::new_v4()),
+                "payload": {}
+            }))?;
+            let row_id =
+                crate::db::persist_raw_event_with_management_turn(&pool, raw, &event, Some(turn))
+                    .await?;
+            assert_eq!(read_turn(row_id).await?, (None, None));
+            event.set_ingress_auth_verified(true);
+            if first_turn.is_some() {
+                crate::db::persist_raw_event_with_management_turn(
+                    &pool, trusted, &event, first_turn,
+                )
+                .await?;
+            } else {
+                crate::db::persist_raw_event(&pool, trusted, &event).await?;
+            }
+            let expected = (
+                first_turn.map(|t| t.id),
+                first_turn.and_then(|t| t.previous_id),
+            );
+            assert_eq!(read_turn(row_id).await?, expected);
+            let replay = ManagementTurn {
+                id: Uuid::new_v4(),
+                previous_id: Some(turn.id),
+            };
+            crate::db::persist_raw_event_with_management_turn(&pool, trusted, &event, Some(replay))
+                .await?;
+            assert_eq!(read_turn(row_id).await?, expected);
+            sqlx::query("DELETE FROM qintopia_messages.raw_events WHERE id = $1")
+                .bind(row_id)
+                .execute(&pool)
+                .await?;
+        }
+        Ok(())
     }
 
     #[tokio::test]

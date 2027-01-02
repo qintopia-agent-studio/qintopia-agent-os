@@ -175,15 +175,18 @@ async fn process_payload(
         cli.trust_authenticated_raw_subject,
         subject,
     ) {
-        let mut event =
-            RawQiweEvent::from_slice(payload).map_err(|error| ProcessError::InvalidPayload {
+        let (event, turn) = RawQiweEvent::from_ingress_slice(payload, ingress_auth_verified)
+            .map_err(|error| ProcessError::InvalidPayload {
                 kind: "raw_parse_failed".to_string(),
                 error: error.to_string(),
             })?;
-        event.set_ingress_auth_verified(ingress_auth_verified);
-        let raw_event_id = db::persist_raw_event(pool, subject, &event)
-            .await
-            .map_err(ProcessError::Retryable)?;
+        let raw_event_id = match turn {
+            Some(_) => {
+                db::persist_raw_event_with_management_turn(pool, subject, &event, turn).await
+            }
+            None => db::persist_raw_event(pool, subject, &event).await,
+        }
+        .map_err(ProcessError::Retryable)?;
         let persisted_event = db::load_raw_event(pool, raw_event_id)
             .await
             .map_err(ProcessError::Retryable)?;

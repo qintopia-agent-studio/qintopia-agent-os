@@ -1,5 +1,7 @@
 # Data Design
 
+- `2027-01-02.001` [私聊管理展示证据与新闻委派](2027-01-02-management-preview.md)
+
 ## Welcome source and group projection
 
 - [2026-09-24 welcome source and group projection](2026-09-24-welcome-source-and-group-projection.md)

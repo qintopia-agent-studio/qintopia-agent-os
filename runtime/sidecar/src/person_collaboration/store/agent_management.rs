@@ -12,6 +12,9 @@ use uuid::Uuid;
 
 mod access;
 mod changes;
+mod delegation;
+mod delivery;
+pub(crate) use delivery::record_management_delivery;
 mod review;
 #[cfg(all(test, feature = "postgres-integration-tests"))]
 mod tests;
@@ -52,6 +55,18 @@ struct Gateway {
 }
 
 impl Gateway {
+    fn actor_hash(&self, tenant: &str, sender: &str) -> Result<String> {
+        Ok(digest(&serde_json::to_vec(&json!([
+            tenant,
+            self.key,
+            self.version,
+            self.namespace,
+            self.scope,
+            self.source,
+            sender
+        ]))?))
+    }
+
     async fn load(tx: &mut Tx<'_>, tenant: &str, key: &str, source: String) -> Result<Self> {
         let row = sqlx::query(
             "SELECT g.namespace, g.version, g.scope_id,
@@ -95,39 +110,49 @@ fn field(value: &Value, key: &str) -> String {
     }
 }
 
-fn original_text(
+fn qiwe_data(payload: &Value) -> Result<std::borrow::Cow<'_, Value>> {
+    use std::borrow::Cow;
+
+    use crate::strict_json::{parse_strict_bounded_str, QIWE_STRING_DATA_LIMITS};
+    // QiWe splits batched callbacks before capture. A string-encoded envelope
+    // must also contain one unambiguous object, with no duplicate keys.
+    match &payload["data"] {
+        Value::String(s) => parse_strict_bounded_str(s, QIWE_STRING_DATA_LIMITS)
+            .map(Cow::Owned)
+            .context("trusted_message_evidence_required"),
+        value => Ok(Cow::Borrowed(value)),
+    }
+}
+
+fn qiwe_origin(raw: &Value) -> Result<(String, String)> {
+    let guid = field(raw, "guid");
+    let receiver = field(raw, "userId");
+    ensure!(
+        [&guid, &receiver]
+            .iter()
+            .all(|s| !s.is_empty() && s.as_str() != "0" && !s.contains('\n'))
+            && (raw["receiverId"].is_null() || field(raw, "receiverId") == receiver),
+        "trusted_message_evidence_required"
+    );
+    Ok((guid, receiver))
+}
+
+fn original_message(
     payload: &Value,
     t: &TrustedContext,
     source: &str,
     sent: DateTime<Utc>,
-) -> Result<String> {
-    use crate::strict_json::{parse_strict_bounded_str, QIWE_STRING_DATA_LIMITS};
-    // QiWe splits batched callbacks before capture. A string-encoded envelope
-    // must also contain one unambiguous object, with no duplicate keys.
-    let decoded;
-    let raw = match &payload["data"] {
-        Value::String(s) => {
-            decoded = parse_strict_bounded_str(s, QIWE_STRING_DATA_LIMITS)
-                .context("trusted_message_evidence_required")?;
-            &decoded
-        }
-        value => value,
-    };
-    let guid = field(raw, "guid");
-    let receiver = field(raw, "userId");
+) -> Result<(String, delivery::Reference)> {
+    let data = qiwe_data(payload)?;
+    let raw = data.as_ref();
+    let (guid, receiver) = qiwe_origin(raw)?;
     let provider_id = ["msgUniqueIdentifier", "msgServerId", "requestId"]
         .into_iter()
         .map(|k| field(raw, k))
         .find(|s| !s.is_empty() && s != "0");
     ensure!(
-        !guid.is_empty()
-            && guid != "0"
-            && !receiver.is_empty()
-            && receiver != "0"
-            && t.sender_id != "0"
+        t.sender_id != "0"
             && receiver != t.sender_id
-            && !guid.contains('\n')
-            && !receiver.contains('\n')
             && digest(format!("{guid}\n{receiver}").as_bytes()) == source
             && [&raw["fromRoomId"], &payload["fromGroup"]]
                 .iter()
@@ -138,17 +163,17 @@ fn original_text(
             && matches!(field(raw, "msgType").as_str(), "0" | "2")
             && field(raw, "timestamp").parse::<i64>().ok() == Some(sent.timestamp())
             && field(raw, "senderId") == t.sender_id
-            && (raw["receiverId"].is_null() || field(raw, "receiverId") == receiver)
             && provider_id.as_deref() == Some(&t.message_id)
             && t.message_id != guid,
         "trusted_message_evidence_required"
     );
-    raw["msgData"]["content"]
+    let text = raw["msgData"]["content"]
         .as_str()
         .or_else(|| raw["content"].as_str())
         .filter(|s| !s.is_empty() && s.len() <= 32_000)
         .map(str::to_owned)
-        .context("trusted_message_evidence_required")
+        .context("trusted_message_evidence_required")?;
+    Ok((text, delivery::Reference::from_event(raw, &guid, &receiver)))
 }
 
 struct Turn {
@@ -158,6 +183,7 @@ struct Turn {
     message: Uuid,
     received: DateTime<Utc>,
     text: String,
+    reference: delivery::Reference,
     version: i64,
     now: DateTime<Utc>,
 }
@@ -191,7 +217,13 @@ pub(crate) async fn invoke(
     invoke_verified(store, gateway, &t, tool, args, source, receipt).await
 }
 
-type Receipt = (Uuid, DateTime<Utc>, String);
+struct Receipt {
+    message: Uuid,
+    received: DateTime<Utc>,
+    text: String,
+    reference: delivery::Reference,
+}
+
 async fn trusted_receipt(
     store: &Store,
     gateway: &str,
@@ -217,8 +249,14 @@ async fn trusted_receipt(
            AND r.source='qiwe' AND r.ingress_auth_verified AND r.subject='qintopia.qiwe.raw.authenticated'")
         .bind(&store.tenant).bind(&t.sender_id).bind(&t.message_id).fetch_optional(&store.pool).await?;
     let Some(row) = row else { return Ok(None) };
-    let text = original_text(&row.get("payload"), t, source, row.get("sent_at"))?;
-    Ok(Some((row.get("id"), row.get("received_at"), text)))
+    let sent = row.get("sent_at");
+    let (text, reference) = original_message(&row.get("payload"), t, source, sent)?;
+    Ok(Some(Receipt {
+        message: row.get("id"),
+        received: row.get("received_at"),
+        text,
+        reference,
+    }))
 }
 
 async fn invoke_verified(
@@ -228,27 +266,20 @@ async fn invoke_verified(
     tool: &str,
     args: Value,
     source: String,
-    (message, received, text): Receipt,
+    receipt: Receipt,
 ) -> Result<Value> {
     let (mut tx, version, now) = store.begin().await?;
     let gateway = Gateway::load(&mut tx, &store.tenant, gateway, source).await?;
     ensure!(gateway.agent_active, "agent_tool_denied");
-    let actor_hash = digest(&serde_json::to_vec(&json!([
-        &store.tenant,
-        gateway.key,
-        gateway.version,
-        gateway.namespace,
-        gateway.scope,
-        gateway.source,
-        t.sender_id
-    ]))?);
+    let actor_hash = gateway.actor_hash(&store.tenant, &t.sender_id)?;
     let turn = Turn {
         gateway,
         actor_hash,
         sender: t.sender_id.clone(),
-        message,
-        received,
-        text,
+        message: receipt.message,
+        received: receipt.received,
+        text: receipt.text,
+        reference: receipt.reference,
         version,
         now,
     };
@@ -264,7 +295,9 @@ async fn invoke_verified(
     let action: Action =
         serde_json::from_value(args).map_err(|_| anyhow::anyhow!("invalid_arguments"))?;
     let result = match action {
-        Action::CheckReply {} => changes::confirm(store, &mut tx, &turn, &access, tool).await?,
+        Action::CheckReply { receipt } => {
+            changes::confirm(store, &mut tx, &turn, &access, tool, receipt).await?
+        }
         _ => changes::prepare(store, &mut tx, &turn, &access, tool, action).await?,
     };
     tx.commit().await.context("outcome_unknown")?;

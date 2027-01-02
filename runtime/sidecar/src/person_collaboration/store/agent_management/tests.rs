@@ -83,7 +83,19 @@ impl Scenario {
     }
 
     async fn call(&self, sender: &str, event: &str, tool: &str, args: Value) -> Result<Value> {
-        let payload = json!({"operation":"person_foundation_tool","schema_version":1,"agent":"erhua",
+        self.invoke(sender, event, tool, args, "person_foundation_tool")
+            .await
+    }
+
+    async fn invoke(
+        &self,
+        sender: &str,
+        event: &str,
+        tool: &str,
+        args: Value,
+        operation: &str,
+    ) -> Result<Value> {
+        let payload = json!({"operation":operation,"schema_version":1,"agent":"erhua",
             "tool":tool,"arguments":args,"token":"fixture","trusted_context":{
                 "platform":"qiwe","chat_type":"direct","chat_id":sender,"sender_id":sender,
                 "message_id":event,"gateway_id":GATEWAY}});
@@ -606,4 +618,7 @@ async fn replacement_owner_cannot_recover_an_old_private_receipt() -> Result<()>
     Ok(())
 }
 
+// Both isolated tests temporarily change the same capability registration.
+static REGISTRATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+mod delegation;
 mod socket;

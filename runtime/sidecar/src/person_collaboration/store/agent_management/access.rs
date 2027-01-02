@@ -39,6 +39,7 @@ pub(super) struct Access {
     pub owner: bool,
     pub applications: Vec<Member>,
     pub groups: Vec<Group>,
+    pub delegations: std::collections::BTreeMap<String, delegation::Declaration>,
     pub simulated: bool,
     pub pending: Option<Uuid>,
     pub link: Option<(Uuid, i64)>,
@@ -63,6 +64,7 @@ impl Access {
             owner: false,
             applications: vec![],
             groups: vec![],
+            delegations: Default::default(),
             simulated: !store.is_live(),
             pending: None,
             link: None,
@@ -140,6 +142,7 @@ impl Access {
             return Ok(access);
         }
         access.owner = current.id == owner.id;
+        access.delegations = delegation::load(tx).await?;
 
         // A scope can contain several rooms. Always intersect with an exact,
         // unambiguous active binding and the original issuer's current authority.
@@ -154,7 +157,7 @@ impl Access {
              LEFT JOIN qintopia_agent_os.agent_management_grants d ON d.tenant_key=b.tenant_key
                AND d.binding_id=b.id AND d.binding_version=b.version AND d.revoked_at IS NULL
                AND d.issuer=$2 AND (d.expires_at IS NULL OR d.expires_at>$3)
-               AND ($4 OR d.recipient=$5) AND ($6 OR d.capability='group_operations')
+               AND ($4 OR d.recipient=$5) AND (d.capability='group_operations' OR ($6 AND d.capability='broadcast_plan') OR EXISTS (SELECT 1 FROM qintopia_agent_os.management_delegations cap WHERE cap.capability_key=d.capability AND cap.actions ?& d.actions))
              WHERE b.tenant_key=$1 AND b.revoked_at IS NULL
                AND NOT EXISTS (SELECT 1 FROM qintopia_agent_os.collaboration_ledger ledger
                  WHERE ledger.tenant_key=b.tenant_key AND ledger.kind='group'
@@ -254,6 +257,9 @@ impl Access {
     fn summary(&self, group: &Group) -> Value {
         let rights = if self.owner {
             let mut rights = json!({"group_operations":["view","history"]});
+            for (key, spec) in &self.delegations {
+                rights[key] = json!(spec.actions.keys().collect::<Vec<_>>());
+            }
             if self.simulated {
                 rights["broadcast_plan"] = json!(["view", "change_time", "pause", "resume"]);
             }
@@ -309,10 +315,14 @@ impl Access {
         }
         ensure!(self.member.is_some(), "management_verification_required");
         match view {
-            "groups" => Ok(
-                json!({"groups":self.groups.iter().map(|g|self.summary(g)).collect::<Vec<_>>(),
-                                  "simulated":self.simulated}),
-            ),
+            "groups" => {
+                let mut result = json!({"groups":self.groups.iter().map(|g|self.summary(g)).collect::<Vec<_>>(),
+                                  "simulated":self.simulated});
+                if self.owner {
+                    result["delegations"] = json!(self.delegations);
+                }
+                Ok(result)
+            }
             "applications" => {
                 ensure!(self.owner, "management_denied");
                 Ok(json!({"applications":self.applications.iter()
