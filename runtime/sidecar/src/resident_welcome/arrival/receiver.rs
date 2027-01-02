@@ -200,6 +200,25 @@ mod tests {
         sqlx::query("UPDATE qintopia_agent_os.welcome_sources SET execution_epoch=2 WHERE source_instance=$1")
             .bind(&source).execute(&store.pool).await?;
         assert!(store.finish(&claim, false).await.is_err());
+        sqlx::query(
+            "UPDATE qintopia_agent_os.welcome_sources SET enabled=false WHERE source_instance=$1",
+        )
+        .bind(&source)
+        .execute(&store.pool)
+        .await?;
+        let replay = ingress::receive(&store, &request, keys, now, Entry::ResidentArrival).await;
+        assert_eq!(replay.status, 200);
+        assert_eq!(replay.body["receipt_id"], first.body["receipt_id"]);
+        assert_eq!(
+            ingress::receive(&store, &request, keys, now + 400, Entry::ResidentArrival)
+                .await
+                .status,
+            401
+        );
+        assert!(store
+            .claim_for(&source, property, Uuid::new_v4(), true)
+            .await?
+            .is_none());
 
         // The same event type in the existing shared fixture stays with its
         // original owner when no arrival route has been enabled.

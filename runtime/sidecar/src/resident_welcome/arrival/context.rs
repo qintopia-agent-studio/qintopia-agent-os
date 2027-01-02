@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 // Bounded scan and locked decision use the same admission evidence.
 // A pre-upgrade receipt can finish only its own already announced stay.
+// A newer order notice blocks the old target until PMS readback catches up.
 pub(super) const PREVIEW_EVENT: &str = "EXISTS(SELECT 1
     FROM qintopia_agent_os.welcome_inbox i
     JOIN qintopia_agent_os.work_items w ON w.id=i.work_item_id
@@ -32,13 +33,14 @@ pub(super) const PREVIEW_EVENT: &str = "EXISTS(SELECT 1
             AND run.destination_basis->>'target_version'=t.version::text
             AND p.part='text' AND p.status='sent' AND p.receipt_hash IS NOT NULL
             AND i.received_at<=p.updated_at)))
-    WHERE i.source_instance=c.source_instance AND i.property_id=c.property_id AND i.status='completed'
-        AND i.envelope->>'event_type' IN ('pms.order.created','pms.stay.arrangement_changed')
-        AND i.envelope->>'origin'='live' AND i.envelope->>'aggregate_type'='order' AND i.envelope->>'aggregate_id'=c.order_id
-        AND i.envelope->'refs'->>'order_id'=c.order_id AND i.envelope->'refs'->>'stay_id'=c.stay_id
-        AND (i.envelope->>'recorded_at')::timestamptz>=r.activated_at
-        AND (i.envelope->>'recorded_at')::timestamptz>=s.admission_after
-        AND (i.envelope->>'aggregate_revision')::numeric<=v.revision
+    WHERE i.source_instance=c.source_instance AND i.property_id=c.property_id
+        AND i.envelope->>'aggregate_type'='order' AND i.envelope->>'aggregate_id'=c.order_id
+    HAVING max((i.envelope->>'aggregate_revision')::numeric)<=v.revision
+        AND bool_or(i.status='completed' AND i.envelope->>'origin'='live'
+            AND i.envelope->>'event_type' IN ('pms.order.created','pms.stay.arrangement_changed')
+            AND i.envelope->'refs'->>'order_id'=c.order_id AND i.envelope->'refs'->>'stay_id'=c.stay_id
+            AND (i.envelope->>'recorded_at')::timestamptz>=r.activated_at
+            AND (i.envelope->>'recorded_at')::timestamptz>=s.admission_after)
     )";
 
 pub(super) async fn current(

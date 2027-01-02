@@ -213,18 +213,61 @@ async fn resident_arrival_postgres_receipts_and_races() -> Result<()> {
     Ok(())
 }
 
+async fn pending_cases(f: &Fixture) -> Result<Value> {
+    fixture_request(
+        &f.welcome.pool,
+        &f.tenant,
+        json!({"profile":"erhua","operation":"pending"}),
+    )
+    .await
+}
+
+async fn check_move_awaiting_readback() -> Result<()> {
+    let f = configured(true).await?;
+    let mut next: Snapshot = serde_json::from_value(stored_projection(&f, 0).await?)?;
+    assert_eq!(context(&f, 0).await?["destination"]["building"], "一栋");
+    next.revision = (next.revision.parse::<u64>()? + 1).to_string();
+    next.building = "二栋".into();
+    let notice = stay_event(&next, "pms.stay.arrangement_changed", "live")?;
+    let receipt = f.welcome.accept(&notice).await?;
+    let claim = f
+        .welcome
+        .claim(&next.source, &next.property, Uuid::new_v4())
+        .await?
+        .unwrap();
+    assert_eq!(claim.inbox_id, receipt.receipt_id);
+    // The order GET was unavailable. Until the retry, only the other case is actionable.
+    f.welcome.retry_inbox(&claim).await?;
+    assert_eq!(pending_cases(&f).await?["cases"], json!([case(&f, 1)]));
+    assert_eq!(
+        context(&f, 0).await.unwrap_err().to_string(),
+        "case_or_route_not_ready"
+    );
+    sqlx::query("UPDATE qintopia_agent_os.work_items SET available_at=now() WHERE id=$1")
+        .bind(claim.work_item_id)
+        .execute(&f.welcome.pool)
+        .await?;
+    next.observed_at = Utc::now();
+    consume(&f, &notice, &next).await?;
+    // The cursor may wrap or resume after the unaffected case.
+    assert!(pending_cases(&f).await?["cases"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(case(&f, 0))));
+    let current = context(&f, 0).await?;
+    assert_eq!(current["destination"]["building"], "二栋");
+    assert_eq!(current["destination"]["target"], json!(target(&f, 1)));
+    Ok(())
+}
+
 // The scanner and the locked case decision must agree. One historical
 // text receipt must not enable a new announcement for a different case.
 async fn check_preview_provenance() -> Result<()> {
     let f = configured(true).await?;
-    let pending = || {
-        fixture_request(
-            &f.welcome.pool,
-            &f.tenant,
-            json!({"profile":"erhua","operation":"pending"}),
-        )
-    };
-    assert_eq!(pending().await?["cases"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        pending_cases(&f).await?["cases"].as_array().unwrap().len(),
+        2
+    );
     let text = start(&f, 0, "text").await?;
     finish(&f, 0, "text", &text, "sent").await?;
     let change = |metadata: Value| {
@@ -248,14 +291,14 @@ async fn check_preview_provenance() -> Result<()> {
         json!({"arrival_mode":"synthetic","arrival_epoch":epoch+1}),
     ] {
         assert_eq!(change(wrong).await?.rows_affected(), 2);
-        assert_eq!(pending().await?["cases"], json!([]));
+        assert_eq!(pending_cases(&f).await?["cases"], json!([]));
         assert_eq!(
             context(&f, 0).await.unwrap_err().to_string(),
             "case_or_route_not_ready"
         );
     }
     assert_eq!(change(json!({})).await?.rows_affected(), 2);
-    assert_eq!(pending().await?["cases"], json!([case(&f, 0)]));
+    assert_eq!(pending_cases(&f).await?["cases"], json!([case(&f, 0)]));
     assert_eq!(
         context(&f, 1).await.unwrap_err().to_string(),
         "case_or_route_not_ready"
@@ -270,6 +313,7 @@ async fn check_preview_provenance() -> Result<()> {
 #[ignore = "requires isolated loopback PostgreSQL"]
 async fn resident_arrival_postgres_admission_and_revocation() -> Result<()> {
     check_preview_provenance().await?;
+    check_move_awaiting_readback().await?;
     // Work recorded before opting into Erhua belongs to the shared workflow.
     let shared = configured(false).await?;
     let routes = |enabled: bool| {
@@ -716,8 +760,12 @@ async fn resident_arrival_postgres_shared_feed_cannot_own_live_route() -> Result
             .expect("fixture receipt must not be acknowledged as live"),
     );
     assert!(claim_live().await?.is_none());
+    assert_eq!(
+        store.accept(&simulated).await?.receipt_id,
+        fixture_ack.receipt_id
+    );
     let first = store.accept_for(&event, Entry::ResidentArrival).await?;
-    assert!(store.accept(&event).await.is_err());
+    conflict(store.accept(&event).await.err().expect("dedicated receipt"));
     assert_eq!(
         store
             .accept_for(&event, Entry::ResidentArrival)
@@ -734,6 +782,13 @@ async fn resident_arrival_postgres_shared_feed_cannot_own_live_route() -> Result
     .bind(source)
     .execute(&store.pool)
     .await?;
+    assert_eq!(
+        store
+            .accept_for(&event, Entry::ResidentArrival)
+            .await?
+            .receipt_id,
+        first.receipt_id
+    );
     let old = verified("shadow")?;
     let shadow = store.accept(&old).await?;
     assert_eq!(store.accept(&old).await?.receipt_id, shadow.receipt_id);

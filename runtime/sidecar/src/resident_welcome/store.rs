@@ -29,15 +29,14 @@ pub struct Claim {
     epoch: i64,
 }
 
-// Live uses the dedicated listener. The shared listener creates Erhua
-// work only for opted-in synthetic sources. A switch to shadow preserves
-// that receipt, but claim_for still requires the exact original mode.
-// Untagged legacy work was created by both listeners; ownership is unknown.
+// $3 identifies the actual listener, independent of the current source mode.
+// A duplicate can recover its receipt, but only the original mode and epoch
+// can claim the work. Untagged legacy work has no known listener.
 const SAME_INGRESS: &str = "(
     (w.requester_agent='erhua' AND w.target_agent='erhua'
         AND w.metadata ? 'arrival_epoch'
-        AND w.metadata->>'arrival_mode'=CASE WHEN s.mode='live' THEN 'live' ELSE 'synthetic' END)
-    OR (s.mode<>'live' AND w.requester_agent='anan' AND w.target_agent='anan'
+        AND w.metadata->>'arrival_mode'=CASE WHEN $3 THEN 'live' ELSE 'synthetic' END)
+    OR (NOT $3 AND w.requester_agent='anan' AND w.target_agent='anan'
         AND w.metadata->>'arrival_mode' IN ('synthetic','shadow')))";
 
 impl Store {
@@ -249,29 +248,34 @@ async fn accept_tx(
         .ok_or_else(|| reject(403,"unregistered_source"))?;
     let mode = source.get::<String, _>("mode");
     let arrival_receiver = matches!(entry, Entry::ResidentArrival);
-    if arrival_receiver {
-        if mode != "live" || !source.get::<bool, _>("active") {
-            return Err(reject(503, "arrival_source_inactive").into());
-        }
+    let admit_new = if arrival_receiver {
+        mode == "live" && source.get::<bool, _>("active")
     } else {
-        ensure!(mode != "live", "live_ingress_not_activated");
-    }
+        mode != "live"
+    };
     let receipt = Uuid::new_v4();
-    let inserted = sqlx::query("INSERT INTO qintopia_agent_os.welcome_inbox(id,source_instance,property_id,event_id,body_hash,envelope) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (source_instance,event_id) DO NOTHING")
+    let inserted = admit_new && sqlx::query("INSERT INTO qintopia_agent_os.welcome_inbox(id,source_instance,property_id,event_id,body_hash,envelope)
+        VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (source_instance,event_id) DO NOTHING")
         .bind(receipt).bind(&e.source_instance).bind(&e.property_id).bind(&e.event_id)
-        .bind(&event.body_hash).bind(serde_json::to_value(e)?).execute(&mut **tx).await?.rows_affected();
-    if inserted == 0 {
-        let row = sqlx::query(&format!(
+        .bind(&event.body_hash).bind(serde_json::to_value(e)?).execute(&mut **tx).await?.rows_affected() == 1;
+    if !inserted {
+        let prior = sqlx::query(&format!(
             "SELECT i.id,i.body_hash,coalesce({SAME_INGRESS},false) AS same_ingress
              FROM qintopia_agent_os.welcome_inbox i
-             JOIN qintopia_agent_os.welcome_sources s USING(source_instance,property_id)
              LEFT JOIN qintopia_agent_os.work_items w ON w.id=i.work_item_id
              WHERE i.source_instance=$1 AND i.event_id=$2"
         ))
         .bind(&e.source_instance)
         .bind(&e.event_id)
-        .fetch_one(&mut **tx)
+        .bind(arrival_receiver)
+        .fetch_optional(&mut **tx)
         .await?;
+        let Some(row) = prior else {
+            if arrival_receiver {
+                return Err(reject(503, "arrival_source_inactive").into());
+            }
+            bail!("live_ingress_not_activated");
+        };
         if row.get::<String, _>("body_hash") != event.body_hash {
             return Err(reject(409, "event_body_conflict").into());
         }
