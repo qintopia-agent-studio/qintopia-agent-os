@@ -65,10 +65,7 @@ fn clean(s: &str, max: usize) -> bool {
 }
 
 fn safe_text(s: &str) -> bool {
-    !s.chars().any(display_control)
-        && !s.contains("://")
-        && !s.contains("@")
-        && !s.to_ascii_lowercase().contains("www.")
+    !s.chars().any(display_control) && !s.contains("@")
 }
 
 impl Settings {
@@ -87,7 +84,6 @@ impl Settings {
                     .iter()
                     .all(|s| !s.trim().is_empty() && clean(s, 40))
                 && clean(&t.title, 40)
-                && !editor::WEB.is_match(&t.title)
                 && !t.title.trim().is_empty()
                 && clean(&t.instructions, 600)
                 && t.reference.chars().count() <= MAX_EDITION_CHARS

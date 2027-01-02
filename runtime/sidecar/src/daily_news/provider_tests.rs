@@ -277,7 +277,11 @@ async fn round_trip(preview: Option<usize>) -> Result<()> {
     } else {
         "https://example.invalid/n"
     };
-    let origin = format!("模拟编辑部 {}", Url::parse(link)?);
+    let summary = if idn {
+        "本期包含 3 个案例。原文见 新闻.中国/公告。"
+    } else {
+        "本期包含 3 个案例。原文见 EXAMPLE.invalid/公告/42，参考 other.invalid/93。"
+    };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let client = loopback(addr)?;
@@ -293,13 +297,9 @@ async fn round_trip(preview: Option<usize>) -> Result<()> {
                 assert!(!head.contains("Authorization") && !head.contains("sim-editor"));
                 assert_eq!(data,format!("key=sim-supplier&page_size=20&page={}", EXPECTED_PAGES[stage-1]));
                 if stage == pages { clock.set(start + Duration::seconds(2)); }
-                let mut article=json!({"id":"sim","title":"模拟大模型应用发布 example.invalid/n",
-                    "url":"https://example.invalid/n","publish_date":"2026-12-26 08:00:01",
-                    "author_name":"模拟编辑部","chat_id":"sim-group","admin":"sim-actor","summary":"本期包含 3 个案例。原文见 EXAMPLE.invalid/公告/42，参考 other.invalid/93。"});
-                if idn {
-                    article["url"]=json!(link);
-                    article["summary"]=json!(format!("本期包含 3 个案例。原文见 新闻.中国/公告，参考 {}。", &origin.split_once("://").unwrap().1));
-                }
+                let article=json!({"id":"sim","title":"模拟大模型应用发布 example.invalid/n",
+                    "url":link,"publish_date":"2026-12-26 08:00:01",
+                    "author_name":"模拟编辑部","chat_id":"sim-group","admin":"sim-actor","summary":summary});
                 let future=json!({"id":"later","title":"模拟明日科技报道",
                     "url":"https://example.invalid/later","publish_date":"2026-12-26 08:00:03",
                     "author_name":"模拟资讯社","summary":"稍后发布。"});
@@ -312,7 +312,7 @@ async fn round_trip(preview: Option<usize>) -> Result<()> {
             }else{
                 assert!(head.starts_with("POST /chat/completions HTTP/1.1"));
                 assert!(head.contains("Authorization: Bearer sim-editor"));
-                assert!(!data.contains("sim-supplier") && !data.contains("example.invalid") && !data.contains("sim-editor"));
+                assert!(!data.contains("sim-supplier") && !data.contains(link) && !data.contains("sim-editor"));
                 let payload:Value=serde_json::from_str(&data)?;
                 assert_eq!(payload["model"],"fixture");
                 assert!(payload["tools"].is_null());
@@ -321,13 +321,13 @@ async fn round_trip(preview: Option<usize>) -> Result<()> {
                 assert_eq!(fields, json!({"date":"12月26日","weekday":"星期六","previous":null,"budget":fields["budget"],"category":"ai","preference":"","exclude":[],"limit":15,
                     "template":Settings::default().template,
                     "exclusive":[["c1","c2"]],
-                    "candidates":[{"id":"c1","title":"模拟大模型应用发布 □","summary":"本期包含 3 个案例。原文见 □，参考 □。",
+                    "candidates":[{"id":"c1","title":"模拟大模型应用发布 example.invalid/n","summary":summary,
                         "source":"模拟编辑部","published":"2026-12-26T00:00:01Z"},
-                    {"id":"c2","title":"模拟小模型应用发布","summary":"本期包含 3 个案例。原文另见 □，涉及 Node.js。","source":"模拟编辑部","published":"2026-12-26T00:00:01Z"}]}));
+                    {"id":"c2","title":"模拟小模型应用发布","summary":"本期包含 3 个案例。原文另见 mirror.example.invalid，涉及 Node.js。","source":"模拟编辑部","published":"2026-12-26T00:00:01Z"}]}));
                 assert!(!data.contains("sim-group") && !data.contains("sim-actor"));
                 assert_eq!(fields["candidates"][0]["id"],"c1");
                 assert_eq!(fields["limit"],15);
-                let story=if short{"模拟大模型应用发布 □"}else{"本次发布涵盖 3 个案例。"};
+                let story=if short{"模拟大模型应用发布"}else{"本次发布涵盖 3 个案例。"};
                 let reply=json!({"text":format!("每日新闻 · 12月26日 星期六\n{story}\n来源：模拟编辑部\n🌸 秦托邦 · 二花编辑"),"references":[{"id":"c1","line":2}]});
                 json!({"choices":[{"finish_reason":"stop","message":{"content":reply.to_string()}}]})
             }.to_string();
@@ -373,7 +373,7 @@ async fn round_trip(preview: Option<usize>) -> Result<()> {
         "模拟大模型应用发布 example.invalid/n"
     );
     assert!(edition.text.contains("来源：模拟编辑部") && !edition.text.contains("example.invalid"));
-    assert_eq!(edition.text.contains("模拟大模型应用发布 □"), short);
+    assert_eq!(edition.text.contains("模拟大模型应用发布"), short);
     assert!(edition.text.chars().count() <= preview.unwrap_or(4000).min(4000));
     for bad in [
         json!({"choices":[{"message":{"content":"{}"}}]}),
@@ -622,6 +622,20 @@ async fn offline_editions_and_rejected_responses() -> Result<()> {
     assert_eq!(edition.origins[1].source, "模拟公共文化周刊");
     assert_eq!(edition.origins[0].link, rows[0]["url"]);
     let dupe = json!({"error_code":0,"result":{"list":[rows[0],rows[0]]}}).to_string();
+    let text = "新".repeat(4000);
+    let copy = json!({"text":text,"references":[{"id":"c1","line":1}]});
+    let escaped = copy.to_string().replace('新', r"\u65b0");
+    assert!(escaped.len() > 16 * 1024);
+    let wire =
+        json!({"choices":[{"finish_reason":"stop","message":{"content":escaped}}]}).to_string();
+    for body in [answer(copy), wire] {
+        let edition =
+            simulate(Settings::default(), vec![(200, dupe.clone()), (200, body)]).await??;
+        assert_eq!(edition.text, text);
+    }
+    let mut oversized = answer(json!({"text":"新闻","references":[]})).into_bytes();
+    oversized.resize(64 * 1024 + 1, b' ');
+    assert!(parse_edit(&oversized).is_err());
     let single = simulate(
         Settings::default(),
         vec![

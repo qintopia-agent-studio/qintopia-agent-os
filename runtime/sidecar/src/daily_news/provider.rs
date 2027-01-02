@@ -8,6 +8,8 @@ use std::time::Duration as Timeout;
 use url::Url;
 use zeroize::Zeroizing;
 
+const MAX_EDIT_RESPONSE_BYTES: usize = 64 * 1024;
+
 // Service names are data. URLs, headers and credentials never come from a plan.
 #[derive(Serialize)]
 pub(crate) struct Provider {
@@ -211,7 +213,7 @@ impl Client {
                     ("Authorization", auth.to_string()),
                 ],
                 &body,
-                64 * 1024,
+                MAX_EDIT_RESPONSE_BYTES,
             )
             .map_err(|_| anyhow::anyhow!("news_editor_failed"))?;
         ensure!(response.status == 200, "news_editor_failed");
@@ -220,8 +222,10 @@ impl Client {
 }
 
 fn parse_edit(body: &[u8]) -> Result<Value> {
-    let data = parse_strict_bounded_slice(body, registry_json_limits(64 * 1024))
-        .context("news_editor_invalid")?;
+    // message.content holds the entire encoded edition, including JSON escapes.
+    let mut envelope = registry_json_limits(MAX_EDIT_RESPONSE_BYTES);
+    envelope.max_string_bytes = MAX_EDIT_RESPONSE_BYTES;
+    let data = parse_strict_bounded_slice(body, envelope).context("news_editor_invalid")?;
     let message = &data["choices"][0]["message"];
     ensure!(
         data["error"].is_null()
@@ -234,7 +238,7 @@ fn parse_edit(body: &[u8]) -> Result<Value> {
     );
     parse_strict_bounded_str(
         message["content"].as_str().context("news_editor_invalid")?,
-        registry_json_limits(16 * 1024),
+        registry_json_limits(MAX_EDIT_RESPONSE_BYTES),
     )
     .context("news_editor_invalid")
 }
