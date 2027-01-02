@@ -104,7 +104,7 @@ async fn handle(stream: &mut TcpStream, port: u16, store: &Store, key: &SigningK
                 &incoming,
                 std::slice::from_ref(key),
                 Utc::now().timestamp(),
-                true,
+                ingress::Entry::ResidentArrival,
             )
             .await
         }
@@ -132,6 +132,7 @@ mod tests {
     use super::*;
     use crate::local_http::Request;
     use crate::resident_welcome::tests::{headers, key, raw_event};
+    use ingress::Entry;
     use uuid::Uuid;
 
     #[tokio::test]
@@ -155,7 +156,7 @@ mod tests {
             body: raw,
         };
         assert_eq!(
-            ingress::receive(&store, &request, keys, now, true)
+            ingress::receive(&store, &request, keys, now, Entry::ResidentArrival)
                 .await
                 .status,
             503
@@ -163,21 +164,31 @@ mod tests {
         sqlx::query("UPDATE qintopia_agent_os.welcome_sources SET enabled=true,rebuilding=false,execution_epoch=1,admission_after=now()-interval '1 minute' WHERE source_instance=$1")
             .bind(&source).execute(&store.pool).await?;
         assert_ne!(
-            ingress::receive(&store, &request, keys, now, false)
+            ingress::receive(&store, &request, keys, now, Entry::Shared)
                 .await
                 .status,
             202
         );
         assert_eq!(
-            ingress::receive(&store, &request, keys, now + 400, true)
+            ingress::receive(&store, &request, keys, now + 400, Entry::ResidentArrival)
                 .await
                 .status,
             401
         );
-        let first = ingress::receive(&store, &request, keys, now, true).await;
-        let duplicate = ingress::receive(&store, &request, keys, now, true).await;
+        assert!(!sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_inbox WHERE source_instance=$1)"
+        ).bind(&source).fetch_one(&store.pool).await?);
+        let first = ingress::receive(&store, &request, keys, now, Entry::ResidentArrival).await;
+        let duplicate = ingress::receive(&store, &request, keys, now, Entry::ResidentArrival).await;
         assert_eq!((first.status, duplicate.status), (202, 200));
         assert_eq!(first.body["receipt_id"], duplicate.body["receipt_id"]);
+        // No target has been configured yet. Only the dedicated endpoint can own
+        // this intake, and no ordinary worker can claim it.
+        assert!(sqlx::query_scalar::<_, bool>(
+            "SELECT w.requester_agent='erhua' AND w.target_agent='erhua' AND w.metadata->>'arrival_epoch'='1'
+             FROM qintopia_agent_os.welcome_inbox i JOIN qintopia_agent_os.work_items w ON w.id=i.work_item_id
+             WHERE i.source_instance=$1"
+        ).bind(&source).fetch_one(&store.pool).await?);
         assert!(store
             .claim(&source, property, Uuid::new_v4())
             .await?
@@ -189,6 +200,42 @@ mod tests {
         sqlx::query("UPDATE qintopia_agent_os.welcome_sources SET execution_epoch=2 WHERE source_instance=$1")
             .bind(&source).execute(&store.pool).await?;
         assert!(store.finish(&claim, false).await.is_err());
+        sqlx::query(
+            "UPDATE qintopia_agent_os.welcome_sources SET enabled=false WHERE source_instance=$1",
+        )
+        .bind(&source)
+        .execute(&store.pool)
+        .await?;
+        let replay = ingress::receive(&store, &request, keys, now, Entry::ResidentArrival).await;
+        assert_eq!(replay.status, 200);
+        assert_eq!(replay.body["receipt_id"], first.body["receipt_id"]);
+        assert_eq!(
+            ingress::receive(&store, &request, keys, now + 400, Entry::ResidentArrival)
+                .await
+                .status,
+            401
+        );
+        assert!(store
+            .claim_for(&source, property, Uuid::new_v4(), true)
+            .await?
+            .is_none());
+
+        // The same event type in the existing shared fixture stays with its
+        // original owner when no arrival route has been enabled.
+        let shared = format!("synthetic-legacy-{}", Uuid::new_v4());
+        sqlx::query("INSERT INTO qintopia_agent_os.welcome_sources(source_instance,property_id,mode) VALUES ($1,$2,'synthetic')")
+            .bind(&shared).bind(property).execute(&store.pool).await?;
+        let event = protocol::VerifiedEvent::from_feed(
+            &raw_event(&shared, "event-2", "1", "pms.order.created"),
+            &shared,
+            property,
+        )?;
+        let old = store.accept(&event).await?;
+        assert!(sqlx::query_scalar::<_, bool>(
+            "SELECT w.requester_agent='anan' AND w.target_agent='anan' AND w.metadata->>'arrival_epoch'='0'
+             FROM qintopia_agent_os.welcome_inbox i JOIN qintopia_agent_os.work_items w ON w.id=i.work_item_id
+             WHERE i.id=$1"
+        ).bind(old.receipt_id).fetch_one(&store.pool).await?);
         Ok(())
     }
 }

@@ -1,5 +1,7 @@
 # Reports
 
+- [2027-01-01 居民欢迎分阶段接续与隔离验收](2027-01-01-resident-arrival.md)
+
 - [2026-12-27 业务测试耗时与隔离](2026-12-27-business-runner.md)
 
 - [2026-12-26 PR-Agent 评审模型适配](2026-12-26-pr-agent-sol.md)

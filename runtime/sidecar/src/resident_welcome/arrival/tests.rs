@@ -23,6 +23,25 @@ async fn context(f: &Fixture, n: usize) -> Result<Value> {
     request(f, n, json!({"operation":"context"})).await
 }
 
+async fn stored_projection(f: &Fixture, n: usize) -> Result<Value> {
+    let raw:Value=sqlx::query_scalar("SELECT v.projection FROM qintopia_agent_os.welcome_cases c JOIN qintopia_agent_os.welcome_source_versions v ON v.source_instance=c.source_instance AND v.property_id=c.property_id AND v.aggregate_type='order' AND v.aggregate_id=c.order_id WHERE c.id=$1")
+        .bind(case(f,n)).fetch_one(&f.welcome.pool).await?;
+    Ok(raw)
+}
+
+fn stay_event(snapshot: &Snapshot, kind: &str, origin: &str) -> Result<VerifiedEvent> {
+    let envelope = json!({"schema_version":"pms.events.v1","event_id":format!("arrival-{}",Uuid::new_v4()),
+        "source_instance":snapshot.source,"property_id":snapshot.property,"event_type":kind,"aggregate_type":"order",
+        "aggregate_id":snapshot.order,"aggregate_revision":snapshot.revision,"recorded_at":Utc::now(),"effective_at":null,
+        "source_fact_ref":"simulated-allocation","publish_seq":snapshot.revision,"refs":{"order_id":snapshot.order,"stay_id":snapshot.stay},"origin":origin});
+    VerifiedEvent::from_feed(
+        &serde_json::to_vec(&envelope)?,
+        &snapshot.source,
+        &snapshot.property,
+    )
+    .map_err(Into::into)
+}
+
 async fn event(
     f: &Fixture,
     n: usize,
@@ -31,9 +50,7 @@ async fn event(
     state: StayState,
     building: Option<&str>,
 ) -> Result<()> {
-    let raw:Value=sqlx::query_scalar("SELECT v.projection FROM qintopia_agent_os.welcome_cases c JOIN qintopia_agent_os.welcome_source_versions v ON v.source_instance=c.source_instance AND v.property_id=c.property_id AND v.aggregate_type='order' AND v.aggregate_id=c.order_id WHERE c.id=$1")
-        .bind(case(f,n)).fetch_one(&f.welcome.pool).await?;
-    let mut snapshot: Snapshot = serde_json::from_value(raw)?;
+    let mut snapshot: Snapshot = serde_json::from_value(stored_projection(f, n).await?)?;
     snapshot.revision = (snapshot.revision.parse::<u64>()? + 1).to_string();
     snapshot.state = state;
     snapshot.arrival_date = Some(Utc::now().date_naive() + Duration::days(2));
@@ -41,26 +58,20 @@ async fn event(
     if let Some(building) = building {
         snapshot.building = building.into();
     }
-    let envelope = json!({"schema_version":"pms.events.v1","event_id":format!("arrival-{}",Uuid::new_v4()),
-        "source_instance":snapshot.source,"property_id":snapshot.property,"event_type":kind,"aggregate_type":"order",
-        "aggregate_id":snapshot.order,"aggregate_revision":snapshot.revision,"recorded_at":Utc::now(),"effective_at":null,
-        "source_fact_ref":"simulated-allocation","publish_seq":snapshot.revision,"refs":{"order_id":snapshot.order,"stay_id":snapshot.stay},"origin":origin});
-    let verified = VerifiedEvent::from_feed(
-        &serde_json::to_vec(&envelope)?,
-        &snapshot.source,
-        &snapshot.property,
-    )?;
-    let ack = f.welcome.accept(&verified).await?;
+    let verified = stay_event(&snapshot, kind, origin)?;
+    consume(f, &verified, &snapshot).await
+}
+
+async fn consume(f: &Fixture, event: &VerifiedEvent, read: &Snapshot) -> Result<()> {
+    let ack = f.welcome.accept(event).await?;
     let claim = f
         .welcome
-        .claim(&snapshot.source, &snapshot.property, Uuid::new_v4())
+        .claim(&read.source, &read.property, Uuid::new_v4())
         .await?
         .unwrap();
-    f.welcome.consume_snapshot(&claim, &snapshot).await?;
-    assert_eq!(
-        f.welcome.accept(&verified).await?.receipt_id,
-        ack.receipt_id
-    );
+    assert_eq!(claim.inbox_id, ack.receipt_id);
+    f.welcome.consume_snapshot(&claim, read).await?;
+    assert_eq!(f.welcome.accept(event).await?.receipt_id, ack.receipt_id);
     Ok(())
 }
 
@@ -202,9 +213,146 @@ async fn resident_arrival_postgres_receipts_and_races() -> Result<()> {
     Ok(())
 }
 
+async fn pending_cases(f: &Fixture) -> Result<Value> {
+    fixture_request(
+        &f.welcome.pool,
+        &f.tenant,
+        json!({"profile":"erhua","operation":"pending"}),
+    )
+    .await
+}
+
+async fn check_move_awaiting_readback() -> Result<()> {
+    let f = configured(true).await?;
+    let mut next: Snapshot = serde_json::from_value(stored_projection(&f, 0).await?)?;
+    assert_eq!(context(&f, 0).await?["destination"]["building"], "一栋");
+    next.revision = (next.revision.parse::<u64>()? + 1).to_string();
+    next.building = "二栋".into();
+    let notice = stay_event(&next, "pms.stay.arrangement_changed", "live")?;
+    let receipt = f.welcome.accept(&notice).await?;
+    let claim = f
+        .welcome
+        .claim(&next.source, &next.property, Uuid::new_v4())
+        .await?
+        .unwrap();
+    assert_eq!(claim.inbox_id, receipt.receipt_id);
+    // The order GET was unavailable. Until the retry, only the other case is actionable.
+    f.welcome.retry_inbox(&claim).await?;
+    assert_eq!(pending_cases(&f).await?["cases"], json!([case(&f, 1)]));
+    assert_eq!(
+        context(&f, 0).await.unwrap_err().to_string(),
+        "case_or_route_not_ready"
+    );
+    sqlx::query("UPDATE qintopia_agent_os.work_items SET available_at=now() WHERE id=$1")
+        .bind(claim.work_item_id)
+        .execute(&f.welcome.pool)
+        .await?;
+    next.observed_at = Utc::now();
+    consume(&f, &notice, &next).await?;
+    // The cursor may wrap or resume after the unaffected case.
+    assert!(pending_cases(&f).await?["cases"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(case(&f, 0))));
+    let current = context(&f, 0).await?;
+    assert_eq!(current["destination"]["building"], "二栋");
+    assert_eq!(current["destination"]["target"], json!(target(&f, 1)));
+    Ok(())
+}
+
+// The scanner and the locked case decision must agree. One historical
+// text receipt must not enable a new announcement for a different case.
+async fn check_preview_provenance() -> Result<()> {
+    let f = configured(true).await?;
+    assert_eq!(
+        pending_cases(&f).await?["cases"].as_array().unwrap().len(),
+        2
+    );
+    let text = start(&f, 0, "text").await?;
+    finish(&f, 0, "text", &text, "sent").await?;
+    let change = |metadata: Value| {
+        sqlx::query(
+            "UPDATE qintopia_agent_os.work_items w SET metadata=$2
+        FROM qintopia_agent_os.welcome_inbox i WHERE w.id=i.work_item_id
+        AND i.source_instance=$1 AND w.metadata ? 'arrival_mode'",
+        )
+        .bind(f.seed["source"].as_str().unwrap())
+        .bind(metadata)
+        .execute(&f.welcome.pool)
+    };
+    let epoch: i64 = sqlx::query_scalar(
+        "SELECT execution_epoch FROM qintopia_agent_os.welcome_sources WHERE source_instance=$1",
+    )
+    .bind(f.seed["source"].as_str().unwrap())
+    .fetch_one(&f.welcome.pool)
+    .await?;
+    for wrong in [
+        json!({"arrival_mode":"live","arrival_epoch":epoch}),
+        json!({"arrival_mode":"synthetic","arrival_epoch":epoch+1}),
+    ] {
+        assert_eq!(change(wrong).await?.rows_affected(), 2);
+        assert_eq!(pending_cases(&f).await?["cases"], json!([]));
+        assert_eq!(
+            context(&f, 0).await.unwrap_err().to_string(),
+            "case_or_route_not_ready"
+        );
+    }
+    assert_eq!(change(json!({})).await?.rows_affected(), 2);
+    assert_eq!(pending_cases(&f).await?["cases"], json!([case(&f, 0)]));
+    assert_eq!(
+        context(&f, 1).await.unwrap_err().to_string(),
+        "case_or_route_not_ready"
+    );
+    assert_eq!(start(&f, 0, "text").await?["status"], "sent");
+    card(&f, 0, false).await?;
+    assert_eq!(start(&f, 0, "image").await?["status"], "started");
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires isolated loopback PostgreSQL"]
 async fn resident_arrival_postgres_admission_and_revocation() -> Result<()> {
+    check_preview_provenance().await?;
+    check_move_awaiting_readback().await?;
+    // Work recorded before opting into Erhua belongs to the shared workflow.
+    let shared = configured(false).await?;
+    let routes = |enabled: bool| {
+        sqlx::query(
+            "UPDATE qintopia_agent_os.resident_arrival_routes SET enabled=$2 WHERE tenant_key=$1",
+        )
+        .bind(&shared.tenant)
+        .bind(enabled)
+        .execute(&shared.welcome.pool)
+    };
+    routes(false).await?;
+    event(
+        &shared,
+        0,
+        "pms.order.created",
+        "live",
+        StayState::Reserved,
+        None,
+    )
+    .await?;
+    event(
+        &shared,
+        1,
+        "pms.stay.checked_in",
+        "live",
+        StayState::InHouse,
+        None,
+    )
+    .await?;
+    routes(true).await?;
+    assert_eq!(
+        context(&shared, 0).await.unwrap_err().to_string(),
+        "case_or_route_not_ready"
+    );
+    assert!(stored_projection(&shared, 1)
+        .await?
+        .get("arrival_check_in")
+        .is_none());
+
     let f = configured(false).await?;
     assert!(context(&f, 0).await.is_err());
     event(
@@ -545,5 +693,468 @@ async fn arrival_green_pms_booking() -> Result<()> {
         .await
         .is_err());
     tx.commit().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL"]
+async fn resident_arrival_postgres_shared_feed_cannot_own_live_route() -> Result<()> {
+    use crate::resident_welcome::{ingress::Entry, tests::raw_event};
+    let f = configured(false).await?;
+    let store = &f.welcome;
+    let source = f.seed["source"].as_str().unwrap();
+    let property = "fixture-property";
+    let claim_shared = || store.claim(source, property, Uuid::new_v4());
+    let claim_live = || store.claim_for(source, property, Uuid::new_v4(), true);
+    let verified = |id| {
+        VerifiedEvent::from_feed(
+            &raw_event(source, id, "1", "pms.order.created"),
+            source,
+            property,
+        )
+    };
+    let event = verified("shared-first")?;
+    // Same receiving agent as production, but admitted on the shared fixture.
+    sqlx::query(
+        "UPDATE qintopia_agent_os.welcome_sources SET execution_epoch=7 WHERE source_instance=$1",
+    )
+    .bind(source)
+    .execute(&store.pool)
+    .await?;
+    let simulated = verified("routed-fixture")?;
+    let fixture_ack = store.accept(&simulated).await?;
+    sqlx::query("UPDATE qintopia_agent_os.welcome_sources SET mode='live', enabled=true, rebuilding=false, cursor=NULL, execution_epoch=7, admission_after=now()-interval '1 minute' WHERE source_instance=$1")
+        .bind(source).execute(&store.pool).await?;
+    assert_eq!(
+        store
+            .accept_page(source, property, None, "empty", &[])
+            .await
+            .unwrap_err()
+            .to_string(),
+        "live_ingress_not_activated"
+    );
+    assert_eq!(
+        store
+            .accept_page(source, property, None, "next", std::slice::from_ref(&event))
+            .await
+            .unwrap_err()
+            .to_string(),
+        "live_ingress_not_activated"
+    );
+    assert!(sqlx::query_scalar::<_,bool>("SELECT cursor IS NULL AND NOT EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_inbox WHERE source_instance=$1 AND event_id='shared-first') FROM qintopia_agent_os.welcome_sources WHERE source_instance=$1")
+        .bind(source).fetch_one(&store.pool).await?);
+    let conflict = |error: anyhow::Error| {
+        let rejection = error
+            .downcast::<crate::resident_welcome::protocol::Rejection>()
+            .unwrap();
+        assert_eq!(
+            (rejection.status, rejection.code),
+            (409, "event_ingress_conflict")
+        );
+    };
+    conflict(
+        store
+            .accept_for(&simulated, Entry::ResidentArrival)
+            .await
+            .err()
+            .expect("fixture receipt must not be acknowledged as live"),
+    );
+    assert!(claim_live().await?.is_none());
+    assert_eq!(
+        store.accept(&simulated).await?.receipt_id,
+        fixture_ack.receipt_id
+    );
+    let first = store.accept_for(&event, Entry::ResidentArrival).await?;
+    conflict(store.accept(&event).await.err().expect("dedicated receipt"));
+    assert_eq!(
+        store
+            .accept_for(&event, Entry::ResidentArrival)
+            .await?
+            .receipt_id,
+        first.receipt_id
+    );
+    assert!(sqlx::query_scalar::<_,bool>("SELECT w.target_agent='erhua' AND w.metadata->>'arrival_epoch'='7' FROM qintopia_agent_os.work_items w JOIN qintopia_agent_os.welcome_inbox i ON i.work_item_id=w.id WHERE i.id=$1")
+        .bind(first.receipt_id).fetch_one(&store.pool).await?);
+
+    sqlx::query(
+        "UPDATE qintopia_agent_os.welcome_sources SET mode='shadow' WHERE source_instance=$1",
+    )
+    .bind(source)
+    .execute(&store.pool)
+    .await?;
+    assert_eq!(
+        store
+            .accept_for(&event, Entry::ResidentArrival)
+            .await?
+            .receipt_id,
+        first.receipt_id
+    );
+    let old = verified("shadow")?;
+    let shadow = store.accept(&old).await?;
+    assert_eq!(store.accept(&old).await?.receipt_id, shadow.receipt_id);
+    conflict(
+        store
+            .accept(&event)
+            .await
+            .err()
+            .expect("dedicated receipt must not become shared"),
+    );
+    let err = store
+        .accept_page(
+            source,
+            property,
+            None,
+            "cross",
+            std::slice::from_ref(&event),
+        )
+        .await
+        .unwrap_err();
+    conflict(err);
+    // Same shared listener, different mode: acknowledge the original work
+    // and advance the page without letting this worker consume it.
+    assert_eq!(
+        store.accept(&simulated).await?.receipt_id,
+        fixture_ack.receipt_id
+    );
+    store
+        .accept_page(
+            source,
+            property,
+            None,
+            "shared",
+            std::slice::from_ref(&simulated),
+        )
+        .await?;
+    let held = claim_shared().await?.unwrap();
+    assert_eq!(held.inbox_id, shadow.receipt_id);
+    assert!(claim_shared().await?.is_none());
+    let queued = verified("queued-shadow")?;
+    store.accept(&queued).await?;
+    // Model an upgrade with a receipt already returned by the old listener.
+    // Neither the old Anan assignment nor the envelope identifies that listener.
+    let legacy = verified("legacy")?;
+    let unlabelled = store.accept(&legacy).await?;
+    let cleared=sqlx::query("UPDATE qintopia_agent_os.work_items w SET metadata=metadata-'arrival_mode'-'arrival_epoch'
+        FROM qintopia_agent_os.welcome_inbox i WHERE i.id=$1 AND w.id=i.work_item_id AND i.status='queued'")
+        .bind(unlabelled.receipt_id).execute(&store.pool).await?;
+    assert_eq!(cleared.rows_affected(), 1);
+    sqlx::query(
+        "UPDATE qintopia_agent_os.welcome_sources SET mode='live' WHERE source_instance=$1",
+    )
+    .bind(source)
+    .execute(&store.pool)
+    .await?;
+    conflict(
+        store
+            .accept_for(&old, Entry::ResidentArrival)
+            .await
+            .err()
+            .expect("shadow receipt must not become live"),
+    );
+    assert_eq!(
+        store.finish(&held, false).await.unwrap_err().to_string(),
+        "arrival_source_changed"
+    );
+    conflict(
+        store
+            .accept_for(&legacy, Entry::ResidentArrival)
+            .await
+            .err()
+            .expect("do not adopt ambiguous old work"),
+    );
+    let live = claim_live().await?.unwrap();
+    assert_eq!(live.inbox_id, first.receipt_id);
+    store.finish(&live, false).await?;
+    assert!(claim_live().await?.is_none());
+    assert!(sqlx::query_scalar::<_,bool>("SELECT s.cursor='shared' AND i.status='queued' AND w.target_agent='erhua' FROM qintopia_agent_os.welcome_sources s JOIN qintopia_agent_os.welcome_inbox i USING(source_instance,property_id) JOIN qintopia_agent_os.work_items w ON w.id=i.work_item_id WHERE i.id=$1")
+        .bind(fixture_ack.receipt_id).fetch_one(&store.pool).await?);
+    assert!(sqlx::query_scalar::<_,bool>("SELECT w.target_agent='anan' AND w.metadata->>'arrival_epoch'='7' FROM qintopia_agent_os.work_items w JOIN qintopia_agent_os.welcome_inbox i ON i.work_item_id=w.id WHERE i.id=$1")
+        .bind(shadow.receipt_id).fetch_one(&store.pool).await?);
+
+    // A switch must not reinterpret queued or lease-expired shadow work.
+    sqlx::query("UPDATE qintopia_agent_os.work_items SET claim_expires_at=now()-interval '1 second' WHERE id=$1")
+        .bind(held.work_item_id).execute(&store.pool).await?;
+    sqlx::query(
+        "UPDATE qintopia_agent_os.welcome_sources SET mode='synthetic' WHERE source_instance=$1",
+    )
+    .bind(source)
+    .execute(&store.pool)
+    .await?;
+    let fixture = claim_shared().await?.unwrap();
+    assert_eq!(fixture.inbox_id, fixture_ack.receipt_id);
+    store.finish(&fixture, false).await?;
+    conflict(store.accept(&legacy).await.err().expect("unknown listener"));
+    assert!(claim_shared().await?.is_none());
+    sqlx::query(
+        "UPDATE qintopia_agent_os.welcome_sources SET mode='shadow' WHERE source_instance=$1",
+    )
+    .bind(source)
+    .execute(&store.pool)
+    .await?;
+    assert_eq!(store.accept(&old).await?.receipt_id, shadow.receipt_id);
+    let resumed = claim_shared().await?.unwrap();
+    assert_eq!(resumed.inbox_id, held.inbox_id);
+    assert!(resumed.fence > held.fence);
+    store.finish(&resumed, false).await?;
+    // A restart in the same mode cannot adopt old work, even after lease expiry.
+    let expired = claim_shared().await?.unwrap();
+    let waiting = verified("pending-shadow")?;
+    let receipt = store.accept(&waiting).await?;
+    sqlx::query("UPDATE qintopia_agent_os.work_items SET claim_expires_at=now()-interval '1 second' WHERE id=$1")
+        .bind(expired.work_item_id).execute(&store.pool).await?;
+    sqlx::query(
+        "UPDATE qintopia_agent_os.welcome_sources SET execution_epoch=8 WHERE source_instance=$1",
+    )
+    .bind(source)
+    .execute(&store.pool)
+    .await?;
+    assert_eq!(store.accept(&waiting).await?.receipt_id, receipt.receipt_id);
+    assert!(claim_shared().await?.is_none());
+    let fresh = store.accept(&verified("new-shadow")?).await?;
+    assert_eq!(claim_shared().await?.unwrap().inbox_id, fresh.receipt_id);
+    // The old dedicated listener also used an untagged Anan work item.
+    sqlx::query(
+        "UPDATE qintopia_agent_os.work_items SET metadata=metadata-'arrival_mode'-'arrival_epoch' WHERE id=$1",
+    )
+    .bind(resumed.work_item_id)
+    .execute(&store.pool)
+    .await?;
+    conflict(
+        store
+            .accept(&old)
+            .await
+            .err()
+            .expect("unknown completed listener"),
+    );
+    conflict(
+        store
+            .accept_page(
+                source,
+                property,
+                Some("shared"),
+                "invalid",
+                std::slice::from_ref(&old),
+            )
+            .await
+            .unwrap_err(),
+    );
+    assert!(sqlx::query_scalar::<_,bool>("SELECT s.cursor='shared' AND i.status='completed' FROM qintopia_agent_os.welcome_sources s JOIN qintopia_agent_os.welcome_inbox i USING(source_instance,property_id) WHERE i.id=$1")
+       .bind(resumed.inbox_id).fetch_one(&store.pool).await?);
+    Ok(())
+}
+
+// A fresh signature authenticates the delivery, not the time of the stay.
+async fn signed_check_in_time(ahead: bool, historical: bool) -> Result<()> {
+    use crate::resident_welcome::{
+        ingress::Entry,
+        protocol,
+        tests::{headers, key},
+    };
+    let f = configured(false).await?;
+    let store = &f.welcome;
+    let mut snapshot: Snapshot = serde_json::from_value(stored_projection(&f, 0).await?)?;
+    let version = snapshot.revision.parse::<u64>()? + 1;
+    snapshot.revision = version.to_string();
+    snapshot.state = StayState::InHouse;
+    let now = Utc::now();
+    sqlx::query(
+        "UPDATE qintopia_agent_os.welcome_sources SET mode='live', enabled=true,rebuilding=false,
+        execution_epoch=execution_epoch+1,admission_after=$2 WHERE source_instance=$1",
+    )
+    .bind(&snapshot.source)
+    .bind(now - Duration::minutes(1))
+    .execute(&store.pool)
+    .await?;
+    let mut fact = stay_event(&snapshot, "pms.stay.checked_in", "live")?.envelope;
+    if historical {
+        fact.recorded_at = now - Duration::days(1);
+    }
+    let raw = serde_json::to_vec(&fact)?;
+    let k = key(&snapshot.source);
+    let signed = protocol::verify(
+        &raw,
+        &headers(&raw, now.timestamp(), &k),
+        &[k],
+        now.timestamp(),
+    )?;
+    let mut events = vec![signed];
+    if ahead {
+        snapshot.revision = (version + 1).to_string();
+        events.push(stay_event(&snapshot, "pms.order.context_changed", "live")?);
+    }
+    for event in events {
+        let accepted = store.accept_for(&event, Entry::ResidentArrival).await?;
+        let claim = store
+            .claim_for(&snapshot.source, &snapshot.property, Uuid::new_v4(), true)
+            .await?
+            .unwrap();
+        assert_eq!(accepted.receipt_id, claim.inbox_id);
+        snapshot.observed_at = Utc::now();
+        store.consume_snapshot(&claim, &snapshot).await?;
+        if historical {
+            let saved = stored_projection(&f, 0).await?;
+            assert!(
+                saved.get("arrival_check_in").is_none()
+                    && saved.get("arrival_pending_check_in").is_none()
+            );
+        }
+    }
+    let saved = stored_projection(&f, 0).await?;
+    assert_eq!(saved.get("arrival_check_in").is_some(), !historical);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL"]
+async fn resident_arrival_postgres_only_continuous_check_in_is_retained() -> Result<()> {
+    for ahead in [false, true] {
+        for historical in [false, true] {
+            signed_check_in_time(ahead, historical).await?;
+        }
+    }
+
+    // Both notifications can read the newer order. The original sign-in is
+    // still needed; PMS alone determines the effective building.
+    for reverse in [false, true] {
+        for (kind, origin, state, expected) in [
+            (
+                "pms.order.context_changed",
+                "live",
+                StayState::InHouse,
+                true,
+            ),
+            (
+                "pms.stay.arrangement_changed",
+                "live",
+                StayState::InHouse,
+                true,
+            ),
+            (
+                "pms.stay.check_in_revoked",
+                "historical_correction",
+                StayState::Reserved,
+                false,
+            ),
+            ("pms.stay.checked_out", "live", StayState::Terminated, false),
+        ] {
+            let f = configured(false).await?;
+            let mut first: Snapshot = serde_json::from_value(stored_projection(&f, 0).await?)?;
+            let v = first.revision.parse::<u64>()? + 1;
+            first.revision = v.to_string();
+            first.state = StayState::InHouse;
+            first.observed_at = Utc::now();
+            let check_in = stay_event(&first, "pms.stay.checked_in", "live")?;
+            let mut latest = first.clone();
+            latest.revision = (v + 1).to_string();
+            latest.state = state;
+            if kind == "pms.stay.arrangement_changed" {
+                latest.building = "二栋".into();
+            }
+            latest.observed_at = Utc::now();
+            let change = stay_event(&latest, kind, origin)?;
+            let pair = if reverse {
+                [(&change, &latest), (&check_in, &first)]
+            } else {
+                [(&check_in, &latest), (&change, &latest)]
+            };
+            for (index, (notice, read)) in pair.into_iter().enumerate() {
+                consume(&f, notice, read).await?;
+                let saved = stored_projection(&f, 0).await?;
+                assert_eq!(saved["revision"], latest.revision);
+                assert_eq!(saved["building"], latest.building);
+                assert_eq!(saved["observed_at"], json!(latest.observed_at));
+                assert_eq!(
+                    saved.get("arrival_check_in").is_some(),
+                    index == 1 && expected,
+                    "{kind} reverse={reverse}"
+                );
+            }
+            if kind == "pms.stay.checked_out" {
+                // REVOKE_CHECK_OUT emits two corrections with the same revision.
+                latest.revision = (v + 2).to_string();
+                latest.state = StayState::InHouse;
+                latest.observed_at = Utc::now();
+                for correction in ["pms.stay.check_out_revoked", "pms.stay.arrangement_changed"] {
+                    consume(
+                        &f,
+                        &stay_event(&latest, correction, "historical_correction")?,
+                        &latest,
+                    )
+                    .await?;
+                    assert!(stored_projection(&f, 0)
+                        .await?
+                        .get("arrival_check_in")
+                        .is_none());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL"]
+async fn resident_arrival_postgres_current_stay_and_effective_move() -> Result<()> {
+    let f = configured(false).await?;
+    let mut snap: Snapshot = serde_json::from_value(stored_projection(&f, 0).await?)?;
+    let v = snap.revision.parse::<u64>()? + 1;
+    snap.revision = v.to_string();
+    snap.state = StayState::InHouse;
+    snap.observed_at = Utc::now();
+    f.welcome.apply_snapshot(None, &snap).await?;
+    assert!(stored_projection(&f, 0)
+        .await?
+        .get("arrival_check_in")
+        .is_none());
+    let check_in = stay_event(&snap, "pms.stay.checked_in", "live")?;
+    consume(&f, &check_in, &snap).await?;
+    let proof = stored_projection(&f, 0).await?["arrival_check_in"].clone();
+    assert_eq!(proof["event"], check_in.envelope.event_id);
+
+    // A future move is recorded today and becomes current tomorrow.
+    snap.revision = (v + 1).to_string();
+    snap.observed_at = Utc::now();
+    consume(
+        &f,
+        &stay_event(&snap, "pms.stay.arrangement_changed", "live")?,
+        &snap,
+    )
+    .await?;
+    let before = stored_projection(&f, 0).await?;
+    assert_eq!(before["building"], "一栋");
+    assert_eq!(before["arrival_check_in"], proof);
+    snap.business_date += Duration::days(1);
+    snap.building = "二栋".into();
+    snap.observed_at = Utc::now();
+    f.welcome.apply_snapshot(None, &snap).await?;
+    let after = stored_projection(&f, 0).await?;
+    assert_eq!(after["building"], "二栋");
+    assert_eq!(after["arrival_check_in"], proof);
+
+    // A missing event might be a revocation. A GET alone cannot fill it.
+    snap.revision = (v + 2).to_string();
+    let missing = stay_event(&snap, "pms.order.context_changed", "live")?;
+    snap.revision = (v + 3).to_string();
+    snap.observed_at = Utc::now();
+    consume(
+        &f,
+        &stay_event(&snap, "pms.order.context_changed", "live")?,
+        &snap,
+    )
+    .await?;
+    assert!(stored_projection(&f, 0)
+        .await?
+        .get("arrival_check_in")
+        .is_none());
+    consume(&f, &missing, &snap).await?;
+    assert_eq!(stored_projection(&f, 0).await?["arrival_check_in"], proof);
+    sqlx::query("UPDATE qintopia_agent_os.welcome_sources SET execution_epoch=execution_epoch+1 WHERE source_instance=$1 AND property_id=$2")
+        .bind(&snap.source).bind(&snap.property).execute(&f.welcome.pool).await?;
+    snap.observed_at = Utc::now();
+    f.welcome.apply_snapshot(None, &snap).await?;
+    assert!(stored_projection(&f, 0)
+        .await?
+        .get("arrival_check_in")
+        .is_none());
     Ok(())
 }

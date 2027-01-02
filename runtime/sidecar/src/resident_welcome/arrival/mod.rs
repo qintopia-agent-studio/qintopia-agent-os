@@ -248,7 +248,7 @@ pub(super) async fn pending(
         .bind(&scope.tenant).bind(profile).fetch_one(&mut **tx).await?;
     let mut rows = vec![];
     for _ in 0..2 {
-        rows=sqlx::query_scalar("SELECT DISTINCT c.id FROM qintopia_agent_os.welcome_cases c
+        rows=sqlx::query_scalar(&format!("SELECT DISTINCT c.id FROM qintopia_agent_os.welcome_cases c
             JOIN qintopia_agent_os.welcome_source_versions v ON v.source_instance=c.source_instance AND v.property_id=c.property_id AND v.aggregate_type='order' AND v.aggregate_id=c.order_id
             JOIN qintopia_agent_os.welcome_sources s ON s.source_instance=c.source_instance AND s.property_id=c.property_id AND s.enabled AND NOT s.rebuilding AND s.mode=$4
             JOIN qintopia_agent_os.welcome_targets t ON t.source_instance=c.source_instance AND t.property_id=c.property_id AND t.kind='building' AND t.building_code=v.projection->>'building' AND t.enabled
@@ -256,11 +256,8 @@ pub(super) async fn pending(
             WHERE ($3::uuid IS NULL OR c.id>$3) AND NOT c.manual_hold AND c.application_id IS NOT NULL
             AND (SELECT count(*) FROM qintopia_agent_os.resident_arrival_parts p WHERE p.case_id=c.id AND p.status='sent')<2
             AND NOT EXISTS(SELECT 1 FROM qintopia_agent_os.resident_arrival_parts p WHERE p.case_id=c.id AND p.status IN ('sending','unknown'))
-            AND EXISTS(SELECT 1 FROM qintopia_agent_os.welcome_inbox i WHERE i.source_instance=c.source_instance AND i.property_id=c.property_id AND i.status='completed'
-                AND i.envelope->>'aggregate_type'='order' AND i.envelope->>'aggregate_id'=c.order_id AND i.envelope->>'origin'='live'
-                AND i.envelope->>'event_type' IN ('pms.order.created','pms.stay.arrangement_changed')
-                AND (i.envelope->>'recorded_at')::timestamptz>=r.activated_at AND (i.envelope->>'recorded_at')::timestamptz>=s.admission_after)
-            ORDER BY c.id LIMIT 100")
+            AND {}
+            ORDER BY c.id LIMIT 100", context::PREVIEW_EVENT))
             .bind(&scope.tenant).bind(profile).bind(after).bind(&scope.mode).fetch_all(&mut **tx).await?;
         if !rows.is_empty() || after.is_none() {
             break;

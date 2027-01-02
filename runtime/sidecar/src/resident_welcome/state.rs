@@ -94,6 +94,58 @@ pub fn compare_revision(a: &str, b: &str) -> std::cmp::Ordering {
     a.len().cmp(&b.len()).then_with(|| a.cmp(b))
 }
 
+// A PMS readback identifies the current stay and building, but not the
+// check-in that started it. Look up that receipt in the original inbox.
+// A gap can hide a revocation, so wait for the missing receipt, not a timer.
+async fn current_check_in(
+    tx: &mut Transaction<'_, Postgres>,
+    snapshot: &Snapshot,
+    claim: Option<&Claim>,
+) -> Result<Option<Value>> {
+    if snapshot.state != StayState::InHouse
+        || !snapshot.current_arrangement
+        || !snapshot.inventory_reserved
+        || snapshot.building.trim().is_empty()
+    {
+        return Ok(None);
+    }
+    sqlx::query_scalar(
+        "WITH facts AS (
+           SELECT i.event_id, i.envelope->>'event_type' AS kind,
+                  (i.envelope->>'aggregate_revision')::numeric AS rev,
+                  (i.status='completed' OR i.id=$6) AND i.envelope->>'origin'='live'
+                  AND i.envelope->'refs'->>'order_id'=$3 AND i.envelope->'refs'->>'stay_id'=$4
+                  AND (i.envelope->>'recorded_at')::timestamptz>=s.admission_after AS usable
+           FROM qintopia_agent_os.welcome_inbox i
+           JOIN qintopia_agent_os.welcome_sources s USING(source_instance,property_id)
+           JOIN qintopia_agent_os.work_items w ON w.id=i.work_item_id
+           WHERE i.source_instance=$1 AND i.property_id=$2
+             AND i.envelope->>'aggregate_type'='order' AND i.envelope->>'aggregate_id'=$3
+             AND s.enabled AND NOT s.rebuilding AND s.execution_epoch>0
+             AND w.requester_agent='erhua' AND w.target_agent='erhua'
+             AND w.metadata->>'arrival_mode'=s.mode AND w.metadata->>'arrival_epoch'=s.execution_epoch::text
+         ), last_check_in AS (
+           SELECT event_id,rev FROM facts WHERE kind='pms.stay.checked_in' ORDER BY rev DESC LIMIT 1
+         )
+         SELECT jsonb_build_object('event',c.event_id,'revision',c.rev::text)
+         FROM last_check_in c JOIN facts f ON f.rev>=c.rev
+         GROUP BY c.event_id,c.rev
+         HAVING max(f.rev)=$5::text::numeric AND count(*)=count(DISTINCT f.rev)
+            AND count(*)=max(f.rev)-c.rev+1
+            AND bool_and(coalesce(f.usable AND (f.event_id=c.event_id OR f.kind IN
+                ('pms.order.context_changed','pms.stay.arrangement_changed')), false))",
+    )
+    .bind(&snapshot.source)
+    .bind(&snapshot.property)
+    .bind(&snapshot.order)
+    .bind(&snapshot.stay)
+    .bind(&snapshot.revision)
+    .bind(claim.map(|current| current.inbox_id))
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(Into::into)
+}
+
 impl Store {
     pub async fn consume_entity(&self, claim: &Claim, projection: &Value) -> Result<()> {
         let mut tx = self.pool.begin().await?;
@@ -212,10 +264,11 @@ impl Store {
             ))
             .execute(&mut *tx)
             .await?;
-        let existing=sqlx::query("SELECT revision::text,projection_hash,projection,conflicted FROM qintopia_agent_os.welcome_source_versions WHERE source_instance=$1 AND property_id=$2 AND aggregate_type='order' AND aggregate_id=$3 FOR UPDATE")
+        let existing=sqlx::query("SELECT revision::text,projection_hash,projection,conflicted,invalidated FROM qintopia_agent_os.welcome_source_versions WHERE source_instance=$1 AND property_id=$2 AND aggregate_type='order' AND aggregate_id=$3 FOR UPDATE")
             .bind(&snapshot.source).bind(&snapshot.property).bind(&snapshot.order).fetch_optional(&mut *tx).await?;
         let hash = snapshot.stable_hash()?;
-        let mut stale = false;
+        let source=sqlx::query("SELECT mode,rebuilding,enabled,admission_after FROM qintopia_agent_os.welcome_sources WHERE source_instance=$1 AND property_id=$2 FOR SHARE")
+            .bind(&snapshot.source).bind(&snapshot.property).fetch_one(&mut *tx).await?;
         let mut building_changed = false;
         if let Some(row) = existing {
             let old: Snapshot = serde_json::from_value(row.get("projection"))?;
@@ -231,7 +284,7 @@ impl Store {
                         .get(key)
                         .is_some_and(|n| compare_revision(n, v).is_gt())
                 });
-            stale = compare_revision(&snapshot.revision, &old.revision).is_lt()
+            let stale = compare_revision(&snapshot.revision, &old.revision).is_lt()
                 || old.related_revisions.iter().any(|(key, v)| {
                     snapshot
                         .related_revisions
@@ -258,13 +311,32 @@ impl Store {
                 tx.commit().await?;
                 return Ok(vec![]);
             }
-        }
-        if stale {
-            if let Some(claim) = claim {
-                complete_tx(&mut tx, claim, false).await?;
+            if stale {
+                if let Some(claim) = claim {
+                    // Retry a newer order through the normal inbox. An older
+                    // response can supply a late receipt, never fresher facts.
+                    ensure!(
+                        compare_revision(&snapshot.revision, &old.revision).is_le(),
+                        "related_projection_behind"
+                    );
+                    if !row.get::<bool, _>("invalidated") && !row.get::<bool, _>("conflicted") {
+                        let proof = current_check_in(&mut tx, &old, Some(claim)).await?;
+                        sqlx::query("UPDATE qintopia_agent_os.welcome_source_versions
+                            SET projection=(projection-'arrival_check_in'-'arrival_pending_check_in')
+                                || jsonb_strip_nulls(jsonb_build_object('arrival_check_in',$4::jsonb))
+                            WHERE source_instance=$1 AND property_id=$2 AND aggregate_type='order' AND aggregate_id=$3")
+                            .bind(&old.source).bind(&old.property).bind(&old.order)
+                            .bind(proof).execute(&mut *tx).await?;
+                    }
+                    complete_tx(&mut tx, claim, false).await?;
+                }
+                tx.commit().await?;
+                return Ok(vec![]);
             }
-            tx.commit().await?;
-            return Ok(vec![]);
+        }
+        let mut projection = serde_json::to_value(snapshot)?;
+        if let Some(proof) = current_check_in(&mut tx, snapshot, claim).await? {
+            projection["arrival_check_in"] = proof;
         }
         if building_changed {
             sqlx::query("UPDATE qintopia_agent_os.welcome_cases SET version=version+1 WHERE source_instance=$1 AND property_id=$2 AND order_id=$3")
@@ -289,11 +361,9 @@ impl Store {
             ensure!(!conflicted, "related_entity_requires_correction");
         }
         sqlx::query("INSERT INTO qintopia_agent_os.welcome_source_versions(source_instance,property_id,aggregate_type,aggregate_id,revision,projection_hash,projection) VALUES ($1,$2,'order',$3,$4::numeric,$5,$6) ON CONFLICT (source_instance,property_id,aggregate_type,aggregate_id) DO UPDATE SET revision=EXCLUDED.revision,projection_hash=EXCLUDED.projection_hash,projection=EXCLUDED.projection")
-            .bind(&snapshot.source).bind(&snapshot.property).bind(&snapshot.order).bind(&snapshot.revision).bind(&hash).bind(serde_json::to_value(snapshot)?).execute(&mut *tx).await?;
+            .bind(&snapshot.source).bind(&snapshot.property).bind(&snapshot.order).bind(&snapshot.revision).bind(&hash).bind(projection).execute(&mut *tx).await?;
         sqlx::query("UPDATE qintopia_agent_os.welcome_source_versions SET invalidated=false,conflicted=false WHERE source_instance=$1 AND property_id=$2 AND aggregate_type='order' AND aggregate_id=$3")
             .bind(&snapshot.source).bind(&snapshot.property).bind(&snapshot.order).execute(&mut *tx).await?;
-        let source=sqlx::query("SELECT mode,rebuilding,enabled,admission_after FROM qintopia_agent_os.welcome_sources WHERE source_instance=$1 AND property_id=$2 FOR SHARE")
-            .bind(&snapshot.source).bind(&snapshot.property).fetch_one(&mut *tx).await?;
         let admitted = e.as_ref().is_some_and(|e| {
             e.origin == "live"
                 && matches!(
@@ -342,8 +412,12 @@ impl Store {
             complete_tx(&mut tx, claim, false).await?;
         }
         tx.commit().await?;
-        for case in &affected {
-            self.reconcile_case(*case).await?;
+        // Match reconcile_scope: live arrival has its own consumer. Legacy
+        // preparation requires a simulated source and must not run after commit.
+        if source.get::<&str, _>("mode") != "live" {
+            for case in &affected {
+                self.reconcile_case(*case).await?;
+            }
         }
         Ok(cases)
     }
@@ -458,7 +532,15 @@ pub(crate) async fn evaluate_tx(
         .execute(&mut **tx)
         .await?;
     if !ready {
-        sqlx::query("UPDATE qintopia_agent_os.welcome_actions SET status='cancelled',version=version+1 WHERE case_id=$1 AND status IN ('prepared','claimed','retryable')").bind(case).execute(&mut **tx).await?;
+        // The live arrival route has separate event admission. Legacy
+        // non-admission alone must not erase its explicit pre-send result.
+        // check_history still requires the matching attempt audit and all
+        // current gates. Any actual invalidation keeps normal cancellation.
+        sqlx::query("UPDATE qintopia_agent_os.welcome_actions SET status='cancelled',version=version+1
+            WHERE case_id=$1 AND status IN ('prepared','claimed','retryable')
+              AND NOT ($2 AND phase='formal' AND status='retryable' AND attempt_id IS NOT NULL
+                AND receipt_hash IS NULL AND coalesce(foundation_basis ? 'arrival_destination',false))")
+            .bind(case).bind(reasons == ["not_admitted"]).execute(&mut **tx).await?;
         sqlx::query("UPDATE qintopia_agent_os.work_items w SET status='cancelled',claimed_by=NULL,locked_at=NULL,claim_expires_at=NULL FROM qintopia_agent_os.welcome_actions a WHERE a.work_item_id=w.id AND a.case_id=$1 AND a.status='cancelled'").bind(case).execute(&mut **tx).await?;
     }
     if row.get::<Value, _>("readiness_reasons") != json!(reasons) {
