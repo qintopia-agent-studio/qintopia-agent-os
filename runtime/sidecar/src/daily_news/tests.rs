@@ -864,6 +864,13 @@ fn excluded_update_never_revives_old_version() -> Result<()> {
         vec![open.clone(), cancelled.clone()],
         vec![cancelled, open.clone()],
     ] {
+        assert_eq!(
+            editor::select(&pair, &s, now(), day(), &HashSet::new())
+                .err()
+                .expect("excluded correction must still suppress the old version")
+                .to_string(),
+            "news_no_valid_candidates"
+        );
         pair.push(article(8));
         let c = editor::select(&pair, &s, now(), day(), &HashSet::new())?;
         assert_eq!(c.len(), 1);

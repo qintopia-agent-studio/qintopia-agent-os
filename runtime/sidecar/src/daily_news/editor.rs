@@ -168,17 +168,17 @@ pub(super) fn select(
         .filter_map(|v| candidate(v, s, now, day))
         .collect();
     // An excluded but otherwise valid update still supersedes the old version.
-    ensure!(rows.iter().any(|r| !r.excluded), "news_no_valid_candidates");
     let batch: Vec<_> = rows.iter().map(|r| r.keys[0].clone()).collect();
     rows.retain(|row| {
         let k = &row.keys[0];
-        if row.excluded
-            || batch
+        !row.excluded
+            && !batch
                 .iter()
                 .any(|b| k.same_source(b) && b.published > k.published)
-        {
-            return false;
-        }
+    });
+    ensure!(!rows.is_empty(), "news_no_valid_candidates");
+    rows.retain(|row| {
+        let k = &row.keys[0];
         // Only direct evidence from the last confirmed issue is relevant.
         !history.iter().any(|prior| {
             let same = k.same_source(prior);
@@ -186,6 +186,7 @@ pub(super) fn select(
                 || (k.content == prior.content && (same || !row.summary.is_empty()))
         })
     });
+    ensure!(!rows.is_empty(), "news_edition_duplicate");
     // Keep one actual source (the newest), retaining evidence of identical copies.
     rows.sort_by_key(|r| std::cmp::Reverse(r.published));
     let mut out: Vec<Candidate> = Vec::new();
@@ -204,7 +205,6 @@ pub(super) fn select(
             out.push(row);
         }
     }
-    ensure!(!out.is_empty(), "news_edition_duplicate");
     Ok(out)
 }
 
