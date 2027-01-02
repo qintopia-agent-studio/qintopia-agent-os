@@ -51,8 +51,7 @@ class ManagementTools(TestCase):
             self.sent.append(request)
             return {"ok": True, "result": {"display": "模拟委派", "receipt": receipt}}
 
-        self.assertFalse(call(args)["ok"])
-        os.environ["QINTOPIA_ERHUA_DAILY_NEWS_MANAGEMENT"] = "1"
+        self.assertFalse(call({**args, "permissions": ["view", "publish"]})["ok"])
         self.assertTrue(call(args)["ok"])
         confirm = dict(action="check_reply", receipt=receipt)
         for forged in (dict(approved=True), dict(text="请办理"), dict(group="其他群"), dict(code="1")):
@@ -133,6 +132,8 @@ class ManagementTools(TestCase):
                              ("foundation_unavailable", "暂时无法核验"),
                              ("management_scope_denied", "授权范围"),
                              ("outcome_unknown", "请勿重试"),
+                             ("management_reply_expired", "重新预览"),
+                             ("management_preview_reference_required", "引用预览"),
                              ("management_not_supported", "暂不支持")):
             with patch.object(self.plugin, "invoke", return_value={"ok": False, "error": {"code": code}}):
                 error = json.loads(q({"view": "self"}))["error"]

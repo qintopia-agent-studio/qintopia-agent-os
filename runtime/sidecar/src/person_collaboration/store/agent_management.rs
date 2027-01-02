@@ -15,9 +15,6 @@ mod changes;
 mod delegation;
 mod delivery;
 pub(crate) use delivery::record_management_delivery;
-pub(crate) fn news_enabled() -> bool {
-    env::var("QINTOPIA_ERHUA_DAILY_NEWS_MANAGEMENT").as_deref() == Ok("1")
-}
 mod review;
 #[cfg(all(test, feature = "postgres-integration-tests"))]
 mod tests;
@@ -184,7 +181,6 @@ struct Turn {
     actor_hash: String,
     sender: String,
     message: Uuid,
-    sent: DateTime<Utc>,
     received: DateTime<Utc>,
     text: String,
     reference: delivery::Reference,
@@ -223,7 +219,6 @@ pub(crate) async fn invoke(
 
 struct Receipt {
     message: Uuid,
-    sent: DateTime<Utc>,
     received: DateTime<Utc>,
     text: String,
     reference: delivery::Reference,
@@ -258,7 +253,6 @@ async fn trusted_receipt(
     let (text, reference) = original_message(&row.get("payload"), t, source, sent)?;
     Ok(Some(Receipt {
         message: row.get("id"),
-        sent,
         received: row.get("received_at"),
         text,
         reference,
@@ -283,7 +277,6 @@ async fn invoke_verified(
         actor_hash,
         sender: t.sender_id.clone(),
         message: receipt.message,
-        sent: receipt.sent,
         received: receipt.received,
         text: receipt.text,
         reference: receipt.reference,

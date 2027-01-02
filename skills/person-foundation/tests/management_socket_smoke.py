@@ -92,17 +92,76 @@ def main():
     fresh = turn(owner, "另外给他一天查看权限", prepare, {**grant, "duration_days": 1})
     assert turn(owner, fresh["reply"], prepare, confirm)["grant"]["expires"]
 
-    news = turn(owner, "也让他试一期简报", prepare, {**grant, "capability": "daily_news",
-                                                "permissions": ["view", "preview"]})
-    body = gateway._build_send_body(owner, news["display"], sender_id="", sender_display_names=[],
-                                    guid=gateway.qiwe.guid, is_group=False, reply_ref=None)
-    result = adapter.SendResult(success=True, raw_response={"code": 0, "data": {"isSendSuccess": 1, "msgServerId": "987"}})
-    asyncio.run(adapter._record_management_preview(gateway.qiwe, body, result))
-    # The first legacy proposal is still open. Bind to the exact accepted preview.
-    saved = turn(owner, "这份范围合适，照此办理", prepare, {**confirm, "receipt": news["receipt"]}, quote="987")
-    assert saved["status"] == "granted"
-    groups = turn(peer, "现在我有什么权限", query, {"view": "groups"})["groups"]
-    assert groups[0]["permissions"]["daily_news"] == ["view", "preview"]
+    def registration(step):
+        print(step, flush=True)
+        assert input() == "ready"
+
+    def acknowledge(text, message):
+        body = gateway._build_send_body(owner, text, guid=gateway.qiwe.guid, is_group=False)
+        result = adapter.SendResult(success=True, raw_response={
+            "code": 0, "data": {"isSendSuccess": 1, "msgServerId": message}})
+        asyncio.run(adapter._record_management_preview(gateway.qiwe, body, result))
+
+    def propose(args, message):
+        proposal = turn(owner, "调整同事权限", prepare, args)
+        acknowledge(proposal["display"], message)
+        return proposal
+
+    def approve(proposal, message, ok=True):
+        return turn(owner, "这份范围合适，照此办理", prepare,
+                    {**confirm, "receipt": proposal["receipt"]}, quote=message, ok=ok)
+
+    def rights():
+        return turn(peer, "现在我有什么权限", query, {"view": "groups"})["groups"][0]["permissions"]
+
+    news = {**grant, "capability": "daily_news", "permissions": ["view", "preview"]}
+    demo = {**grant, "capability": "demo_activity", "permissions": ["view", "close_registration"]}
+    available = turn(owner, "可委派的业务", query, {"view": "groups"})["delegations"]
+    assert "daily_news" not in available and available["demo_activity"]["actions"]["close_registration"] == "关闭报名"
+    turn(owner, "尚未启用", prepare, news, ok=False)
+    turn(owner, "未知业务", prepare, {**grant, "capability": "unregistered"}, ok=False)
+    first = propose(demo, "980")
+    assert "活动管理" in first["display"] and "关闭报名" in first["display"]
+    acknowledge("另外一个问题", "981")
+    time.sleep(1.05)  # Neither timing nor a single open proposal proves the target.
+    approve(first, None, ok=False)
+    assert "demo_activity" not in rights()
+    second = propose(demo, "982")
+    acknowledge("另一个私聊问题", "983")
+    active = approve(second, "982")
+    assert rights()["demo_activity"] == demo["permissions"]
+    revoke_demo = {"action": "revoke", "grant": active["grant"]["id"]}
+    assert approve(propose(revoke_demo, "984"), "984")["status"] == "revoked"
+    assert "demo_activity" not in rights()
+
+    registration("enable_news")
+    for source, target in ((demo, news), (news, demo)):
+        turn(owner, "跨业务动作", prepare, {**source, "permissions": target["permissions"]}, ok=False)
+    demo_proposal = propose(demo, "985")
+    news_proposal = propose(news, "986")
+    approve(news_proposal, "985", ok=False)
+    approve(demo_proposal, "986", ok=False)
+    assert "daily_news" not in rights() and "demo_activity" not in rights()
+    pending = propose(news, "987")
+    registration("disable_news")
+    approve(pending, "987", ok=False)
+    assert "daily_news" not in rights()
+    registration("enable_news")
+    assert "daily_news" not in rights()
+    stale = propose(news, "990")
+    registration("disable_news")
+    registration("enable_news")
+    approve(stale, "990", ok=False)
+    assert "daily_news" not in rights()
+    active = approve(propose(demo, "988"), "988")
+    assert approve(propose(news, "989"), "989")["status"] == "granted"
+    both = rights()
+    assert both["daily_news"] == news["permissions"] and both["demo_activity"] == demo["permissions"]
+    registration("remove_demo")
+    remaining = rights()
+    assert "demo_activity" not in remaining and remaining["daily_news"] == news["permissions"]
+    turn(owner, "已移除的业务", prepare, demo, ok=False)
+    turn(owner, "旧回执不能重新确认", prepare, {**confirm, "receipt": active["receipt"]}, quote="989", ok=False)
 
 
 if __name__ == "__main__":

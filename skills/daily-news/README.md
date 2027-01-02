@@ -45,7 +45,9 @@ KiB。先用完整材料筛选、去重和判断更正。若实际请求过大�
 ## 私聊委派 P2
 
 通过 [Person Foundation](../person-foundation/README.md#p2-对话式业务委派)
-委派 daily_news。允许查看 view、试稿 preview、改时 change_time、设置 configure、暂停 pause、恢复 resume。
+委派 daily_news。人员服务能力登记默认关闭，启用后由本人引用原预览自然确认。
+
+允许查看 view、试稿 preview、改时 change_time、设置 configure、暂停 pause、恢复 resume。
 
 委派包含查看，确认前展示全部变化与期限。仅登记授权，尚不能据此实际操作计划。不得转授、审批发布或调用外发。P1 编辑核心保持离线。
 

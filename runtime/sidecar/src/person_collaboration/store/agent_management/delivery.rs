@@ -111,6 +111,9 @@ pub(crate) async fn record_management_delivery(
          SET management_preview_accepted_at=clock_timestamp(),management_delivery_hash=$6,management_delivery_alias_hash=$7
          WHERE tenant_key=$1 AND operation_id=$2 AND actor_hash=$3 AND expected_version=$4
            AND change->>'display_hash'=$5
+           AND EXISTS (SELECT 1 FROM qintopia_agent_os.management_delegations cap
+             WHERE cap.capability_key=change->'delegation'->>'key'
+               AND cap.updated_at=(change->'delegation'->>'updated')::timestamptz)
            AND confirmed_at IS NULL AND management_preview_accepted_at IS NULL
            AND expires_at>clock_timestamp()
            AND $6 IS DISTINCT FROM $7
@@ -189,25 +192,16 @@ pub(super) async fn reply_proof(
                   AND rr.management_previous_turn_id=r.management_turn_id AND rr.management_turn_id<>r.management_turn_id
               ) AS adjacent,
               p.management_preview_accepted_at IS NOT NULL AND p.management_preview_accepted_at < $5 AS delivered,
-              p.confirmed_by_message IS NOT NULL OR
-                (p.management_preview_accepted_at < date_trunc('second',$6::timestamptz)
-                 AND date_trunc('second',$6::timestamptz) <= $5) AS sent_after_preview,
-              p.confirmed_by_message IS NOT NULL OR NOT EXISTS (
-                SELECT 1 FROM qintopia_agent_os.agent_management_proposals other
-                 WHERE other.tenant_key=p.tenant_key AND other.actor_hash=p.actor_hash
-                   AND other.operation_id<>p.operation_id AND other.expires_at>=$5
-                   AND other.created_at<=$5
-                   AND (other.confirmed_at IS NULL OR other.confirmed_at>=$5)
-              ) AS unique_direct_reply
+              p.expires_at>clock_timestamp() AS valid
          FROM qintopia_agent_os.agent_management_proposals p
          JOIN qintopia_messages.messages m ON m.id=p.operation_id AND m.tenant_id=p.tenant_key
          JOIN qintopia_messages.raw_events r ON r.id=m.raw_event_id
-         WHERE p.operation_id=$7 AND p.change ? 'display_hash' AND p.tenant_key=$1 AND p.actor_hash=$2 AND m.sender_id=$3 AND m.chat_id=$3
+         WHERE p.operation_id=$6 AND p.change ? 'display_hash' AND p.tenant_key=$1 AND p.actor_hash=$2 AND m.sender_id=$3 AND m.chat_id=$3
           AND m.platform='qiwe' AND m.chat_type='direct'
           AND r.source='qiwe' AND r.subject='qintopia.qiwe.raw.authenticated' AND r.ingress_auth_verified
           AND r.event_id=m.message_id AND m.event_id=m.message_id AND
           (p.confirmed_by_message=$4 OR (p.confirmed_by_message IS NULL
-           AND r.received_at<$5 AND p.created_at<$5 AND p.expires_at>clock_timestamp()))
+           AND r.received_at<$5 AND p.created_at<$5))
          FOR UPDATE OF p",
     )
     .bind(tenant)
@@ -215,12 +209,15 @@ pub(super) async fn reply_proof(
     .bind(&turn.sender)
     .bind(turn.message)
     .bind(turn.received)
-    .bind(turn.sent).bind(id)
+    .bind(id)
     .fetch_optional(&mut **tx)
     .await?
     .context("management_reply_invalid")?;
     if !row.get::<bool, _>("replay") {
-        ensure!(row.get::<bool, _>("adjacent"), "management_reply_invalid");
+        ensure!(
+            row.get::<bool, _>("valid") && row.get::<bool, _>("adjacent"),
+            "management_reply_expired"
+        );
         let mut messages = sqlx::query_as::<_, (Value, bool)>(
             "SELECT nr.payload,n.id IS NULL FROM qintopia_messages.raw_events nr
              LEFT JOIN qintopia_messages.messages n ON n.platform='qiwe' AND n.message_id=nr.event_id
@@ -241,7 +238,7 @@ pub(super) async fn reply_proof(
         // and same-source messages (including non-text messages) block consent.
         while let Some((payload, pending)) = messages.try_next().await? {
             let data =
-                qiwe_data(&payload).map_err(|_| anyhow::anyhow!("management_reply_invalid"))?;
+                qiwe_data(&payload).map_err(|_| anyhow::anyhow!("management_reply_expired"))?;
             // The adapter can also decode a string containing a list. Only
             // consider this form as interruption evidence, never as consent.
             let events = match data.as_ref() {
@@ -256,7 +253,7 @@ pub(super) async fn reply_proof(
                     qiwe_origin(raw).is_ok_and(|(guid, receiver)| {
                         digest(format!("{guid}\n{receiver}").as_bytes()) != turn.gateway.source
                     }),
-                    "management_reply_invalid"
+                    "management_reply_expired"
                 );
             }
         }
@@ -269,12 +266,7 @@ pub(super) async fn reply_proof(
     // A late response to an unrelated private question may have intervened.
     // Never infer the target of an unquoted "yes" from the inbound sequence.
     let addressed = match &turn.reference {
-        // The raw QiWe timestamp is precise to seconds. A delayed callback
-        // cannot establish order within that second without a matching quote.
-        Reference::Absent => {
-            row.get::<bool, _>("sent_after_preview") && row.get::<bool, _>("unique_direct_reply")
-        }
-        Reference::Invalid => false,
+        Reference::Absent | Reference::Invalid => false,
         Reference::Quoted {
             deliveries,
             display,

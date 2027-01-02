@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 async fn same_profile_through_broker() -> Result<()> {
     // Keep process-wide socket configuration away from unrelated tests.
     if env::var("QINTOPIA_MANAGEMENT_SOCKET_CHILD").as_deref() != Ok("1") {
+        let _guard = REGISTRATION.lock().await;
         let status = Command::new(env::current_exe()?)
             .arg(
                 concat!(module_path!(), "::same_profile_through_broker")
@@ -24,7 +25,6 @@ async fn same_profile_through_broker() -> Result<()> {
         return Ok(());
     }
     enable_fixture();
-    env::set_var("QINTOPIA_ERHUA_DAILY_NEWS_MANAGEMENT", "1");
     let s = Scenario::new().await?;
     s.enroll(OWNER, true).await?;
     s.enroll(PEER, false).await?;
@@ -58,6 +58,11 @@ async fn same_profile_through_broker() -> Result<()> {
     env::set_var("QINTOPIA_FOUNDATION_TOKEN", &token);
     let pool = s.store.pool.clone();
     let tenant = s.store.tenant.clone();
+    sqlx::query(r#"INSERT INTO qintopia_agent_os.capabilities
+         (capability_key,provider_agent,display_name,allowed_callers,metadata)
+         VALUES('demo_activity','person_foundation','活动管理',ARRAY['erhua'],
+          '{"delegable_actions":{"view":"查看活动","edit":"编辑活动","close_registration":"关闭报名"}}')"#)
+         .execute(&pool).await?;
     let server = tokio::spawn(crate::person_collaboration::foundation_server::broker(
         s.store,
     ));
@@ -79,7 +84,6 @@ async fn same_profile_through_broker() -> Result<()> {
         .env("PATH", env::var("PATH")?)
         .env("HOME", root.path())
         .env("HERMES_HOME", root.path().join(".hermes/profiles/erhua"))
-        .env("QINTOPIA_ERHUA_DAILY_NEWS_MANAGEMENT", "1")
         .env("QINTOPIA_FOUNDATION_LOCAL_ENABLE", "1")
         .env("QINTOPIA_PROFILE_ID", "erhua")
         .env("QINTOPIA_FOUNDATION_SOCKET", &path)
@@ -93,7 +97,21 @@ async fn same_profile_through_broker() -> Result<()> {
     let mut input = client.stdin.take().unwrap();
     let mut turns = 0;
     for line in BufReader::new(client.stdout.take().unwrap()).lines() {
-        let [raw, message]: [Value; 2] = serde_json::from_str(&line?)?;
+        let line = line?;
+        // Test harness only. Never expose registration changes as a tool.
+        if matches!(
+            line.as_str(),
+            "enable_news" | "disable_news" | "remove_demo"
+        ) {
+            if line == "remove_demo" {
+                sqlx::query("DELETE FROM qintopia_agent_os.capabilities WHERE capability_key='demo_activity'").execute(&pool).await?;
+            } else {
+                sqlx::query("UPDATE qintopia_agent_os.capabilities SET enabled=$1,updated_at=clock_timestamp() WHERE capability_key='daily_news'").bind(line=="enable_news").execute(&pool).await?;
+            }
+            writeln!(input, "ready")?;
+            continue;
+        }
+        let [raw, message]: [Value; 2] = serde_json::from_str(&line)?;
         let bytes = serde_json::to_vec(&raw)?;
         assert!(!RawQiweEvent::from_slice(&bytes)?.ingress_auth_verified);
         let (raw, turn) = RawQiweEvent::from_ingress_slice(&bytes, true)?;
@@ -119,6 +137,10 @@ async fn same_profile_through_broker() -> Result<()> {
     }
     let status = client.wait()?;
     server.abort();
+    sqlx::query("UPDATE qintopia_agent_os.capabilities SET enabled=false,updated_at=clock_timestamp() WHERE capability_key='daily_news'").execute(&pool).await?;
+    sqlx::query("DELETE FROM qintopia_agent_os.capabilities WHERE capability_key='demo_activity'")
+        .execute(&pool)
+        .await?;
     let _ = server.await;
     ensure!(
         status.success() && turns > 0 && !path.exists(),

@@ -115,10 +115,9 @@ TOOL_PARAMETERS.update({
     "management_prepare": _object({
         "action": _text(16, enum=["grant", "revoke", "plan", "check_reply"]),
         "group": _text(200), "application": UUID_FIELD, "grant": UUID_FIELD,
-        "capability": _text(32, enum=["group_operations", "broadcast_plan", "daily_news"]),
-        "receipt": UUID_FIELD,
-        "permissions": {"type": "array", "minItems": 1, "maxItems": 6, "uniqueItems": True,
-                        "items": _text(16, enum=["view", "preview", "configure", "history", "change_time", "pause", "resume"])},
+        "capability": _text(64), "receipt": UUID_FIELD,
+        "permissions": {"type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": True,
+                        "items": _text(64)},
         "duration_days": {"type": "integer", "minimum": 1, "maximum": 3650},
         "operation": _text(16, enum=["change_time", "pause", "resume"]), "time": _text(5),
     }, ["action"]),
@@ -126,7 +125,7 @@ TOOL_PARAMETERS.update({
 TOOL_DESCRIPTIONS.update({
     "management_query": "二花私聊。查本人身份和申请 self、可管群 groups、已核验申请 applications、授权 grants、最近管理结果 history 或模拟计划 plan。group 只用用户给出的群名或有权候选。核对原操作用 view=receipt 和预览返回的 receipt，历史回执不能证明当前权限或投递成功。",
     "management_request": "本人明确申请主管理员核验 request_owner 或同事权限 request_access。只生成预览。本人新消息回复申请确认时仅传 check_reply，由后台读取原消息核对，禁止代确认。",
-    "management_prepare": "二花私聊变更预览。grant 用已核实的申请引用、指定群、能力和明确的权限，可给期限。revoke 只用授权引用。plan 仅模拟。每日新闻权限必须含 view。将 display 原样单独展示，不展示内部引用。仅当本人在后续私聊明确无条件同意该项变更时调用 check_reply，带回该 display 的 receipt。修改须重新预览，歧义先询问。其他变更沿用原确认方式。不得猜测对象、扩权或将讨论和否定视为指令。",
+    "management_prepare": "二花私聊变更预览。grant 用已核实的申请引用、指定群、能力和明确的权限，可给期限。revoke 只用授权引用。plan 仅模拟。用 management_query 查询 groups 的有效权限与委派动作。登记委派必须含 view。将 display 原样单独展示，不展示内部引用。仅当本人在下一条私聊引用 display 并明确无条件同意该项变更时调用 check_reply，带回该 display 的 receipt。修改须重新预览，歧义先询问。其他变更沿用原确认方式。不得猜测对象、扩权或将讨论和否定视为指令。",
 })
 
 
@@ -202,7 +201,7 @@ def validate_arguments(tool: str, arguments: Any) -> dict[str, Any]:
         }[action]
         if action == "check_reply" and "receipt" in arguments:
             fields.add("receipt")
-        if (arguments.get("capability") == "daily_news" or "receipt" in arguments) and os.getenv(_NEWS_FLAG) != "1":
+        if action == "grant" and any(a in {"publish", "approve_publish", "grant", "revoke"} for a in arguments.get("permissions", [])):
             raise ValueError("invalid_arguments")
         if action == "grant" and "duration_days" in arguments:
             fields.add("duration_days")
@@ -334,7 +333,6 @@ def socket_call(request: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-_NEWS_FLAG = "QINTOPIA_ERHUA_DAILY_NEWS_MANAGEMENT"
 # Local dispatch hint only. The broker independently verifies the proposal and origin.
 _previews = OrderedDict()
 _preview_lock = Lock()
@@ -343,7 +341,7 @@ _preview_lock = Lock()
 def record_management_preview(session: dict[str, str], *, display_hash: str, source_hash: str,
                         delivery_hash: str, delivery_alias_hash: str | None = None) -> bool:
     """Internal QiWe acknowledgement only. Never exposed to tool callers."""
-    if (os.environ.get(_NEWS_FLAG) != "1" or "management_prepare" not in _tools_for("erhua")
+    if ("management_prepare" not in _tools_for("erhua")
             or os.environ.get("QINTOPIA_ERHUA_MANAGEMENT_PAUSED") == "1"):
         return False
     context = trusted_context(lambda: session)
@@ -410,9 +408,9 @@ def _management_error(code: str) -> dict[str, Any]:
     elif code in ("management_not_supported", "agent_tool_denied", "foundation_disabled"):
         message = "当前入口暂不支持这项操作。"
     elif code in ("management_preview_conflict", "configuration_version_conflict", "management_reply_expired"):
-        message = "原预览已失效。请先查询最新状态，重新预览后再确认。"
+        message = "原预览已失效。请先查询最新状态，重新预览后按新提示确认。"
     elif code in ("management_preview_reference_required", "management_preview_delivery_required"):
-        message = "无法核对本次预览或引用。请查询原回执，需要时重新展示变更并由本人确认。"
+        message = "无法核对本次预览或引用。请查询原回执，未办理时重新展示变更并请本人引用预览确认。"
     elif code in ("explicit_reply_required", "management_reply_invalid", "management_reply_consumed"):
         message = "本次确认无效。请核对原操作结果，不要重复提交。"
     elif code in ("invalid_arguments", "management_verified_applicant_required", "management_grant_unavailable"):

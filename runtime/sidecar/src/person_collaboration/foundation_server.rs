@@ -74,9 +74,7 @@ const MANAGEMENT_DELIVERY: &str = "person_foundation_management_delivery";
 
 fn erhua_tool_allowed(operation: &str, tool: &str) -> bool {
     if operation == MANAGEMENT_DELIVERY {
-        return tool == "management_prepare"
-            && super::store::agent_management::mounted(tool)
-            && super::store::agent_management::news_enabled();
+        return tool == "management_prepare" && super::store::agent_management::mounted(tool);
     }
     operation == "person_foundation_tool"
         && (super::store::agent_management::mounted(tool)

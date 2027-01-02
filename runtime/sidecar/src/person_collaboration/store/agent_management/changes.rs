@@ -76,11 +76,13 @@ impl Proposal {
     }
 
     fn delegation(mut self, access: &Access) -> Result<Self> {
-        if self.change["intent"]["capability"] == "daily_news"
-            || self.change["before"]["capability"] == "daily_news"
+        if let Some((key, spec)) = self.change["intent"]["capability"]
+            .as_str()
+            .or_else(|| self.change["before"]["capability"].as_str())
+            .and_then(|key| access.delegations.get_key_value(key))
         {
-            ensure!(news_enabled(), "management_not_supported");
-            let text = delegation::display(&self.preview, access)?;
+            let text = delegation::display(&self.preview, access, spec)?;
+            self.change["delegation"] = json!({"key":key,"updated":spec.updated});
             self.change["display_hash"] = json!(digest(text.as_bytes()));
             self.display = Some(text);
         }
@@ -135,11 +137,19 @@ async fn resolve(
                 "self_grant_denied"
             );
             let g = access.group(group)?;
-            let actions: &[&str] = match capability.as_str() {
-                "daily_news" if news_enabled() => delegation::ACTIONS,
-                "group_operations" => &["view", "history"],
-                "broadcast_plan" if access.simulated => &["view", "change_time", "pause", "resume"],
-                _ => bail!("management_not_supported"),
+            let actions: Vec<&str> = match capability.as_str() {
+                "group_operations" => vec!["view", "history"],
+                "broadcast_plan" if access.simulated => {
+                    vec!["view", "change_time", "pause", "resume"]
+                }
+                _ => access
+                    .delegations
+                    .get(capability)
+                    .context("management_not_supported")?
+                    .actions
+                    .keys()
+                    .map(String::as_str)
+                    .collect(),
             };
             ensure!(
                 !permissions.is_empty()
@@ -402,10 +412,7 @@ pub(super) async fn confirm(
     receipt: Option<Uuid>,
 ) -> Result<Value> {
     let expected = if let Some(id) = receipt {
-        ensure!(
-            tool == PREPARE && news_enabled(),
-            "management_not_supported"
-        );
+        ensure!(tool == PREPARE, "management_not_supported");
         delivery::reply_proof(tx, &store.tenant, turn, id).await?
     } else {
         let code = turn

@@ -39,7 +39,7 @@ class ManagementIngress(unittest.IsolatedAsyncioTestCase):
             "HOME": home.name,
             "HERMES_HOME": str(Path(home.name) / ".hermes/profiles/erhua"),
             "QINTOPIA_ERHUA_PRIVATE_MANAGEMENT": "1",
-            "QINTOPIA_ERHUA_DAILY_NEWS_MANAGEMENT": "1",
+            "QINTOPIA_ERHUA_MANAGEMENT_TOOLS": "management_prepare",
             "QINTOPIA_ERHUA_COMFORT_PRIVATE_ADMIN": "1",
         }, clear=True)
         env.start()

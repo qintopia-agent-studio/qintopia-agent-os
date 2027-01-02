@@ -618,5 +618,7 @@ async fn replacement_owner_cannot_recover_an_old_private_receipt() -> Result<()>
     Ok(())
 }
 
+// Both isolated tests temporarily change the same capability registration.
+static REGISTRATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 mod delegation;
 mod socket;
