@@ -47,6 +47,9 @@ def main():
         session.update(HERMES_SESSION_PLATFORM="qiwe", HERMES_SESSION_CHAT_ID=parsed.chat_id,
                        HERMES_SESSION_USER_ID=parsed.sender_id, HERMES_SESSION_MESSAGE_ID=event,
                        HERMES_SESSION_CONVERSATION_TYPE=parsed.conversation_type)
+        return call(tool, arguments, ok=ok)
+
+    def call(tool, arguments, *, ok=True):
         response = json.loads(tools[tool]["handler"](arguments))
         if response["ok"] != ok:
             raise AssertionError(response.get("error", {}).get("code", "unexpected_success"))
@@ -125,10 +128,17 @@ def main():
     acknowledge("另外一个问题", "981")
     time.sleep(1.05)  # Neither timing nor a single open proposal proves the target.
     approve(first, None, ok=False)
-    assert "demo_activity" not in rights()
-    second = propose(demo, "982")
+    # Recover on the same authenticated inbound message without another user turn.
+    original = {"view": "receipt", "receipt": first["receipt"]}
+    assert call(query, original)["status"] == "not_confirmed"
+    second = call(prepare, demo)
+    assert second["receipt"] != first["receipt"]
+    acknowledge(second["display"], "982")
     acknowledge("另一个私聊问题", "983")
+    assert "demo_activity" not in rights()
     active = approve(second, "982")
+    assert active["receipt"] == second["receipt"]
+    assert call(query, original)["status"] == "not_confirmed"
     assert rights()["demo_activity"] == demo["permissions"]
     revoke_demo = {"action": "revoke", "grant": active["grant"]["id"]}
     assert approve(propose(revoke_demo, "984"), "984")["status"] == "revoked"

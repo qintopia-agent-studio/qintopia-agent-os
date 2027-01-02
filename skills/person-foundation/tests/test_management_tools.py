@@ -134,6 +134,7 @@ class ManagementTools(TestCase):
                              ("outcome_unknown", "请勿重试"),
                              ("management_reply_expired", "重新预览"),
                              ("management_preview_reference_required", "引用预览"),
+                             ("management_preview_delivery_required", "新提案"),
                              ("management_not_supported", "暂不支持")):
             with patch.object(self.plugin, "invoke", return_value={"ok": False, "error": {"code": code}}):
                 error = json.loads(q({"view": "self"}))["error"]

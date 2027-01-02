@@ -410,7 +410,7 @@ def _management_error(code: str) -> dict[str, Any]:
     elif code in ("management_preview_conflict", "configuration_version_conflict", "management_reply_expired"):
         message = "原预览已失效。请先查询最新状态，重新预览后按新提示确认。"
     elif code in ("management_preview_reference_required", "management_preview_delivery_required"):
-        message = "无法核对本次预览或引用。请查询原回执，未办理时重新展示变更并请本人引用预览确认。"
+        message = "无法核对预览或引用。先查原回执。仅确认未办理且意图明确时，用当前私聊消息生成新提案，原样展示新 display，请本人引用预览确认。工具改用新 receipt。不要重发旧预览。结果未知只查原回执，不重试。"
     elif code in ("explicit_reply_required", "management_reply_invalid", "management_reply_consumed"):
         message = "本次确认无效。请核对原操作结果，不要重复提交。"
     elif code in ("invalid_arguments", "management_verified_applicant_required", "management_grant_unavailable"):
