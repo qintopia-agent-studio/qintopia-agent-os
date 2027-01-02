@@ -50,7 +50,7 @@ const MAX_NAME_CHARS: usize = 200;
 #[cfg(any(feature = "qiwe-staging-adapter", feature = "qiwe-production-adapter"))]
 const MAX_JSON_RESPONSE_BYTES: usize = 256 * 1024;
 const CLAIM_TTL_SECONDS: i64 = 300;
-const SUBJECT_NAMES_PLACEHOLDER: &str = "{{subject_names}}";
+
 #[cfg(any(
     test,
     feature = "qiwe-staging-adapter",
@@ -132,20 +132,9 @@ struct ExecutionClaim {
     attempt_id: Option<Uuid>,
 }
 
-#[derive(Debug, Clone)]
-struct QiweTextTemplatePlan {
-    #[cfg(any(
-        test,
-        feature = "qiwe-staging-adapter",
-        feature = "qiwe-production-adapter"
-    ))]
-    text_template: String,
-    #[cfg(any(
-        test,
-        feature = "qiwe-staging-adapter",
-        feature = "qiwe-production-adapter"
-    ))]
-    subject_name_separator: String,
+#[derive(Debug)]
+struct TextPlan {
+    content: Box<dyn crate::space_capability_recipe::TextContent>,
     subject_user_ids: Vec<String>,
 }
 
@@ -197,10 +186,10 @@ impl AgentTurnChildSpec {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum ExecutionPlan {
     Shadow,
-    QiweTextTemplate(QiweTextTemplatePlan),
+    Text(TextPlan),
     AgentTurn(AgentTurnPlan),
 }
 
@@ -429,9 +418,7 @@ async fn execute_one(
             ))
         }
         ExecutionPlan::AgentTurn(plan) => execute_agent_turn(pool, &claim, plan).await,
-        ExecutionPlan::QiweTextTemplate(plan) => {
-            execute_qiwe_text_template(pool, cli, &claim, plan).await
-        }
+        ExecutionPlan::Text(plan) => execute_text(pool, cli, &claim, plan).await,
     }
 }
 
@@ -610,15 +597,15 @@ fn validate_agent_turn_child_immutable_tuple(existing: &Value, expected: &Value)
     Ok(())
 }
 
-async fn execute_qiwe_text_template(
+async fn execute_text(
     pool: &PgPool,
     cli: &Cli,
     claim: &ExecutionClaim,
-    plan: QiweTextTemplatePlan,
+    plan: TextPlan,
 ) -> Result<ExecutionWorkerReport> {
     #[cfg(not(any(feature = "qiwe-staging-adapter", feature = "qiwe-production-adapter")))]
     {
-        let _ = (cli, plan);
+        let _ = (cli, plan.content);
         terminal_failure(pool, claim, "qiwe_adapter_not_compiled", false, None).await?;
         Ok(report_for_claim(
             claim,
@@ -654,28 +641,8 @@ async fn execute_qiwe_text_template(
             }
         };
         let client = HttpClient::production();
-        let (message_text, current_subject_count) = if plan.subject_user_ids.is_empty() {
-            match render_qiwe_text_template(&plan, &[]) {
-                Ok(text) => (text, 0),
-                Err(error) => {
-                    terminal_failure(
-                        pool,
-                        claim,
-                        "text_template_render_failed",
-                        false,
-                        Some(error.to_string()),
-                    )
-                    .await?;
-                    return Ok(report_for_claim(
-                        claim,
-                        true,
-                        "text_template_render_failed",
-                        None,
-                        0,
-                        Some(false),
-                    ));
-                }
-            }
+        let names = if plan.subject_user_ids.is_empty() {
+            Vec::new()
         } else {
             if let Err(error) = commit_qiwe_roster_access_gate(pool, claim).await {
                 terminal_failure(
@@ -775,104 +742,122 @@ async fn execute_qiwe_text_template(
                     Some(false),
                 ));
             }
-            let text = match render_qiwe_text_template(&plan, &names) {
-                Ok(text) => text,
-                Err(error) => {
-                    terminal_failure(
-                        pool,
-                        claim,
-                        "text_template_render_failed",
-                        false,
-                        Some(error.to_string()),
-                    )
-                    .await?;
-                    return Ok(report_for_claim(
-                        claim,
-                        true,
-                        "text_template_render_failed",
-                        None,
-                        names.len(),
-                        Some(false),
-                    ));
-                }
-            };
-            (text, names.len())
+            names
         };
+        deliver_text(pool, claim, &plan, &names, |room, text| {
+            send_qiwe_text(&adapter, room, text, &client)
+        })
+        .await
+    }
+}
 
-        if let Err(error) = commit_qiwe_send_gate(pool, claim).await {
-            terminal_failure(
-                pool,
-                claim,
-                "space_automation_authorization_revoked_before_send",
-                false,
-                Some(error.to_string()),
-            )
-            .await?;
+#[cfg(any(
+    feature = "qiwe-staging-adapter",
+    feature = "qiwe-production-adapter",
+    all(test, feature = "postgres-integration-tests")
+))]
+async fn deliver_text(
+    pool: &PgPool,
+    claim: &ExecutionClaim,
+    plan: &TextPlan,
+    names: &[String],
+    send: impl FnOnce(&str, &str) -> SendOutcome,
+) -> Result<ExecutionWorkerReport> {
+    let current_subject_count = names.len();
+    let message_text = match plan.content.render(claim.work_item_id, names).await {
+        Ok(Some(text)) => text,
+        Ok(None) => {
+            let code = "space_automation_no_content";
+            terminal_success(pool, claim, code, None, current_subject_count, false).await?;
             return Ok(report_for_claim(
                 claim,
                 true,
-                "space_automation_authorization_revoked_before_send",
+                code,
                 None,
                 current_subject_count,
                 Some(false),
             ));
         }
+        Err(code) => {
+            terminal_failure(pool, claim, code, false, None).await?;
+            return Ok(report_for_claim(
+                claim,
+                true,
+                code,
+                None,
+                current_subject_count,
+                Some(false),
+            ));
+        }
+    };
+    if let Err(error) = commit_qiwe_send_gate(pool, claim).await {
+        terminal_failure(
+            pool,
+            claim,
+            "space_automation_authorization_revoked_before_send",
+            false,
+            Some(error.to_string()),
+        )
+        .await?;
+        return Ok(report_for_claim(
+            claim,
+            true,
+            "space_automation_authorization_revoked_before_send",
+            None,
+            current_subject_count,
+            Some(false),
+        ));
+    }
 
-        match send_qiwe_text(
-            &adapter,
-            &claim.conversation_chat_id,
-            &message_text,
-            &client,
-        ) {
-            SendOutcome::Sent { response_summary } => {
-                terminal_success(
-                    pool,
-                    claim,
-                    "space_automation_qiwe_text_sent",
-                    Some(json!({
-                        "message_sha256": sha256_hex(message_text.as_bytes()),
-                        "subject_count": plan.subject_user_ids.len(),
-                        "current_subject_count": current_subject_count,
-                        "qiwe_response": response_summary
-                    })),
-                    current_subject_count,
-                    true,
-                )
-                .await?;
-                Ok(report_for_claim(
-                    claim,
-                    true,
-                    "space_automation_qiwe_text_sent",
-                    None,
-                    current_subject_count,
-                    Some(true),
-                ))
-            }
-            SendOutcome::FailedBeforeSend { failure_code } => {
-                terminal_failure(pool, claim, failure_code, false, None).await?;
-                Ok(report_for_claim(
-                    claim,
-                    true,
-                    failure_code,
-                    None,
-                    current_subject_count,
-                    Some(false),
-                ))
-            }
-            SendOutcome::Ambiguous {
+    match send(&claim.conversation_chat_id, &message_text) {
+        SendOutcome::Sent { response_summary } => {
+            terminal_success(
+                pool,
+                claim,
+                "space_automation_qiwe_text_sent",
+                Some(json!({
+                    "message_sha256": sha256_hex(message_text.as_bytes()),
+                    "subject_count": plan.subject_user_ids.len(),
+                    "current_subject_count": current_subject_count,
+                    "qiwe_response": response_summary
+                })),
+                current_subject_count,
+                true,
+            )
+            .await?;
+            Ok(report_for_claim(
+                claim,
+                true,
+                "space_automation_qiwe_text_sent",
+                None,
+                current_subject_count,
+                Some(true),
+            ))
+        }
+        SendOutcome::FailedBeforeSend { failure_code } => {
+            terminal_failure(pool, claim, failure_code, false, None).await?;
+            Ok(report_for_claim(
+                claim,
+                true,
                 failure_code,
-                response_summary,
-            } => {
-                terminal_ambiguous(pool, claim, failure_code, response_summary).await?;
-                Ok(report_for_claim(
-                    claim,
-                    true,
-                    "space_automation_qiwe_send_ambiguous",
-                    None,
-                    current_subject_count,
-                    None,
-                ))
-            }
+                None,
+                current_subject_count,
+                Some(false),
+            ))
+        }
+        SendOutcome::Ambiguous {
+            failure_code,
+            response_summary,
+        } => {
+            terminal_ambiguous(pool, claim, failure_code, response_summary).await?;
+            Ok(report_for_claim(
+                claim,
+                true,
+                "space_automation_qiwe_send_ambiguous",
+                None,
+                current_subject_count,
+                None,
+            ))
         }
     }
 }
@@ -897,18 +882,11 @@ fn validate_claim_and_build_plan_with_readiness(
     }
     match claim.execution_mode.as_str() {
         "deterministic" => {
-            match crate::space_capability_recipe::from_capability_metadata(
+            let recipe = crate::space_capability_recipe::from_capability_metadata(
                 &claim.selected_capability_metadata,
-            )? {
-                crate::space_capability_recipe::RegisteredRecipe::QiweTextTemplateV1 => {
-                    if claim.approval_policy != "space_admin_confirmation" {
-                        bail!("QiWe text-template execution requires space_admin_confirmation");
-                    }
-                    Ok(ExecutionPlan::QiweTextTemplate(qiwe_text_template_plan(
-                        claim,
-                    )?))
-                }
-            }
+            )?;
+            recipe.validate_approval(&claim.approval_policy)?;
+            Ok(ExecutionPlan::Text(text_plan(claim, recipe)?))
         }
         "agent_turn" => {
             if !agent_turn_runtime_ready {
@@ -1033,7 +1011,10 @@ fn valid_definition_digest(value: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
-fn qiwe_text_template_plan(claim: &ExecutionClaim) -> Result<QiweTextTemplatePlan> {
+fn text_plan(
+    claim: &ExecutionClaim,
+    recipe: crate::space_capability_recipe::RegisteredRecipe,
+) -> Result<TextPlan> {
     let definition = claim
         .business_definition
         .as_object()
@@ -1046,36 +1027,10 @@ fn qiwe_text_template_plan(claim: &ExecutionClaim) -> Result<QiweTextTemplatePla
     let input = definition
         .get("input")
         .and_then(Value::as_object)
-        .context("QiWe text-template definition.input must be an object")?;
-    let text_template = required_object_text(input, "text_template")?;
-    validate_text_template(&text_template)?;
-    let subject_name_separator = input
-        .get("subject_name_separator")
-        .and_then(Value::as_str)
-        .unwrap_or("、")
-        .to_string();
-    if subject_name_separator.chars().count() > 16
-        || subject_name_separator.chars().any(char::is_control)
-    {
-        bail!("subject_name_separator is invalid");
-    }
+        .context("text recipe definition.input must be an object")?;
     let subject_user_ids = canonical_subject_user_ids(&claim.payload, &claim.trigger_kind)?;
-    if text_template.contains(SUBJECT_NAMES_PLACEHOLDER) && subject_user_ids.is_empty() {
-        bail!("subject_names placeholder requires canonical event subject_user_ids");
-    }
-    Ok(QiweTextTemplatePlan {
-        #[cfg(any(
-            test,
-            feature = "qiwe-staging-adapter",
-            feature = "qiwe-production-adapter"
-        ))]
-        text_template,
-        #[cfg(any(
-            test,
-            feature = "qiwe-staging-adapter",
-            feature = "qiwe-production-adapter"
-        ))]
-        subject_name_separator,
+    Ok(TextPlan {
+        content: (recipe.prepare)(input, !subject_user_ids.is_empty())?,
         subject_user_ids,
     })
 }
@@ -1099,21 +1054,6 @@ fn agent_turn_plan(claim: &ExecutionClaim) -> Result<AgentTurnPlan> {
         allowed_capabilities: claim.business_allowed_capabilities.clone(),
         output_contract,
     })
-}
-
-fn validate_text_template(template: &str) -> Result<()> {
-    let trimmed = template.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > MAX_TEMPLATE_CHARS {
-        bail!("text_template must contain between 1 and {MAX_TEMPLATE_CHARS} characters");
-    }
-    if trimmed.chars().any(char::is_control) {
-        bail!("text_template contains control characters");
-    }
-    let without_subjects = trimmed.replace(SUBJECT_NAMES_PLACEHOLDER, "");
-    if without_subjects.contains("{{") || without_subjects.contains("}}") {
-        bail!("text_template contains an unsupported placeholder");
-    }
-    Ok(())
 }
 
 fn canonical_subject_user_ids(payload: &Value, trigger_kind: &str) -> Result<Vec<String>> {
@@ -1220,25 +1160,6 @@ fn validate_display_name(value: &str) -> Result<()> {
         bail!("current room member display name is invalid");
     }
     Ok(())
-}
-
-#[cfg(any(
-    test,
-    feature = "qiwe-staging-adapter",
-    feature = "qiwe-production-adapter"
-))]
-fn render_qiwe_text_template(plan: &QiweTextTemplatePlan, names: &[String]) -> Result<String> {
-    let joined_names = names.join(&plan.subject_name_separator);
-    let rendered = plan
-        .text_template
-        .replace(SUBJECT_NAMES_PLACEHOLDER, &joined_names);
-    if rendered.trim().is_empty()
-        || rendered.chars().count() > MAX_TEMPLATE_CHARS
-        || rendered.chars().any(char::is_control)
-    {
-        bail!("rendered QiWe text is invalid");
-    }
-    Ok(rendered)
 }
 
 fn policy_capability_grants(policy_config: &Value) -> Result<BTreeSet<String>> {
@@ -1680,7 +1601,7 @@ async fn authorize_live_claim_in_tx(
         crate::space_capability_recipe::from_capability_metadata(
             &claim.selected_capability_metadata,
         )
-        .map(|recipe| recipe.key())
+        .map(|recipe| recipe.key)
         .unwrap_or(""),
     )
     .fetch_optional(&mut **tx)
@@ -1757,6 +1678,35 @@ async fn commit_qiwe_send_gate(pool: &PgPool, claim: &ExecutionClaim) -> Result<
     tx.commit()
         .await
         .context("commit Space automation send gate")
+}
+
+#[cfg(all(test, feature = "postgres-integration-tests"))]
+pub(crate) async fn simulate_scheduled_text(
+    pool: &PgPool,
+    id: Uuid,
+    revoke: bool,
+    send: impl FnOnce(&str, &str) -> SendOutcome,
+) -> Result<String> {
+    let claim = claim_one(pool, Some(id))
+        .await?
+        .context("missing scheduled run")?;
+    let ExecutionPlan::Text(plan) = validate_claim_and_build_plan(&claim)? else {
+        bail!("expected text recipe")
+    };
+    assert_eq!(claim.trigger_kind, "schedule");
+    assert!(plan.subject_user_ids.is_empty());
+    if revoke {
+        sqlx::query(
+            "UPDATE qintopia_agent_os.capabilities SET enabled=false WHERE capability_key=$1",
+        )
+        .bind(&claim.selected_capability_key)
+        .execute(pool)
+        .await?;
+    }
+    let report = deliver_text(pool, &claim, &plan, &[], send).await?;
+    assert!(!report.automatic_retry_allowed);
+    assert!(claim_one(pool, Some(id)).await?.is_none());
+    Ok(report.action_status)
 }
 
 #[cfg(all(test, feature = "postgres-integration-tests"))]
@@ -2006,7 +1956,11 @@ async fn terminal_failure(
     tx.commit().await.context("commit Space automation failure")
 }
 
-#[cfg(any(feature = "qiwe-staging-adapter", feature = "qiwe-production-adapter"))]
+#[cfg(any(
+    feature = "qiwe-staging-adapter",
+    feature = "qiwe-production-adapter",
+    all(test, feature = "postgres-integration-tests")
+))]
 async fn terminal_ambiguous(
     pool: &PgPool,
     claim: &ExecutionClaim,
@@ -2557,7 +2511,7 @@ fn report_for_plan(
     external_send_executed: Option<bool>,
 ) -> ExecutionWorkerReport {
     let subject_count = match plan {
-        ExecutionPlan::QiweTextTemplate(plan) => plan.subject_user_ids.len(),
+        ExecutionPlan::Text(plan) => plan.subject_user_ids.len(),
         ExecutionPlan::Shadow | ExecutionPlan::AgentTurn(_) => 0,
     };
     report_for_claim_with_subject_count(
@@ -2713,7 +2667,7 @@ mod tests {
     fn target_is_derived_from_space_even_when_payload_contains_an_evil_target() {
         let claim = fixture_claim();
         let plan = validate_claim_and_build_plan(&claim).expect("valid version-bound plan");
-        assert!(matches!(plan, ExecutionPlan::QiweTextTemplate(_)));
+        assert!(matches!(plan, ExecutionPlan::Text(_)));
         assert_eq!(claim.conversation_chat_id, "trusted-room-from-space");
         assert_ne!(
             claim.payload["target_group_id"].as_str(),
@@ -2781,11 +2735,10 @@ mod tests {
         assert!(error.to_string().contains("subject_user_id is invalid"));
     }
 
-    #[test]
-    fn multi_member_event_renders_one_combined_message_in_event_order() {
+    #[tokio::test]
+    async fn multi_member_event_renders_one_combined_message_in_event_order() {
         let claim = fixture_claim();
-        let ExecutionPlan::QiweTextTemplate(plan) =
-            validate_claim_and_build_plan(&claim).expect("valid plan")
+        let ExecutionPlan::Text(plan) = validate_claim_and_build_plan(&claim).expect("valid plan")
         else {
             panic!("expected QiWe text-template plan");
         };
@@ -2805,7 +2758,12 @@ mod tests {
         .expect("exact room roster");
         assert_eq!(roster.display_name, "二栋居民群");
         let names = current_subject_names(&plan.subject_user_ids, &roster).expect("current names");
-        let message = render_qiwe_text_template(&plan, &names).expect("render one message");
+        let message = plan
+            .content
+            .render(claim.work_item_id, &names)
+            .await
+            .expect("render one message")
+            .expect("content");
         assert_eq!(names, vec!["小甲", "小乙"]);
         assert_eq!(message, "欢迎 小甲、小乙 加入群聊");
     }
@@ -2813,8 +2771,7 @@ mod tests {
     #[test]
     fn subjects_no_longer_in_the_exact_room_are_filtered() {
         let claim = fixture_claim();
-        let ExecutionPlan::QiweTextTemplate(plan) =
-            validate_claim_and_build_plan(&claim).expect("valid plan")
+        let ExecutionPlan::Text(plan) = validate_claim_and_build_plan(&claim).expect("valid plan")
         else {
             panic!("expected QiWe text-template plan");
         };
@@ -3056,7 +3013,7 @@ mod tests {
         assert!(matches!(
             validate_claim_and_build_plan_with_readiness(&deterministic, false)
                 .expect("deterministic execution remains available"),
-            ExecutionPlan::QiweTextTemplate(_)
+            ExecutionPlan::Text(_)
         ));
     }
 

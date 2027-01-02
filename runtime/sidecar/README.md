@@ -28,6 +28,16 @@ registered capability before committing a non-retryable attempt boundary. The ta
 always loaded from `work_items.space_id -> conversations.chat_id`; no definition,
 work-item metadata, or command argument can supply a destination.
 
+For group text jobs, [the closed recipe registry](src/space_capability_recipe.rs)
+selects the reviewed content handler from capability metadata. Activation and execution
+share the same approval check. The handler validates business input and returns text, no
+content, or an error. It cannot supply the room, authorize delivery, or report platform
+acceptance. The worker owns the attempt, current membership check for event subjects,
+final authorization gate, send and outcome recording. No content completes without a
+send. Unknown recipes fail closed. A second count-based recipe exists only in isolated
+tests to exercise this boundary. New handlers with the same delivery contract need only
+registration and business code. Other effect types require review.
+
 The first registered deterministic recipe is `qiwe_text_template_v1`, selected through
 `metadata.space_execution_recipe` on `erhua.qiwe_text_template`. For event subjects it
 loads `/room/batchGetRoomDetail`, requires the exact current room, intersects canonical
