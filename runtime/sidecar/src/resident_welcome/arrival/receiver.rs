@@ -213,7 +213,7 @@ mod tests {
         )?;
         let old = store.accept(&event).await?;
         assert!(sqlx::query_scalar::<_, bool>(
-            "SELECT w.requester_agent='anan' AND w.target_agent='anan' AND NOT (w.metadata ? 'arrival_epoch')
+            "SELECT w.requester_agent='anan' AND w.target_agent='anan' AND w.metadata->>'arrival_epoch'='0'
              FROM qintopia_agent_os.welcome_inbox i JOIN qintopia_agent_os.work_items w ON w.id=i.work_item_id
              WHERE i.id=$1"
         ).bind(old.receipt_id).fetch_one(&store.pool).await?);

@@ -38,7 +38,7 @@ const SAME_INGRESS: &str = "(
         AND w.metadata ? 'arrival_epoch'
         AND w.metadata->>'arrival_mode'=CASE WHEN s.mode='live' THEN 'live' ELSE 'synthetic' END)
     OR (s.mode<>'live' AND w.requester_agent='anan' AND w.target_agent='anan'
-        AND w.metadata->>'arrival_mode' IN ('synthetic','shadow') AND NOT (w.metadata ? 'arrival_epoch')))";
+        AND w.metadata->>'arrival_mode' IN ('synthetic','shadow')))";
 
 impl Store {
     pub async fn local(database_url: &str) -> Result<Self> {
@@ -128,13 +128,18 @@ impl Store {
              JOIN qintopia_agent_os.work_items w ON w.id=i.work_item_id
              WHERE i.source_instance=$1 AND i.property_id=$2 AND {SAME_INGRESS}
                AND w.metadata->>'arrival_mode'=s.mode
-               AND (NOT (w.metadata ? 'arrival_epoch') OR w.metadata->>'arrival_epoch'=s.execution_epoch::text)
+               AND w.metadata->>'arrival_epoch'=s.execution_epoch::text
                AND ((NOT $3 AND s.mode<>'live') OR ($3 AND s.mode='live' AND s.enabled
                     AND NOT s.rebuilding AND s.admission_after IS NOT NULL AND s.execution_epoch>0))
                AND ((i.status='queued' AND w.available_at<=now())
                  OR (i.status='processing' AND w.claim_expires_at<=now()))
-             ORDER BY i.received_at FOR UPDATE OF i,w SKIP LOCKED FOR SHARE OF s LIMIT 1"))
-            .bind(source).bind(property).bind(live).fetch_optional(&mut *tx).await?;
+             ORDER BY i.received_at FOR UPDATE OF i,w SKIP LOCKED FOR SHARE OF s LIMIT 1"
+        ))
+        .bind(source)
+        .bind(property)
+        .bind(live)
+        .fetch_optional(&mut *tx)
+        .await?;
         let Some(row) = row else { return Ok(None) };
         let claim = Claim {
             mode: row.get("mode"),
@@ -287,17 +292,13 @@ async fn accept_tx(
         JOIN qintopia_agent_os.welcome_targets t ON r.target_id=t.id WHERE t.source_instance=$1 AND t.property_id=$2
         AND r.enabled AND r.profile='erhua' AND t.enabled AND t.kind='building')")
         .bind(&e.source_instance).bind(&e.property_id).fetch_one(&mut **tx).await?;
-    let (work, metadata) = if dedicated {
-        let work =
-            create_profile_work(tx, &key, "welcome_event", "erhua", "erhua", "queued").await?;
-        (
-            work,
-            json!({"arrival_mode":mode,"arrival_epoch":source.get::<i64,_>("execution_epoch")}),
-        )
+    let work = if dedicated {
+        create_profile_work(tx, &key, "welcome_event", "erhua", "erhua", "queued").await?
     } else {
-        let work = create_work(tx, &key, "welcome_event", "anan", "queued").await?;
-        (work, json!({"arrival_mode":mode}))
+        create_work(tx, &key, "welcome_event", "anan", "queued").await?
     };
+    let metadata =
+        json!({"arrival_mode":mode,"arrival_epoch":source.get::<i64,_>("execution_epoch")});
     sqlx::query("UPDATE qintopia_agent_os.work_items SET metadata=metadata||$2 WHERE id=$1")
         .bind(work)
         .bind(metadata)

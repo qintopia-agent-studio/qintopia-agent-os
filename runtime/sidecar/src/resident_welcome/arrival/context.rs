@@ -17,7 +17,8 @@ use uuid::Uuid;
 pub(super) const PREVIEW_EVENT: &str = "EXISTS(SELECT 1
     FROM qintopia_agent_os.welcome_inbox i
     JOIN qintopia_agent_os.work_items w ON w.id=i.work_item_id
-      AND ((w.metadata->>'arrival_mode'=s.mode AND w.metadata->>'arrival_epoch'=s.execution_epoch::text) OR (
+      AND ((w.requester_agent='erhua' AND w.target_agent='erhua'
+        AND w.metadata->>'arrival_mode'=s.mode AND w.metadata->>'arrival_epoch'=s.execution_epoch::text) OR (
         NOT (w.metadata ? 'arrival_epoch') AND NOT (w.metadata ? 'arrival_mode') AND w.work_item_type='welcome_event'
         AND w.capability_key='resident_welcome.coordinate'
         AND i.received_at>=s.admission_after AND i.received_at>=r.activated_at

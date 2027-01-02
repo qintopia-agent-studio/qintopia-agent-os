@@ -94,45 +94,54 @@ pub fn compare_revision(a: &str, b: &str) -> std::cmp::Ordering {
     a.len().cmp(&b.len()).then_with(|| a.cmp(b))
 }
 
-// A PMS order GET does not identify its check-in amendment. An ahead
-// projection is attributable only if every intervening revision is an
-// authenticated context change, never a move, correction or new stay.
-async fn continuous_check_in(
+// A PMS readback identifies the current stay and building, but not the
+// check-in that started it. Look up that receipt in the original inbox.
+// A gap can hide a revocation, so wait for the missing receipt, not a timer.
+async fn current_check_in(
     tx: &mut Transaction<'_, Postgres>,
     snapshot: &Snapshot,
     claim: Option<&Claim>,
-    proof: &Value,
-) -> Result<bool> {
+) -> Result<Option<Value>> {
+    if snapshot.state != StayState::InHouse
+        || !snapshot.current_arrangement
+        || !snapshot.inventory_reserved
+        || snapshot.building.trim().is_empty()
+    {
+        return Ok(None);
+    }
     sqlx::query_scalar(
         "WITH facts AS (
-           SELECT i.event_id, i.envelope AS e, (i.envelope->>'aggregate_revision')::numeric AS rev,
-                  i.status='completed' OR i.id=$6 AS consumed,
-                  w.metadata->>'arrival_mode'=s.mode AND w.metadata->>'arrival_epoch'=s.execution_epoch::text
-                  AND (i.envelope->>'recorded_at')::timestamptz>=s.admission_after AS current_epoch
+           SELECT i.event_id, i.envelope->>'event_type' AS kind,
+                  (i.envelope->>'aggregate_revision')::numeric AS rev,
+                  (i.status='completed' OR i.id=$6) AND i.envelope->>'origin'='live'
+                  AND i.envelope->'refs'->>'order_id'=$3 AND i.envelope->'refs'->>'stay_id'=$4
+                  AND (i.envelope->>'recorded_at')::timestamptz>=s.admission_after AS usable
            FROM qintopia_agent_os.welcome_inbox i
            JOIN qintopia_agent_os.welcome_sources s USING(source_instance,property_id)
            JOIN qintopia_agent_os.work_items w ON w.id=i.work_item_id
            WHERE i.source_instance=$1 AND i.property_id=$2
              AND i.envelope->>'aggregate_type'='order' AND i.envelope->>'aggregate_id'=$3
+             AND s.enabled AND NOT s.rebuilding AND s.execution_epoch>0
+             AND w.requester_agent='erhua' AND w.target_agent='erhua'
+             AND w.metadata->>'arrival_mode'=s.mode AND w.metadata->>'arrival_epoch'=s.execution_epoch::text
+         ), last_check_in AS (
+           SELECT event_id,rev FROM facts WHERE kind='pms.stay.checked_in' ORDER BY rev DESC LIMIT 1
          )
-         SELECT count(DISTINCT rev)=$5::text::numeric-$4::text::numeric+1
-            AND count(*)=count(DISTINCT rev)
-            AND bool_and(coalesce(consumed AND current_epoch AND e->>'origin'='live'
-                AND e->'refs'->>'order_id'=$3 AND e->'refs'->>'stay_id'=$7
-                AND CASE WHEN rev=$4::text::numeric
-                         THEN event_id=$8 AND e->>'event_type'='pms.stay.checked_in'
-                         ELSE e->>'event_type'='pms.order.context_changed' END,false))
-         FROM facts WHERE rev BETWEEN $4::text::numeric AND $5::text::numeric",
+         SELECT jsonb_build_object('event',c.event_id,'revision',c.rev::text)
+         FROM last_check_in c JOIN facts f ON f.rev>=c.rev
+         GROUP BY c.event_id,c.rev
+         HAVING max(f.rev)=$5::text::numeric AND count(*)=count(DISTINCT f.rev)
+            AND count(*)=max(f.rev)-c.rev+1
+            AND bool_and(coalesce(f.usable AND (f.event_id=c.event_id OR f.kind IN
+                ('pms.order.context_changed','pms.stay.arrangement_changed')), false))",
     )
     .bind(&snapshot.source)
     .bind(&snapshot.property)
     .bind(&snapshot.order)
-    .bind(proof["revision"].as_str())
+    .bind(&snapshot.stay)
     .bind(&snapshot.revision)
     .bind(claim.map(|current| current.inbox_id))
-    .bind(&snapshot.stay)
-    .bind(proof["event"].as_str())
-    .fetch_one(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await
     .map_err(Into::into)
 }
@@ -255,35 +264,15 @@ impl Store {
             ))
             .execute(&mut *tx)
             .await?;
-        let existing=sqlx::query("SELECT revision::text,projection_hash,projection,conflicted FROM qintopia_agent_os.welcome_source_versions WHERE source_instance=$1 AND property_id=$2 AND aggregate_type='order' AND aggregate_id=$3 FOR UPDATE")
+        let existing=sqlx::query("SELECT revision::text,projection_hash,projection,conflicted,invalidated FROM qintopia_agent_os.welcome_source_versions WHERE source_instance=$1 AND property_id=$2 AND aggregate_type='order' AND aggregate_id=$3 FOR UPDATE")
             .bind(&snapshot.source).bind(&snapshot.property).bind(&snapshot.order).fetch_optional(&mut *tx).await?;
         let hash = snapshot.stable_hash()?;
-        let breaks_stay = |kind: &str| {
-            matches!(
-                kind,
-                "pms.stay.check_in_revoked"
-                    | "pms.stay.checked_out"
-                    | "pms.stay.check_out_revoked"
-                    | "pms.stay.arrangement_changed"
-            )
-        };
-        let mut retained = None;
+        let source=sqlx::query("SELECT mode,rebuilding,enabled,admission_after FROM qintopia_agent_os.welcome_sources WHERE source_instance=$1 AND property_id=$2 FOR SHARE")
+            .bind(&snapshot.source).bind(&snapshot.property).fetch_one(&mut *tx).await?;
         let mut building_changed = false;
-        // Admission is local provenance, never part of the PMS wire hash. A
-        // later snapshot may keep the event only for the same continuous stay.
-        let mut check_in = None;
-        let mut pending = None;
         if let Some(row) = existing {
-            let previous: Value = row.get("projection");
-            let prior = previous.get("arrival_check_in").cloned();
-            let candidate = previous.get("arrival_pending_check_in").cloned();
-            let old: Snapshot = serde_json::from_value(previous)?;
+            let old: Snapshot = serde_json::from_value(row.get("projection"))?;
             building_changed = old.building != snapshot.building;
-            let same_stay = old.state == StayState::InHouse
-                && snapshot.state == StayState::InHouse
-                && old.stay == snapshot.stay
-                && old.arrival_date == snapshot.arrival_date
-                && !building_changed;
             // A higher order revision may replace an inventory reference; a
             // higher related revision may replace a parent/reference set. Missing
             // obsolete keys alone must not make every later readback stale.
@@ -323,141 +312,31 @@ impl Store {
                 return Ok(vec![]);
             }
             if stale {
-                // A faster worker may have installed a newer readback. The
-                // delayed claim can still supply a missing event, never facts.
-                let usable = same_stay
-                    && !row.get::<bool, _>("conflicted")
-                    && (compare_revision(&snapshot.revision, &old.revision).is_lt()
-                        || (snapshot.revision == old.revision
-                            && row.get::<String, _>("projection_hash") == hash))
-                    && e.as_ref().is_some_and(|event| {
-                        event.origin == "live"
-                            && matches!(
-                                event.event_type.as_str(),
-                                "pms.stay.checked_in" | "pms.order.context_changed"
-                            )
-                            && event.refs.get("stay_id") == Some(&old.stay)
-                    });
-                // An obsolete related projection cannot refresh the order,
-                // but a matching revocation must still retire the local proof.
-                let revocation = e.as_ref().is_some_and(|event| {
-                    event.origin == "live"
-                        && event.refs.get("order_id") == Some(&old.order)
-                        && event.refs.get("stay_id") == Some(&old.stay)
-                        && breaks_stay(&event.event_type)
-                });
-                if !usable && !revocation {
-                    // Let the existing bounded inbox retry reread the order.
-                    // Finishing here would lose the only check-in evidence.
-                    if e.as_ref().is_some_and(|event| {
-                        event.origin == "live"
-                            && event.event_type == "pms.stay.checked_in"
-                            && event.refs.get("order_id") == Some(&snapshot.order)
-                            && event.refs.get("stay_id") == Some(&snapshot.stay)
-                            && snapshot.state == StayState::InHouse
-                            && compare_revision(&event.aggregate_revision, &old.revision).is_ge()
-                    }) {
-                        anyhow::bail!("related_projection_behind");
+                if let Some(claim) = claim {
+                    // Retry a newer order through the normal inbox. An older
+                    // response can supply a late receipt, never fresher facts.
+                    ensure!(
+                        compare_revision(&snapshot.revision, &old.revision).is_le(),
+                        "related_projection_behind"
+                    );
+                    if !row.get::<bool, _>("invalidated") && !row.get::<bool, _>("conflicted") {
+                        let proof = current_check_in(&mut tx, &old, Some(claim)).await?;
+                        sqlx::query("UPDATE qintopia_agent_os.welcome_source_versions
+                            SET projection=(projection-'arrival_check_in'-'arrival_pending_check_in')
+                                || jsonb_strip_nulls(jsonb_build_object('arrival_check_in',$4::jsonb))
+                            WHERE source_instance=$1 AND property_id=$2 AND aggregate_type='order' AND aggregate_id=$3")
+                            .bind(&old.source).bind(&old.property).bind(&old.order)
+                            .bind(proof).execute(&mut *tx).await?;
                     }
-                    if let Some(claim) = claim {
-                        complete_tx(&mut tx, claim, false).await?;
-                    }
-                    tx.commit().await?;
-                    return Ok(vec![]);
+                    complete_tx(&mut tx, claim, false).await?;
                 }
-                check_in = prior;
-                pending = candidate;
-                retained = Some(old);
-            } else if same_stay {
-                // Matching endpoints alone cannot exclude a revoke and
-                // another check-in between them. Re-prove every new version.
-                if old.revision == snapshot.revision {
-                    check_in = prior;
-                    pending = candidate;
-                } else {
-                    pending = prior.or(candidate);
-                }
+                tx.commit().await?;
+                return Ok(vec![]);
             }
         }
-        let snapshot = retained.as_ref().unwrap_or(snapshot);
-        if let Some(event) = e.as_ref().filter(|event| {
-            (event.event_type == "pms.stay.checked_in" || breaks_stay(&event.event_type))
-                && check_in
-                    .as_ref()
-                    .or(pending.as_ref())
-                    .and_then(|prior| prior["revision"].as_str())
-                    .is_none_or(|revision| {
-                        compare_revision(&event.aggregate_revision, revision).is_ge()
-                    })
-        }) {
-            // An older event may observe the current projection. It cannot
-            // replace a newer check-in, nor can the GET grant admission.
-            check_in = None;
-            pending = None;
-            if event.event_type == "pms.stay.checked_in"
-                && event.origin == "live"
-                && event.refs.get("order_id") == Some(&snapshot.order)
-                && event.refs.get("stay_id") == Some(&snapshot.stay)
-                && snapshot.state == StayState::InHouse
-            {
-                let proof = json!({"event": event.event_id, "revision": event.aggregate_revision});
-                if event.aggregate_revision == snapshot.revision {
-                    check_in = Some(proof);
-                } else {
-                    pending = Some(proof);
-                }
-            }
-        }
-        // A readback or delayed claim may refer to an earlier activation even
-        // at the same PMS revision. Check the event's original intake, never
-        // infer its epoch from the worker currently handling the order.
-        if let Some(proof) = check_in.as_ref().or(pending.as_ref()) {
-            let current = sqlx::query(
-                "SELECT 1 FROM qintopia_agent_os.welcome_inbox i
-                 JOIN qintopia_agent_os.work_items w ON w.id=i.work_item_id
-                 JOIN qintopia_agent_os.welcome_sources s USING (source_instance,property_id)
-                 WHERE i.source_instance=$1 AND i.property_id=$2 AND i.event_id=$3
-                   AND w.metadata->>'arrival_mode'=s.mode AND w.metadata->>'arrival_epoch'=s.execution_epoch::text
-                   AND (i.envelope->>'recorded_at')::timestamptz>=s.admission_after
-                 FOR SHARE OF s",
-            )
-            .bind(&snapshot.source)
-            .bind(&snapshot.property)
-            .bind(proof["event"].as_str())
-            .fetch_optional(&mut *tx)
-            .await?;
-            if current.is_none() {
-                check_in = None;
-                pending = None;
-            }
-        }
-        if let Some(proof) = pending.as_ref() {
-            if continuous_check_in(&mut tx, snapshot, claim, proof).await? {
-                check_in = pending.take();
-            }
-        }
-        let mut projection = if retained.is_some() {
-            json!({})
-        } else {
-            serde_json::to_value(snapshot)?
-        };
-        if let Some(proof) = pending {
-            projection["arrival_pending_check_in"] = proof;
-        }
-        if let Some(proof) = check_in {
+        let mut projection = serde_json::to_value(snapshot)?;
+        if let Some(proof) = current_check_in(&mut tx, snapshot, claim).await? {
             projection["arrival_check_in"] = proof;
-        }
-        if let (Some(_), Some(claim)) = (&retained, claim) {
-            // Keep the locked projection, timestamp, hash and invalidation
-            // fences intact. The receipt and the proof commit together.
-            sqlx::query("UPDATE qintopia_agent_os.welcome_source_versions
-                SET projection=(projection-'arrival_check_in'-'arrival_pending_check_in') || $4::jsonb
-                WHERE source_instance=$1 AND property_id=$2 AND aggregate_type='order' AND aggregate_id=$3")
-                .bind(&snapshot.source).bind(&snapshot.property).bind(&snapshot.order)
-                .bind(projection).execute(&mut *tx).await?;
-            complete_tx(&mut tx, claim, false).await?;
-            tx.commit().await?;
-            return Ok(vec![]);
         }
         if building_changed {
             sqlx::query("UPDATE qintopia_agent_os.welcome_cases SET version=version+1 WHERE source_instance=$1 AND property_id=$2 AND order_id=$3")
@@ -485,8 +364,6 @@ impl Store {
             .bind(&snapshot.source).bind(&snapshot.property).bind(&snapshot.order).bind(&snapshot.revision).bind(&hash).bind(projection).execute(&mut *tx).await?;
         sqlx::query("UPDATE qintopia_agent_os.welcome_source_versions SET invalidated=false,conflicted=false WHERE source_instance=$1 AND property_id=$2 AND aggregate_type='order' AND aggregate_id=$3")
             .bind(&snapshot.source).bind(&snapshot.property).bind(&snapshot.order).execute(&mut *tx).await?;
-        let source=sqlx::query("SELECT mode,rebuilding,enabled,admission_after FROM qintopia_agent_os.welcome_sources WHERE source_instance=$1 AND property_id=$2 FOR SHARE")
-            .bind(&snapshot.source).bind(&snapshot.property).fetch_one(&mut *tx).await?;
         let admitted = e.as_ref().is_some_and(|e| {
             e.origin == "live"
                 && matches!(
