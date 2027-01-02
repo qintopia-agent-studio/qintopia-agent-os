@@ -1,15 +1,18 @@
 # Hermes Cron as Source of Truth
 
-Updated: 2026-08-10 Scope: all recurring Agent tasks ("定时任务") on the production
-Hermes host
+Updated: 2026-08-10 Scope: recurring Hermes Profile jobs on the production Hermes host.
+
+For plans owned by [Space automation](space-automation-runtime-production-runbook.md),
+the Space dispatcher is the sole scheduler. Do not mirror these plans into Hermes cron.
+See the [ownership map](../architecture/agent-os-overview.md#三层架构).
 
 ## Rule
 
-Recurring Agent tasks live in Hermes cron, not in release-managed systemd timers. The
-live declarations in `/home/ubuntu/.hermes/profiles/<profile>/cron/jobs.json` are the
-source of truth, so anyone can adjust a schedule, pause a task, or rewrite a prompt by
-talking to the Agent. The gateway ticks every minute and picks up changes without a
-restart.
+Recurring Hermes Profile tasks live in Hermes cron, not in release-managed systemd
+timers. The live declarations in
+`/home/ubuntu/.hermes/profiles/<profile>/cron/jobs.json` are the source of truth, so
+anyone can adjust a schedule, pause a task, or rewrite a prompt by talking to the Agent.
+The gateway ticks every minute and picks up changes without a restart.
 
 This reverses the 2026-08-09 direction that moved the Xiaoman/Erhua timers into
 release-managed systemd units. Those units are being retired task by task; see
